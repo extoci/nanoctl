@@ -4,6 +4,27 @@ import UIKit
 
 final class SessionPolicyTests: XCTestCase {
     @MainActor
+    func testPortraitViewportSettlesOnOneSizeAfterTheHostRoundsIt() {
+        // The same rounding as `fit_dimensions` on the host, for a 1080p screen.
+        func encoded(for request: (width: Int, height: Int)) -> CGSize {
+            let cap = (width: min(request.width, 1920), height: min(request.height, 1080))
+            let scale = min(Double(cap.width) / 1920, Double(cap.height) / 1080, 1)
+            return CGSize(width: Int(1920 * scale) & ~1, height: Int(1080 * scale) & ~1)
+        }
+        for (view, expected) in [
+            (CGSize(width: 440, height: 956), CGSize(width: 1320, height: 742)),
+            (CGSize(width: 402, height: 874), CGSize(width: 1206, height: 678)),
+            (CGSize(width: 956, height: 440), CGSize(width: 1920, height: 1080)),
+        ] {
+            XCTAssertEqual(encoded(for: Session.viewportPixels(view, scale: 3)), expected)
+        }
+        // The request no longer depends on the decoded picture. It used to, and
+        // a 1320x742 picture asked for a different size than a 1318x742 one.
+        let odd = Session.viewportPixels(CGSize(width: 440.1, height: 247.5), scale: 3)
+        XCTAssertEqual(odd.width, 1322)
+        XCTAssertEqual(odd.height, 744)
+    }
+
     func testEffectiveMaxFpsPreservesDisplayCeilingWhenUnset() {
         XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 60), 60)
         XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 120), 120)
