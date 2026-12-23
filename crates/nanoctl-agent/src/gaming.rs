@@ -466,8 +466,12 @@ pub fn run(seconds: u64, game: Option<String>, output: Option<PathBuf>) -> Resul
         output.display()
     );
     ensure!(
+        !trace.inputs.is_empty(),
+        "No input arrived from the iPhone. Keep moving or tapping on the iPhone while the game runs."
+    );
+    ensure!(
         !trace.reports.is_empty(),
-        "No marker observed. Use borderless mode on the primary display and send input from the iPhone."
+        "The iPhone sent input but did not find the marker in the video. Use borderless mode on the primary display and update the iPhone app. If it still fails, look for bench.marker_missed in the iPhone log."
     );
     ensure!(
         !missing,

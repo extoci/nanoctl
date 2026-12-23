@@ -290,14 +290,7 @@ final class VTDecoder {
         self.format = format
         self.parameters = sets
         var session: VTDecompressionSession?
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferMetalCompatibilityKey: true,
-        ]
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault, formatDescription: format,
-            decoderSpecification: nil, imageBufferAttributes: attributes as CFDictionary,
-            outputCallback: nil, decompressionSessionOut: &session
-        )
+        let status = VTDecoderOutput.createSession(format: format, session: &session)
         guard status == noErr, let session else {
             log.error("session create status=\(status)")
             return false

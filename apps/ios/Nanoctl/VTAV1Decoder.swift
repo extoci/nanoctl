@@ -246,15 +246,7 @@ final class VTAV1CoreDecoder {
             VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
         }
         var session: VTDecompressionSession?
-        let attributes: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true]
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            formatDescription: format,
-            decoderSpecification: nil,
-            imageBufferAttributes: attributes as CFDictionary,
-            outputCallback: nil,
-            decompressionSessionOut: &session
-        )
+        let status = VTDecoderOutput.createSession(format: format, session: &session)
         guard status == noErr, let session else {
             av1Log.error("AV1 session create status=\(status)")
             return false
