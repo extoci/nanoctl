@@ -226,11 +226,8 @@
       box.append(text, num);
       byId("stats").append(box);
     };
-    byId("version").textContent = trace.version +
-      " · " +
-      trace.seconds +
-      " s · Labs: " +
-      (trace.labs.join(", ") || "none");
+    byId("version").textContent =
+      trace.version + " · " + trace.seconds + " s · Labs: " + (trace.labs.join(", ") || "none");
     byId("foot").textContent = trace.frames + " video sends completed on the host";
     metric("Median", measured.length ? ms(percentile(sorted, 0.5).ticks[5]) : "No data");
     metric(
