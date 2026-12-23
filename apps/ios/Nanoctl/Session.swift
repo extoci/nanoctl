@@ -1066,7 +1066,15 @@ final class Session {
         }
     }
 
-    /// Reports the physical pixels visible to the rendered video. Nil restores
+    /// Even physical pixels covered by a view, for the host's encoder.
+    static func viewportPixels(_ points: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+        func even(_ length: CGFloat) -> Int {
+            max(2, Int((length * scale / 2).rounded(.up)) * 2)
+        }
+        return (even(points.width), even(points.height))
+    }
+
+    /// Reports the physical pixels available to the rendered video. Nil restores
     /// the host's configured dimensions while zoomed or using external output.
     func setViewportSize(width: Int?, height: Int?) {
         guard width != viewportWidth || height != viewportHeight || displayMaxFps != lastSentDisplayMaxFps else { return }

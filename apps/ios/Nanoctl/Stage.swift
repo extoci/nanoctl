@@ -586,19 +586,17 @@ final class Stage: UIView {
             desktop.session.setViewportSize(width: nil, height: nil)
             return
         }
-        let area = video.inputArea
+        // Send the whole view, not the letterboxed picture. The picture's shape
+        // comes from the last decoded frame, which the host already rounded, so
+        // a request based on it changes the next frame and never settles.
+        let area = video.bounds
         guard !area.isEmpty else {
             desktop.session.setViewportSize(width: nil, height: nil)
             return
         }
         let scale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
-        func evenPhysicalPixels(_ points: CGFloat) -> Int {
-            max(2, Int((points * scale / 2).rounded(.up)) * 2)
-        }
-        desktop.session.setViewportSize(
-            width: evenPhysicalPixels(area.width),
-            height: evenPhysicalPixels(area.height)
-        )
+        let pixels = Session.viewportPixels(area.size, scale: scale)
+        desktop.session.setViewportSize(width: pixels.width, height: pixels.height)
     }
 }
 
