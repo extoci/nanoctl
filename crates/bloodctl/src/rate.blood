@@ -6,7 +6,8 @@ const START_KBPS: u32 = 12_000
 const HOLD_NS: u64 = 400_000_000
 const CLEAN_NS: u64 = 1_000_000_000
 
-/// Backs off on loss or a growing queue and creeps back up on a clean link.
+/// Backs off on heavy loss or a growing queue and creeps back up on a clean
+/// link. Light loss only stops the climb, because parity and repairs cover it.
 pub struct Controller {
     pub kbps: u32
     /// The viewer or the link has a queue. Fewer bits do little for a slow
@@ -14,6 +15,7 @@ pub struct Controller {
     pub behind: bool = false
     priv ceiling: u32
     priv base_rtt_us: u32 = 0
+    priv last_loss_ns: Option<u64> = .None
     priv last_cut_ns: Option<u64> = .None
     priv last_raise_ns: u64 = 0
 }
@@ -24,19 +26,23 @@ pub fn Controller.new(ceiling: u32, now: u64) -> Controller {
 }
 
 pub fn Controller.lossy(c: Controller, now: u64) -> bool {
-    match c.last_cut_ns { .Some(at) => now - at < 4 * CLEAN_NS, .None => false }
+    match c.last_loss_ns { .Some(at) => now - at < 4 * CLEAN_NS, .None => false }
 }
 
 pub fn Controller.note(mut c: Controller, f: nanoctl.wire.Feedback, now: u64) {
     if f.rtt_us > 0 && (c.base_rtt_us == 0 || f.rtt_us < c.base_rtt_us) { c.base_rtt_us = f.rtt_us }
     let total = f.received.to_u64() + f.lost.to_u64()
-    let losing = f.lost.to_u64() * 50 > total
+    if f.lost.to_u64() * 50 > total {
+        c.last_loss_ns = .Some(now)
+        c.last_raise_ns = now
+    }
+    let losing = total > 0 && f.lost.to_u64() * 10 >= total
     let queued = c.base_rtt_us > 0 && f.rtt_us.to_u64() > c.base_rtt_us.to_u64() * 3 / 2 + 20_000
     c.behind = queued
     if losing || queued {
         let held = match c.last_cut_ns { .Some(at) => now - at < HOLD_NS, .None => false }
         if held { return }
-        let factor: u64 = if f.lost.to_u64() * 10 > total { 60 } else { 80 }
+        let factor: u64 = if f.lost.to_u64() * 5 > total { 60 } else { 80 }
         c.kbps = std.num.max((c.kbps.to_u64() * factor / 100).to_u32(), MIN_KBPS)
         c.last_cut_ns = .Some(now)
         c.last_raise_ns = now

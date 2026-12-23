@@ -104,6 +104,27 @@ test "a link that loses 5 percent still shows nearly everything, and only exact 
     }
 }
 
+test "a pause inside a frame is not loss" {
+    let a = nanoctl.assembler.Assembler.new()
+    let data = std.Vec.filled(nanoctl.wire.CHUNK * 4, 7u8)
+    let out = std.bytes.Bytes.new()
+    for part in [0u64, 1, 3, 2] {
+        let now = part * MS
+        nanoctl.wire.write_fragment(mut out, 1, 0, true, part, data)
+        if part == 2 {
+            // The end is only late. The missing middle is a real gap.
+            assert a.repairs(9 * MS, MS)[0].parts == [2]
+            assert a.lost == 1
+        }
+        a.push_video(out.view_of()[nanoctl.wire.HEADER_LEN..], now)
+        if part == 1 {
+            assert a.repairs(8 * MS, MS).is_empty()
+            assert a.lost == 0
+        }
+    }
+    assert a.pop(9 * MS) is .Some(_)
+}
+
 test "random video datagrams never trap" (seed: u64, mut random: std.Tape) {
     let a = nanoctl.assembler.Assembler.new()
     for i in 0u64..60 {
@@ -152,6 +173,8 @@ test "bitrate falls on loss, recovers, and respects its limits" {
     c.note(nanoctl.wire.Feedback { received: 180, lost: 20, rtt_us: 4_000 }, now)
     assert c.kbps == 40_000 && c.lossy(now)
     now += 500 * MS
+    c.note(nanoctl.wire.Feedback { received: 190, lost: 10, rtt_us: 4_000 }, now)
+    assert c.kbps == 40_000
     c.note(nanoctl.wire.Feedback { received: 200, lost: 0, rtt_us: 60_000 }, now)
     assert c.behind
     assert c.kbps == 32_000

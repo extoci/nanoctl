@@ -87,6 +87,7 @@ jobs:
         shell: pwsh
         run: crates/bloodctl/bench/stream.ps1 ./bloodctl.exe
       - name: Rust agent on the same machine
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,6 +131,7 @@ jobs:
       - name: Stream between two processes
         run: pwsh bench/stream.ps1 ./bloodctl
       - name: Rust agent on the same machine
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

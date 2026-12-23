@@ -1,4 +1,5 @@
 // Screen and sound capture, H.264 encoding, input and the clipboard on macOS.
+#include <pthread.h>
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -9,7 +10,12 @@
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 uint32_t bc_stamp(void) { return (uint32_t)(now_ns() / 100000); }
-void bc_sleep_us(uint32_t us) { usleep(us); }
+void bc_sleep_us(uint32_t us) {
+    // Threads without a priority class wake up milliseconds late.
+    static _Thread_local int ready;
+    if (!ready) ready = 1, pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    usleep(us);
+}
 
 void bc_init(void) {
     static id<NSObject> activity;

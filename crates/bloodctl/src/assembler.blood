@@ -6,6 +6,8 @@ namespace nanoctl.assembler
 const MAX_SLOTS: u64 = 32
 const GIVE_UP_NS: u64 = 250_000_000
 const SETTLE_NS: u64 = 3_000_000
+/// The host may pause inside a frame, so its end is late before it is lost.
+const TAIL_NS: u64 = 10_000_000
 const KEYFRAME_RETRY_NS: u64 = 250_000_000
 
 priv struct Slot {
@@ -16,6 +18,9 @@ priv struct Slot {
     data: Vec<u8> = []
     have: Vec<bool> = []
     got: u64 = 0
+    /// Fragments below this one have been sent.
+    sent: u64 = 0
+    counted: u64 = 0
     last_len: u64 = 0
     rows: Vec<nanoctl.video_fec.ParityRow> = []
     parity_count: u64 = 0
@@ -92,6 +97,7 @@ pub fn Assembler.push_video(mut a: Assembler, payload: [u8], now: u64) {
     place.copy_bytes(chunk)
     a.slots[i].have[f.part] = true
     a.slots[i].got += 1
+    a.slots[i].sent = std.num.max(a.slots[i].sent, f.part + 1)
     a.slots[i].touched_ns = now
     if f.part + 1 == f.parts { a.slots[i].last_len = chunk.len }
     if a.slots[i].asked_ns.is_some() { a.repaired += 1 }
@@ -110,6 +116,8 @@ pub fn Assembler.push_parity(mut a: Assembler, payload: [u8], now: u64) {
     if !a.slots[i].shape(payload[4] & 1 != 0, parts) || a.slots[i].complete() { return }
     if a.slots[i].rows.any({ old => old.row == row }) { return }
     a.slots[i].parity_count = count
+    // Parity follows the whole frame.
+    a.slots[i].sent = parts
     a.slots[i].touched_ns = now
     a.slots[i].rows.push(nanoctl.video_fec.ParityRow { row, bytes: payload[header..].to_vec() })
     a.slots[i].rebuild()
@@ -177,8 +185,9 @@ pub fn Assembler.repairs(mut a: Assembler, now: u64, rtt_ns: u64) -> Vec<Repair>
     let count = a.slots.len()
     for i in 0..count {
         if a.slots[i].complete() { continue }
-        if i + 1 == count && now - a.slots[i].touched_ns < SETTLE_NS { continue }
-        let first = a.slots[i].asked_ns.is_none()
+        let newest = i + 1 == count
+        let gaps = a.slots[i].sent > a.slots[i].got
+        if newest && now - a.slots[i].touched_ns < (if gaps { SETTLE_NS } else { TAIL_NS }) { continue }
         if a.slots[i].asked_ns is .Some(at) {
             if now - at < std.num.max(rtt_ns + rtt_ns / 4, 8_000_000) { continue }
         }
@@ -186,7 +195,13 @@ pub fn Assembler.repairs(mut a: Assembler, now: u64, rtt_ns: u64) -> Vec<Repair>
         for part in 0..a.slots[i].parts {
             if !a.slots[i].have[part] && missing.len() < 500 { missing.push(part.to_u16()) }
         }
-        if first { a.lost += std.num.max(missing.len(), 1).to_u32() }
+        // A later frame proves that all of this one was sent.
+        let sent = if newest { a.slots[i].sent } else { std.num.max(a.slots[i].parts, 1) }
+        let gone = sent - std.num.min(a.slots[i].got, sent)
+        if gone > a.slots[i].counted {
+            a.lost += (gone - a.slots[i].counted).to_u32()
+            a.slots[i].counted = gone
+        }
         a.slots[i].asked_ns = .Some(now)
         out.push(Repair { sequence: a.slots[i].sequence, parts: missing })
     }
