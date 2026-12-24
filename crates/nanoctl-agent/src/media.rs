@@ -4187,7 +4187,7 @@ fn probe_encoder_with(
     Ok((encoder.id(), encoder.name()))
 }
 
-type EncoderProbe = (&'static str, &'static str);
+pub type EncoderProbe = (&'static str, &'static str);
 
 #[derive(Default)]
 struct EncoderProbeEntries {
@@ -4272,6 +4272,12 @@ pub fn cached_encoder_probe(preference: EncoderPreference) -> Result<EncoderProb
 
 pub fn invalidate_encoder_probe_cache() {
     encoder_probe_cache().invalidate();
+}
+
+#[cfg(test)]
+pub fn seed_encoder_probe(preference: EncoderPreference, probe: EncoderProbe) {
+    let mut entries = encoder_probe_cache().entries();
+    entries.probes.insert(preference, probe);
 }
 
 /// Waits for lazy codec probing without blocking a Tokio worker or queueing work once ready.

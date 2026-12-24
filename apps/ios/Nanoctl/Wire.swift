@@ -160,6 +160,7 @@ struct HostInfo: Decodable {
         let sequencedWheelInput: Bool?
         let gamepadExtended: Bool?
         let liveRecording: Bool?
+        let route: Bool?
         let labs: [String]?
     }
 
@@ -207,6 +208,18 @@ struct ServerMessage: Decodable {
     let id: UInt64?
     let addresses: [String]?
     let key: String?
+    let route: String?
+    let relay: String?
+
+    /// What the overlay and the log call the way Tailscale reaches the host.
+    var routeLabel: String? {
+        switch route {
+        case "local": "tailnet, local network"
+        case "direct": "tailnet, direct"
+        case "relay": relay.flatMap { $0.isEmpty ? nil : "tailnet, relay \($0)" } ?? "tailnet, relay"
+        default: nil
+        }
+    }
 }
 
 /// Wire-v3 kind 20 sequenced critical input. The ordered control channel

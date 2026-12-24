@@ -82,6 +82,14 @@ space in the original 24 KiB startup window. Timed sends also use this space.
 Normal pacing continues without receipts. Loss, elevated RTT, a repair
 request, a path change or frame completion ends the window.
 
+### Route
+
+When `capabilities.route` is true, a viewer can send `{"type":"route"}` on the
+WebSocket. The host answers `{"type":"route","route":"local"}`, `direct`, or
+`relay` with the relay's name in `relay`. It does not answer when the route is
+unknown. The iPhone app asks three seconds after it connects or changes network,
+and then every 30 seconds. It shows the answer in the stats overlay and logs.
+
 ### Direct path (Labs)
 
 When `capabilities.labs` contains `direct-connection`, a viewer can send

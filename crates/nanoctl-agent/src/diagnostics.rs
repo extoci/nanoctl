@@ -461,6 +461,28 @@ garbage";
         assert!(missing.contains("## Recent agent log"));
     }
 
+    /// A stream holds the encoder, so testing it again would outlast the viewer's
+    /// five-second wait for this report.
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn viewer_report_reuses_the_last_encoder_test() {
+        use crate::config::EncoderPreference::Hardware;
+        let mut config = AgentConfig::default();
+        config.quality.encoder = Hardware;
+        let mut reused = false;
+        // Another test can clear the shared result at any time.
+        for _ in 0..5 {
+            crate::media::seed_encoder_probe(Hardware, ("seeded", "Seeded"));
+            let report = viewer_report(&config, Default::default()).await;
+            reused = report.contains("ok encoder: Seeded real-time H.264 encoder available");
+            if reused {
+                break;
+            }
+        }
+        crate::media::invalidate_encoder_probe_cache();
+        assert!(reused);
+    }
+
     #[tokio::test]
     async fn report_has_every_section() {
         let report = report(&AgentConfig::default(), Some(Path::new("/tmp/c.toml")), 10).await;

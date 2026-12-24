@@ -444,6 +444,7 @@ impl ServerState {
             .expect("platform capability task failed");
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
+        capabilities["route"] = json!(cfg!(feature = "udp"));
         // Lets a phone log say which experiments were on.
         capabilities["labs"] = json!(crate::labs::active());
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
@@ -1396,11 +1397,27 @@ async fn session(
                         let viewer = udp.viewer_ip();
                         let relayed = async move {
                             match viewer {
-                                Some(ip) => tailnet.relayed(ip).await == Some(true),
+                                Some(ip) => {
+                                    matches!(tailnet.route(ip).await, Some(tailnet::Route::Relay(_)))
+                                }
                                 None => false,
                             }
                         };
                         udp.start_direct(&message, relayed, outgoing.clone());
+                    }
+                    continue;
+                }
+                // The viewer cannot see how Tailscale reaches this host.
+                #[cfg(feature = "udp")]
+                if message["type"] == "route" {
+                    if let Some(ip) = udp_session.as_ref().and_then(|udp| udp.viewer_ip()) {
+                        let tailnet = state.tailnet.clone();
+                        let outgoing = outgoing.clone();
+                        tokio::spawn(async move {
+                            if let Some(route) = tailnet.route(ip).await {
+                                let _ = outgoing.send(route.message()).await;
+                            }
+                        });
                     }
                     continue;
                 }
@@ -2611,6 +2628,7 @@ mod tests {
             .unwrap();
         assert_eq!(recording["type"], "recording");
         assert_eq!(recording["enabled"], false);
+        assert_eq!(hello["host"]["capabilities"]["route"], true);
         for (body, status, reply) in [
             ("", "200", "epochMs"),
             ("{\"recording\":1,\"offset_ms\":-5}\n", "400", "not open"),
@@ -2654,6 +2672,19 @@ mod tests {
             .await
             .unwrap();
         receive_reply(&udp_client, udp_host, token, PacketKind::HelloAck).await;
+
+        ws_send_text(&mut ws1, r#"{"type":"route"}"#).await;
+        let route = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let message = ws_recv_json(&mut ws1).await;
+                if message["type"] == "route" {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(route, json!({"type": "route", "route": "local"}));
 
         // 2. Drop the first WebSocket (simulating Wi-Fi -> 5G TCP break).
         drop(ws1);

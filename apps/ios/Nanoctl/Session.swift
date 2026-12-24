@@ -534,6 +534,7 @@ final class Session {
                 current.videoSilentSeconds = 0
                 udp.rebind(reason: reason)
                 current.direct?.networkChanged()
+                watchRoute(current)
                 resumeControlSocket(current, endpoint: endpoint, reason: reason)
             } else if reconnectTask != nil {
                 sessionLog.notice("network path changed (\(reason)); cancelling reconnect backoff")
@@ -824,6 +825,7 @@ final class Session {
         statsTask = nil
         old?.dcVideo?.stop()
         old?.direct?.stop()
+        old?.routeTask?.cancel()
         old?.udp?.stop()
         old?.opusPlayer?.stop()
         old?.gamepadProbeTask?.cancel()
@@ -1363,6 +1365,10 @@ final class Session {
             try activateUdpTransport(message, current)
         case "direct-answer":
             current.direct?.receive(message)
+        case "route":
+            guard let label = message.routeLabel, label != current.routeLabel else { return }
+            current.routeLabel = label
+            sessionLog.info("route: \(label)")
         case "udp-feedback":
             guard current.udp != nil, let encoded = message.base64,
                   let data = Data(base64Encoded: encoded),
@@ -1411,6 +1417,23 @@ final class Session {
         if let enabled { message["enabled"] = enabled }
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         current.socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+    }
+
+    /// Only the host can ask Tailscale how it reaches this phone. Tailscale
+    /// often starts on a relay and finds a better route within seconds.
+    private func watchRoute(_ current: Connection) {
+        current.routeTask?.cancel()
+        current.routeLabel = nil
+        guard current.host?.capabilities.route == true else { return }
+        current.routeTask = Task { [weak self, weak current] in
+            var wait = 3.0
+            while true {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled, let self, let current, self.connection === current else { return }
+                _ = self.sendUdpMessage(["type": "route"])
+                wait = 30
+            }
+        }
     }
 
     private func preferredUdpCodecs() -> [String] {
@@ -1509,6 +1532,7 @@ final class Session {
             receiver.begin()
             opusPlayer?.start(enabled: self.audioEnabled)
             self.onControlOpen(current)
+            self.watchRoute(current)
             if current.host?.capabilities.labs?.contains(DirectConnector.lab) == true {
                 current.direct = DirectConnector(udp: udp) { [weak self, weak current] message in
                     guard let self, let current, self.connection === current else { return false }
@@ -1607,7 +1631,8 @@ final class Session {
         var diagnostics = StreamDiagnostics(transport: "UDP", codec: status.codec?.rawValue ?? codec,
                                             fps: fps, bitrateKbps: bitrateKbps, rttMs: udp.rttMs,
                                             path: current.direct?.isActive == true ? "direct (Labs)"
-                                                : endpoint?.usesTailnetMediaPath == true ? "tailnet" : "direct",
+                                                : endpoint?.usesTailnetMediaPath == true
+                                                ? current.routeLabel ?? "tailnet" : "direct",
                                             lossPercent: loss * 100, decoder: "VideoToolbox", dropped: status.dropped)
         if status.width > 0, status.height > 0 { diagnostics.resolution = "\(status.width)×\(status.height)" }
         statsLine = diagnostics.overlayText
@@ -1656,6 +1681,8 @@ final class Connection {
     var dcVideo: DCVideoReceiver?
     var udp: UdpTransport?
     var direct: DirectConnector?
+    var routeLabel: String?
+    var routeTask: Task<Void, Never>?
     var udpTokenHex: String?
     var udpConnected = false
     var udpRepairEnabled = false
