@@ -247,7 +247,7 @@ class Session(
                 decoder.takeTimes { times ->
                     val text = "%s · %s · %.0f fps · %.1f Mbps\n%.0f ms network · %.0f ms decode (max %.0f) · %s · lost %d"
                         .format(codec, decoder.size, times.frames / seconds, mbps, rttMs, times.averageMs, times.maxMs, route, lost)
-                    Log.i(TAG, "${text.replace('\n', ' ')} · $sound")
+                    Log.i(TAG, "${text.replace('\n', ' ')} · skipped ${times.skipped} · $sound")
                     post { listener.onStats(text) }
                 }
             }
