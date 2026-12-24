@@ -1,0 +1,162 @@
+package ai.nanoctl.tv
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.view.Surface
+
+/** Hardware decoding straight to the screen. */
+class VideoDecoder(codec: String, surface: Surface, private val onError: (String) -> Unit) {
+    private class Pending(val parts: List<Slice>, val isKey: Boolean, val arrivedNs: Long)
+
+    private val thread = HandlerThread("nanoctl-decoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private val handler = Handler(thread.looper)
+    private val waiting = ArrayDeque<Pending>()
+    private val inputs = ArrayDeque<Int>()
+    private val started = HashMap<Long, Long>()
+    private var stopped = false
+    private var decodeNs = 0L
+    private var maxNs = 0L
+    private var frames = 0
+    @Volatile var size = ""
+        private set
+    val name: String
+    private val decoder: MediaCodec
+
+    class Times(val frames: Int, val averageMs: Double, val maxMs: Double)
+
+    init {
+        val mime = mime(codec)
+        val info = decoderFor(mime) ?: error("This device cannot decode $codec")
+        name = info.name
+        decoder = MediaCodec.createByCodecName(name)
+        val capabilities = info.getCapabilitiesForType(mime)
+        val format = MediaFormat.createVideoFormat(mime, 1920, 1080)
+        // The PC changes the picture size to fit the connection.
+        if (capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)) {
+            format.setInteger(MediaFormat.KEY_MAX_WIDTH, 3840)
+            format.setInteger(MediaFormat.KEY_MAX_HEIGHT, 2160)
+        }
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+        if (Build.VERSION.SDK_INT >= 30 &&
+            capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        // Amlogic chips hold back frames unless told otherwise.
+        if (name.contains("amlogic", true)) format.setInteger("vendor.low-latency.enable", 1)
+        decoder.setCallback(object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                if (stopped) return
+                inputs.add(index)
+                feed()
+            }
+
+            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                if (stopped) return
+                val now = System.nanoTime()
+                started.remove(info.presentationTimeUs)?.let {
+                    decodeNs += now - it
+                    maxNs = maxOf(maxNs, now - it)
+                }
+                started.keys.removeAll { it < info.presentationTimeUs }
+                frames++
+                // With a time, Android skips a frame when a newer one is ready.
+                codec.releaseOutputBuffer(index, now)
+            }
+
+            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                fun edge(low: String, high: String, whole: String) =
+                    if (format.containsKey(high)) format.getInteger(high) - format.getInteger(low) + 1
+                    else format.getInteger(whole)
+                size = "${edge("crop-left", "crop-right", MediaFormat.KEY_WIDTH)}×" +
+                    "${edge("crop-top", "crop-bottom", MediaFormat.KEY_HEIGHT)}"
+            }
+
+            override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                if (!stopped) onError(error.diagnosticInfo)
+            }
+        }, handler)
+        try {
+            decoder.configure(format, surface, null, 0)
+            decoder.start()
+        } catch (error: Exception) {
+            decoder.release()
+            thread.quitSafely()
+            throw error
+        }
+    }
+
+    fun decode(parts: List<Slice>, isKey: Boolean) {
+        val pending = Pending(parts, isKey, System.nanoTime())
+        handler.post {
+            if (stopped) return@post
+            if (isKey) waiting.clear()
+            waiting.add(pending)
+            feed()
+            if (waiting.size > 30) {
+                waiting.clear()
+                onError("The decoder is too slow")
+            }
+        }
+    }
+
+    private fun feed() {
+        while (waiting.isNotEmpty() && inputs.isNotEmpty()) {
+            val frame = waiting.removeFirst()
+            val index = inputs.removeFirst()
+            val buffer = decoder.getInputBuffer(index) ?: continue
+            val length = frame.parts.sumOf { it.length }
+            if (length > buffer.capacity()) {
+                inputs.addFirst(index)
+                onError("A frame is too large")
+                return
+            }
+            frame.parts.forEach { buffer.put(it.data, it.offset, it.length) }
+            val time = frame.arrivedNs / 1000
+            started[time] = frame.arrivedNs
+            decoder.queueInputBuffer(index, 0, length, time, if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        }
+    }
+
+    fun takeTimes(onTimes: (Times) -> Unit) {
+        handler.post {
+            onTimes(Times(frames, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6))
+            decodeNs = 0
+            maxNs = 0
+            frames = 0
+        }
+    }
+
+    /** Returns only when the screen is no longer used. */
+    fun stop() {
+        handler.post {
+            stopped = true
+            runCatching { decoder.stop() }
+            decoder.release()
+            thread.quitSafely()
+        }
+        thread.join(2_000)
+    }
+
+    companion object {
+        fun mime(codec: String) = when (codec) {
+            "av1" -> MediaFormat.MIMETYPE_VIDEO_AV1
+            "hevc" -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+
+        private fun decoderFor(mime: String): MediaCodecInfo? =
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                !info.isEncoder && info.isHardwareAccelerated && !info.name.endsWith(".secure") &&
+                    info.supportedTypes.any { it.equals(mime, true) }
+            }
+
+        fun supported(): List<String> = listOf("hevc", "av1", "h264").filter { decoderFor(mime(it)) != null }
+    }
+}

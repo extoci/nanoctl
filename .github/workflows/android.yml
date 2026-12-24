@@ -1,0 +1,27 @@
+name: android
+
+on:
+  pull_request:
+    paths: ["apps/android/**", ".github/workflows/android.yml"]
+  push:
+    branches: [master]
+    paths: ["apps/android/**", ".github/workflows/android.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The runner image includes JDK 17, Gradle and the Android SDK.
+      - run: JAVA_HOME="$JAVA_HOME_17_X64" gradle --console=plain testReleaseUnitTest assembleRelease
