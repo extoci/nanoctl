@@ -673,6 +673,10 @@ impl Duplication {
             if info.LastPresentTime == 0 {
                 return Ok(None);
             }
+            latest
+                .stats
+                .desktop_updates
+                .fetch_add(u64::from(info.AccumulatedFrames), Ordering::Relaxed);
             let dirty_count = self.collect_frame_rects()?;
             if dirty_count == 0 {
                 return Ok(None);

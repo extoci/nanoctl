@@ -371,6 +371,10 @@ pub struct PipelineStats {
     pub backend_ns: AtomicU64,
     pub color_convert_ns: AtomicU64,
     pub capture_ns: AtomicU64,
+    /// Screen updates Windows reported, including those it merged before capture
+    /// took them. Far above `frames_captured` means capture is losing frames.
+    /// Zero on other platforms.
+    desktop_updates: AtomicU64,
     #[cfg(target_os = "windows")]
     dxgi_gpu_copy_bytes: AtomicU64,
     #[cfg(target_os = "windows")]
@@ -402,6 +406,7 @@ pub struct PipelineStats {
 impl PipelineStats {
     fn log(&self) {
         tracing::info!(
+            desktop_updates = self.desktop_updates.load(Ordering::Relaxed),
             frames_captured = self.frames_captured.load(Ordering::Relaxed),
             frames_encoded = self.frames_encoded.load(Ordering::Relaxed),
             skipped_unchanged = self.skipped_unchanged.load(Ordering::Relaxed),
@@ -434,6 +439,7 @@ impl PipelineStats {
             let frames_captured = self.frames_captured.load(Ordering::Relaxed).max(1) as f64;
             let encode_attempts = self.encode_attempts.load(Ordering::Relaxed).max(1) as f64;
             serde_json::json!({
+                "desktopUpdates": self.desktop_updates.load(Ordering::Relaxed),
                 "framesCaptured": self.frames_captured.load(Ordering::Relaxed),
                 "framesEncoded": self.frames_encoded.load(Ordering::Relaxed),
                 "changedEncodes": self.changed_encodes.load(Ordering::Relaxed),
