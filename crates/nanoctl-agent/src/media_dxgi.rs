@@ -269,7 +269,7 @@ fn copy_gpu_frame(
         count = index + 1;
         pixels += u64::from(rect.right - rect.left) * u64::from(rect.bottom - rect.top);
     }
-    device.copy_texture(surface.frame.texture(), texture, &boxes[..count]);
+    surface.frame.copy_from(texture, &boxes[..count])?;
     if count == 0 {
         pixels = u64::from(width) * u64::from(height);
     }
@@ -1613,7 +1613,7 @@ mod tests {
                     enabled.then_some(&[dirty]),
                     split,
                 )?;
-                assert_eq!(device.read_texture(frame.texture())?, pixels);
+                assert_eq!(frame.read_pixels()?, pixels);
                 if i == 0 {
                     held = Some(frame);
                 } else if i == 3 {
@@ -1650,7 +1650,7 @@ mod tests {
             );
             assert!(captured.frame.raw.is_empty());
             assert_eq!(
-                gpu.device().read_texture(gpu.texture()).unwrap().len(),
+                gpu.read_pixels().unwrap().len(),
                 captured.frame.width as usize * captured.frame.height as usize * 4
             );
         } else {
