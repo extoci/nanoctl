@@ -20,6 +20,18 @@ final class WireTests: XCTestCase {
         XCTAssertNil(try host("").logFields["labs"], "an older host does not say")
     }
 
+    func testRouteLabelSaysHowTailscaleReachesTheHost() throws {
+        func label(_ fields: String) throws -> String? {
+            try JSONDecoder().decode(ServerMessage.self, from: Data("{\"type\":\"route\"\(fields)}".utf8)).routeLabel
+        }
+        XCTAssertEqual(try label(#","route":"local""#), "tailnet, local network")
+        XCTAssertEqual(try label(#","route":"direct""#), "tailnet, direct")
+        XCTAssertEqual(try label(#","route":"relay","relay":"fra""#), "tailnet, relay fra")
+        XCTAssertEqual(try label(#","route":"relay","relay":"""#), "tailnet, relay")
+        XCTAssertNil(try label(#","route":"new-kind""#))
+        XCTAssertNil(try label(""))
+    }
+
     func testMailboxOnlyReturnsTheMostRecentFrame() throws {
         let mailbox = PixelMailbox()
         let previous = try XCTUnwrap(mailbox.latest(after: -1)).number

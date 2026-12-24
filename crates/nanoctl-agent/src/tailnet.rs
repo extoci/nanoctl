@@ -50,6 +50,29 @@ pub struct Identity {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How Tailscale carries traffic to one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Both devices are on the same private network.
+    Local,
+    Direct,
+    /// The relay's name, or empty when another device relays.
+    Relay(String),
+}
+
+impl Route {
+    /// The answer to a viewer's `route` request.
+    pub fn message(&self) -> Value {
+        match self {
+            Self::Local => serde_json::json!({"type": "route", "route": "local"}),
+            Self::Direct => serde_json::json!({"type": "route", "route": "direct"}),
+            Self::Relay(name) => {
+                serde_json::json!({"type": "route", "route": "relay", "relay": name})
+            }
+        }
+    }
+}
+
 pub trait Tailnet: Send + Sync {
     fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -59,8 +82,8 @@ pub trait Tailnet: Send + Sync {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    /// Whether traffic to this device goes through a relay. None when unknown.
-    fn relayed(&self, _ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+    /// How traffic reaches one device. None when unknown.
+    fn route(&self, _ip: IpAddr) -> BoxFuture<'_, Option<Route>> {
         Box::pin(async { None })
     }
     fn status(&self) -> BoxFuture<'_, Result<Node>>;
@@ -226,8 +249,8 @@ impl Tailnet for CliTailnet {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move { Ok(parse_paths(&self.command(&["status", "--json"]).await?)) })
     }
-    fn relayed(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
-        Box::pin(async move { parse_relayed(&self.command(&["status", "--json"]).await.ok()?, ip) })
+    fn route(&self, ip: IpAddr) -> BoxFuture<'_, Option<Route>> {
+        Box::pin(async move { parse_route(&self.command(&["status", "--json"]).await.ok()?, ip) })
     }
     fn cert<'a>(
         &'a self,
@@ -369,14 +392,29 @@ pub fn parse_status(value: Value) -> Result<Node> {
     })
 }
 
-fn parse_relayed(status: &Value, ip: IpAddr) -> Option<bool> {
+fn parse_route(status: &Value, ip: IpAddr) -> Option<Route> {
     let ip = ip.to_string();
     let peer = status["Peer"].as_object()?.values().find(|peer| {
         peer["TailscaleIPs"]
             .as_array()
             .is_some_and(|ips| ips.iter().any(|value| *value == ip))
     })?;
-    Some(peer["CurAddr"].as_str().unwrap_or_default().is_empty())
+    let text = |key: &str| peer[key].as_str().unwrap_or_default();
+    if text("CurAddr").is_empty() {
+        let name = if text("PeerRelay").is_empty() {
+            text("Relay")
+        } else {
+            ""
+        };
+        return Some(Route::Relay(name.to_owned()));
+    }
+    let local = text("CurAddr")
+        .parse::<SocketAddr>()
+        .is_ok_and(|address| match address.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        });
+    Some(if local { Route::Local } else { Route::Direct })
 }
 
 fn parse_paths(status: &Value) -> Vec<String> {
@@ -517,8 +555,8 @@ impl Tailnet for LazyTailnet {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move { self.cli().await?.paths().await })
     }
-    fn relayed(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
-        Box::pin(async move { self.cli().await.ok()?.relayed(ip).await })
+    fn route(&self, ip: IpAddr) -> BoxFuture<'_, Option<Route>> {
+        Box::pin(async move { self.cli().await.ok()?.route(ip).await })
     }
     fn cert<'a>(
         &'a self,
@@ -579,6 +617,9 @@ pub struct FakeTailnet {
 
 #[cfg(test)]
 impl Tailnet for FakeTailnet {
+    fn route(&self, _: IpAddr) -> BoxFuture<'_, Option<Route>> {
+        Box::pin(async { Some(Route::Local) })
+    }
     fn status(&self) -> BoxFuture<'_, Result<Node>> {
         Box::pin(async move { Ok(self.node.clone()) })
     }
@@ -593,20 +634,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn relay_use_comes_from_the_matching_device() {
+    fn route_comes_from_the_matching_device() {
         let status = json!({"Peer": {
             "a": {"TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "CurAddr": "", "Relay": "fra"},
             "b": {"TailscaleIPs": ["100.64.0.3"], "CurAddr": "192.0.2.1:41641", "Relay": "fra"},
+            "c": {"TailscaleIPs": ["100.64.0.4"], "CurAddr": "192.168.1.20:41641", "Relay": "fra"},
+            "d": {"TailscaleIPs": ["100.64.0.5"], "CurAddr": "[fe80::1]:41641"},
+            "e": {"TailscaleIPs": ["100.64.0.6"], "PeerRelay": "192.0.2.9:7777", "Relay": "fra"},
         }});
-        let relayed = |ip: &str| parse_relayed(&status, ip.parse().unwrap());
-        assert_eq!(relayed("100.64.0.2"), Some(true));
-        assert_eq!(relayed("fd7a:115c:a1e0::2"), Some(true));
-        assert_eq!(relayed("100.64.0.3"), Some(false));
-        assert_eq!(relayed("100.64.0.4"), None);
-        assert_eq!(
-            parse_relayed(&json!({}), "100.64.0.2".parse().unwrap()),
-            None
-        );
+        let route = |ip: &str| parse_route(&status, ip.parse().unwrap());
+        let fra = Some(Route::Relay("fra".into()));
+        assert_eq!(route("100.64.0.2"), fra);
+        assert_eq!(route("fd7a:115c:a1e0::2"), fra);
+        assert_eq!(route("100.64.0.3"), Some(Route::Direct));
+        assert_eq!(route("100.64.0.4"), Some(Route::Local));
+        assert_eq!(route("100.64.0.5"), Some(Route::Local));
+        assert_eq!(route("100.64.0.6"), Some(Route::Relay(String::new())));
+        assert_eq!(route("100.64.0.7"), None);
+        assert_eq!(parse_route(&json!({}), "100.64.0.2".parse().unwrap()), None);
     }
 
     #[tokio::test]

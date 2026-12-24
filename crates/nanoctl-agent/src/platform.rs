@@ -243,24 +243,34 @@ fn display_capabilities() -> Vec<DisplayCapability> {
 
 pub async fn doctor(config: &AgentConfig) -> DoctorReport {
     let status = crate::tailnet::real(&config.tailnet).status().await;
-    doctor_with_status(config, "tailnet", status)
+    #[cfg(feature = "media")]
+    let encoder = encoder_check(crate::media::probe_encoder(config.quality.encoder));
+    #[cfg(not(feature = "media"))]
+    let encoder = encoder_check();
+    doctor_with_status(config, "tailnet", status, encoder)
 }
 
 /// Avoid a second status query on the viewer's five-second export deadline.
-/// The server resets its snapshot to the default node on poll failure.
+/// The server resets its snapshot to the default node on poll failure. A stream
+/// holds the encoder until it ends, so a new test here would wait and then fail.
 pub fn viewer_doctor(config: &AgentConfig, node: crate::tailnet::Node) -> DoctorReport {
     let status = if node == crate::tailnet::Node::default() {
         Err(anyhow::anyhow!("no current server status"))
     } else {
         Ok(node)
     };
-    doctor_with_status(config, "tailnet (server snapshot)", status)
+    #[cfg(feature = "media")]
+    let encoder = encoder_check(crate::media::cached_encoder_probe(config.quality.encoder));
+    #[cfg(not(feature = "media"))]
+    let encoder = encoder_check();
+    doctor_with_status(config, "tailnet (server snapshot)", status, encoder)
 }
 
 fn doctor_with_status(
     config: &AgentConfig,
     status_name: &'static str,
     status: anyhow::Result<crate::tailnet::Node>,
+    encoder: DoctorCheck,
 ) -> DoctorReport {
     let mut checks = Vec::new();
     checks.push(DoctorCheck {
@@ -308,7 +318,7 @@ fn doctor_with_status(
         },
     });
     checks.push(capture_check());
-    checks.push(encoder_check(config.quality.encoder));
+    checks.push(encoder);
     checks.push(input_check());
     checks.push(audio_check(config.features.system_audio));
     DoctorReport {
@@ -414,20 +424,20 @@ fn input_check() -> DoctorCheck {
     }
 }
 
-fn encoder_check(_preference: crate::config::EncoderPreference) -> DoctorCheck {
-    #[cfg(feature = "media")]
-    {
-        let result = crate::media::probe_encoder(_preference);
-        DoctorCheck {
-            name: "encoder",
-            ok: result.is_ok(),
-            detail: match result {
-                Ok((_, backend)) => format!("{backend} real-time H.264 encoder available"),
-                Err(error) => format!("{error:#}"),
-            },
-        }
+#[cfg(feature = "media")]
+fn encoder_check(probe: anyhow::Result<crate::media::EncoderProbe>) -> DoctorCheck {
+    DoctorCheck {
+        name: "encoder",
+        ok: probe.is_ok(),
+        detail: match probe {
+            Ok((_, backend)) => format!("{backend} real-time H.264 encoder available"),
+            Err(error) => format!("{error:#}"),
+        },
     }
-    #[cfg(not(feature = "media"))]
+}
+
+#[cfg(not(feature = "media"))]
+fn encoder_check() -> DoctorCheck {
     DoctorCheck {
         name: "encoder",
         ok: false,
