@@ -21,7 +21,8 @@ Builds are signed with the local debug key and are not for app stores.
 
 ## Controls
 
-- Controller: pair it with the TV box. It appears on the PC as an Xbox controller.
+- Controller: pair it with the TV box. PlayStation controllers appear on the PC as
+  a DualShock 4, and all others as an Xbox controller.
 - OK on the remote: show or hide the stats.
 - Back on the remote: disconnect.
 

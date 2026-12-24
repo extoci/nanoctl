@@ -52,9 +52,11 @@ class Session(
     @Volatile private var decoderFault = false
     private var pads: Map<Int, Pad> = emptyMap()
     private var padSequence = 0
+    private val named = HashMap<Int, Int>()
     private var lastFullAt = 0L
     private var padRetry: ScheduledFuture<*>? = null
     private var binaryInput = false
+    private var namesPads = false
     private var asksRoute = false
 
     fun start() {
@@ -87,6 +89,7 @@ class Session(
             "hello" -> {
                 val capabilities = message.getJSONObject("host").getJSONObject("capabilities")
                 binaryInput = capabilities.optBoolean("binaryWebSocketInput")
+                namesPads = capabilities.optBoolean("gamepadExtended")
                 asksRoute = capabilities.optBoolean("route")
                 val offered = codecs.filter { codec ->
                     val list = capabilities.optJSONArray("codecs") ?: return@filter codec == "h264"
@@ -277,6 +280,10 @@ class Session(
 
     private fun sendFull() {
         lastFullAt = now()
+        if (namesPads) pads.filter { (slot, pad) -> named[slot] != pad.kind }.forEach { (slot, pad) ->
+            named[slot] = pad.kind
+            sendReliable(Pad.arrival(slot, pad.kind))
+        }
         sendReliable(Pad.full(padSequence++, pads))
     }
 

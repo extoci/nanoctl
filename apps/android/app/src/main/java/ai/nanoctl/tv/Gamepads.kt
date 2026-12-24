@@ -26,7 +26,7 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         slots[device]?.let { return it }
         val free = (0..3).firstOrNull { it !in slots.values } ?: return null
         slots[device] = free
-        pads[free] = Pad()
+        pads[free] = Pad(kind = kind(InputDevice.getDevice(device)))
         return free
     }
 
@@ -35,11 +35,16 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         val slot = slot(event.deviceId) ?: return true
         val pad = pads.getValue(slot)
         val down = event.action == KeyEvent.ACTION_DOWN
-        val next = when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_L2 -> pad.copy(leftTrigger = analog(event, pad.leftTrigger, down, LEFT_TRIGGERS))
-            KeyEvent.KEYCODE_BUTTON_R2 -> pad.copy(rightTrigger = analog(event, pad.rightTrigger, down, RIGHT_TRIGGERS))
+        val unmapped = isUnmapped(event.device)
+        val next = when (val key = if (unmapped) SONY_KEYS[event.keyCode] ?: event.keyCode else event.keyCode) {
+            KeyEvent.KEYCODE_BUTTON_L2 -> pad.copy(leftTriggerClick = down,
+                leftTrigger = if (unmapped) pad.leftTrigger else analog(event, pad.leftTrigger, down, LEFT_TRIGGERS))
+            KeyEvent.KEYCODE_BUTTON_R2 -> pad.copy(rightTriggerClick = down,
+                rightTrigger = if (unmapped) pad.rightTrigger else analog(event, pad.rightTrigger, down, RIGHT_TRIGGERS))
+            TOUCHPAD -> pad.copy(touchpadClick = down)
             else -> {
-                val bit = BUTTONS[event.keyCode] ?: return false
+                // Android turns unused controller buttons into Back or OK.
+                val bit = BUTTONS[key] ?: return KeyEvent.isGamepadButton(key)
                 pad.copy(buttons = if (down) pad.buttons or bit else pad.buttons and bit.inv())
             }
         }
@@ -66,10 +71,17 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         }
         fun trigger(axes: IntArray) =
             (axes.maxOf { event.getAxisValue(it) }.coerceIn(0f, 1f) * 255).roundToInt()
-        update(slot, Pad(
-            buttons, trigger(LEFT_TRIGGERS), trigger(RIGHT_TRIGGERS),
-            stick(event.getAxisValue(MotionEvent.AXIS_X)), stick(-event.getAxisValue(MotionEvent.AXIS_Y)),
-            stick(event.getAxisValue(MotionEvent.AXIS_Z)), stick(-event.getAxisValue(MotionEvent.AXIS_RZ)),
+        // Without a layout, the triggers rest at -1 on axes meant for a stick.
+        fun rawTrigger(axis: Int) = ((event.getAxisValue(axis) + 1) / 2 * 255).roundToInt().coerceIn(0, 255)
+        val unmapped = isUnmapped(event.device)
+        update(slot, pads.getValue(slot).copy(
+            buttons = buttons,
+            leftTrigger = if (unmapped) rawTrigger(MotionEvent.AXIS_RX) else trigger(LEFT_TRIGGERS),
+            rightTrigger = if (unmapped) rawTrigger(MotionEvent.AXIS_RY) else trigger(RIGHT_TRIGGERS),
+            leftX = stick(event.getAxisValue(MotionEvent.AXIS_X)),
+            leftY = stick(-event.getAxisValue(MotionEvent.AXIS_Y)),
+            rightX = stick(event.getAxisValue(MotionEvent.AXIS_Z)),
+            rightY = stick(-event.getAxisValue(MotionEvent.AXIS_RZ)),
         ))
         return true
     }
@@ -92,6 +104,38 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
             KeyEvent.KEYCODE_BUTTON_A to 0x1000, KeyEvent.KEYCODE_BUTTON_B to 0x2000,
             KeyEvent.KEYCODE_BUTTON_X to 0x4000, KeyEvent.KEYCODE_BUTTON_Y to 0x8000,
         )
+
+        private const val TOUCHPAD = KeyEvent.KEYCODE_BUTTON_1
+
+        /** What each key means when Android has no layout for a Sony controller. */
+        internal val SONY_KEYS = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_B to KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_C to KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_X to KeyEvent.KEYCODE_BUTTON_Y,
+            KeyEvent.KEYCODE_BUTTON_Y to KeyEvent.KEYCODE_BUTTON_L1,
+            KeyEvent.KEYCODE_BUTTON_Z to KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_BUTTON_L1 to KeyEvent.KEYCODE_BUTTON_L2,
+            KeyEvent.KEYCODE_BUTTON_R1 to KeyEvent.KEYCODE_BUTTON_R2,
+            KeyEvent.KEYCODE_BUTTON_L2 to KeyEvent.KEYCODE_BUTTON_SELECT,
+            KeyEvent.KEYCODE_BUTTON_R2 to KeyEvent.KEYCODE_BUTTON_START,
+            KeyEvent.KEYCODE_BUTTON_SELECT to KeyEvent.KEYCODE_BUTTON_THUMBL,
+            KeyEvent.KEYCODE_BUTTON_START to KeyEvent.KEYCODE_BUTTON_THUMBR,
+            KeyEvent.KEYCODE_BUTTON_THUMBL to TOUCHPAD,
+        )
+
+        /** Android 11 has no DualSense layout. No mapped controller has C and Z. */
+        private fun isUnmapped(device: InputDevice): Boolean =
+            device.vendorId == SONY &&
+                device.hasKeys(KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_Z).all { it }
+
+        private const val SONY = 0x054c
+
+        private fun kind(device: InputDevice?): Int = when {
+            device?.vendorId != SONY -> Pad.XBOX
+            device.productId == 0x0ce6 || device.productId == 0x0df2 -> Pad.DUALSENSE
+            else -> Pad.DUALSHOCK_4
+        }
 
         /** TV remotes can claim to be gamepads, but they have no sticks. */
         fun isGamepad(device: InputDevice): Boolean =

@@ -1,5 +1,6 @@
 package ai.nanoctl.tv
 
+import android.view.KeyEvent
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -22,6 +23,20 @@ class WireTest {
         assertEquals("0c0601" + "4d" + "8120" + "ff" + "0180" + "0001", hex(Pad.sparse(6, pads)))
         assertEquals("0c0701" + "00", hex(Pad.sparse(7, mapOf(0 to Pad()))))
         assertEquals("020000", hex(Pad.full(0, emptyMap())))
+    }
+
+    @Test fun playStationReportsCarryTheirFlags() {
+        val pads = mapOf(1 to Pad(buttons = 0x4000, kind = Pad.DUALSENSE, rightTriggerClick = true, touchpadClick = true))
+        assertEquals("0f0103000000", hex(Pad.arrival(1, Pad.DUALSENSE)))
+        assertEquals("0200020040" + "0000" + "0000000000000000" + "0d", hex(Pad.full(0, pads)))
+        assertEquals("0c0102" + "81" + "808001" + "0d", hex(Pad.sparse(1, pads)))
+    }
+
+    @Test fun anUnmappedDualSenseStillHasEveryButton() {
+        val keys = Gamepads.SONY_KEYS.values
+        assertEquals("no two buttons share a meaning", keys.size, keys.toSet().size)
+        assertEquals(KeyEvent.KEYCODE_BUTTON_A, Gamepads.SONY_KEYS[KeyEvent.KEYCODE_BUTTON_B])
+        assertEquals(KeyEvent.KEYCODE_BUTTON_START, Gamepads.SONY_KEYS[KeyEvent.KEYCODE_BUTTON_R2])
     }
 
     private val frames = mutableListOf<String>()
