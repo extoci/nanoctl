@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.view.Choreographer
 import android.view.Surface
 
 /** Hardware decoding straight to the screen. */
@@ -23,12 +24,21 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
     private var decodeNs = 0L
     private var maxNs = 0L
     private var frames = 0
+    private var skipped = 0
+    private val pacer = FramePacer()
+    private val onVsync = object : Choreographer.FrameCallback {
+        override fun doFrame(timeNs: Long) {
+            if (stopped) return
+            pacer.onVsync(timeNs)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
     @Volatile var size = ""
         private set
     val name: String
     private val decoder: MediaCodec
 
-    class Times(val frames: Int, val averageMs: Double, val maxMs: Double)
+    class Times(val frames: Int, val skipped: Int, val averageMs: Double, val maxMs: Double)
 
     init {
         val mime = mime(codec)
@@ -66,8 +76,13 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
                 }
                 started.keys.removeAll { it < info.presentationTimeUs }
                 frames++
-                // With a time, Android skips a frame when a newer one is ready.
-                codec.releaseOutputBuffer(index, now)
+                val target = pacer.target(now)
+                if (target != null) {
+                    codec.releaseOutputBuffer(index, target)
+                } else {
+                    skipped++
+                    codec.releaseOutputBuffer(index, false)
+                }
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
@@ -85,6 +100,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
         try {
             decoder.configure(format, surface, null, 0)
             decoder.start()
+            handler.post { Choreographer.getInstance().postFrameCallback(onVsync) }
         } catch (error: Exception) {
             decoder.release()
             thread.quitSafely()
@@ -126,10 +142,11 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
 
     fun takeTimes(onTimes: (Times) -> Unit) {
         handler.post {
-            onTimes(Times(frames, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6))
+            onTimes(Times(frames, skipped, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6))
             decodeNs = 0
             maxNs = 0
             frames = 0
+            skipped = 0
         }
     }
 
@@ -137,6 +154,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
     fun stop() {
         handler.post {
             stopped = true
+            Choreographer.getInstance().removeFrameCallback(onVsync)
             runCatching { decoder.stop() }
             decoder.release()
             thread.quitSafely()
