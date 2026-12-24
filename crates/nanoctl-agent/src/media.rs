@@ -2575,6 +2575,13 @@ impl CaptureEncoder {
         let result = self.encode_captured_frame_inner(captured, max_width, max_height, dirty_rects);
         #[cfg(target_os = "windows")]
         if let Err(error) = &result
+            && error.is::<crate::windows_gpu::TextureUnavailable>()
+        {
+            // A busy texture cannot safely be read back for CPU fallback either.
+            return Ok(Self::dropped_gpu_frame(captured, max_width, max_height));
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = &result
             && crate::windows_gpu::is_device_lost(
                 error,
                 captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
@@ -2792,11 +2799,7 @@ impl CaptureEncoder {
         if frame.raw.is_empty()
             && let Some(gpu) = captured.gpu.as_deref()
         {
-            fallback = Some(Frame::new(
-                frame.width,
-                frame.height,
-                gpu.device().read_texture(gpu.texture())?,
-            ));
+            fallback = Some(Frame::new(frame.width, frame.height, gpu.read_pixels()?));
         }
         let dimensions = (target_width, target_height);
         let scaled = dimensions != (source_width, source_height);

@@ -779,11 +779,19 @@ mod tests {
                 bgra[i + 3] = 255;
             }
         }
+        let source = gpu_dev
+            .create_texture(
+                w,
+                h,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                0,
+            )
+            .unwrap();
         {
             let _g = gpu_dev.lock_context();
             unsafe {
                 gpu_dev.context().UpdateSubresource(
-                    tex.texture(),
+                    &source,
                     0,
                     None,
                     bgra.as_ptr().cast(),
@@ -794,6 +802,7 @@ mod tests {
             }
         }
 
+        tex.copy_from(&source, &[]).unwrap();
         for codec in [VideoCodec::H264, VideoCodec::Hevc] {
             let mut enc = WindowsNvencEncoder::with_codec(
                 codec,

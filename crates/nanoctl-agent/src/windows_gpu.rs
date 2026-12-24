@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
-    IDXGIDevice1, IDXGIResource,
+    IDXGIDevice1, IDXGIKeyedMutex, IDXGIResource,
 };
 use windows::core::Interface;
 
@@ -310,7 +310,7 @@ impl GpuDevice {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: bind_flags,
             CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
         };
         let mut texture = None;
         if unsafe {
@@ -326,7 +326,9 @@ impl GpuDevice {
                 .and_then(|res| unsafe { res.GetSharedHandle().ok() })
                 .filter(|handle| !handle.is_invalid())
                 .map(|handle| handle.0 as usize);
-            return Ok((texture, handle));
+            if handle.is_some() {
+                return Ok((texture, handle));
+            }
         }
         let texture = self.create_texture(width, height, format, bind_flags)?;
         Ok((texture, None))
@@ -342,7 +344,7 @@ impl GpuDevice {
         texture.context("OpenSharedResource returned no texture")
     }
 
-    pub fn copy_texture(
+    fn copy_texture(
         &self,
         destination: &ID3D11Texture2D,
         source: &ID3D11Texture2D,
@@ -782,6 +784,17 @@ pub fn texture_is_unshared(texture: &ID3D11Texture2D) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct TextureUnavailable(windows::core::HRESULT);
+
+impl std::fmt::Display for TextureUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DXGI texture acquisition failed: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for TextureUnavailable {}
+
 pub struct GpuTexture {
     // Drop views and cross-device handles before the owning capture texture and device.
     input_view: CachedInputView,
@@ -816,8 +829,41 @@ impl GpuTexture {
         &self.device
     }
 
-    pub fn texture(&self) -> &ID3D11Texture2D {
-        &self.texture
+    // Flush submits commands but does not wait for a different device to see
+    // the pixels. Use the mutex on the device-local view for every access.
+    // Key zero allows repeated reads, skipped frames and pool reuse in any order.
+    fn with_access<T>(
+        &self,
+        texture: &ID3D11Texture2D,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !self.is_shareable() {
+            return work();
+        }
+        let mutex = texture.cast::<IDXGIKeyedMutex>()?;
+        // AcquireSync can return positive WAIT_TIMEOUT or WAIT_ABANDONED.
+        // The generated Result wrapper treats both as success. Only S_OK owns it.
+        // Bound contention to about one refresh at 60 Hz.
+        const WAIT_MS: u32 = 16;
+        let status = unsafe { (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, WAIT_MS) };
+        status.ok().context("cannot acquire DXGI capture texture")?;
+        if status != windows::Win32::Foundation::S_OK {
+            return Err(TextureUnavailable(status).into());
+        }
+        let result = work();
+        unsafe { mutex.ReleaseSync(0) }.context("cannot release DXGI capture texture")?;
+        result
+    }
+
+    pub fn copy_from(&self, source: &ID3D11Texture2D, regions: &[D3D11_BOX]) -> Result<()> {
+        self.with_access(&self.texture, || {
+            self.device.copy_texture(&self.texture, source, regions);
+            Ok(())
+        })
+    }
+
+    pub fn read_pixels(&self) -> Result<Vec<u8>> {
+        self.with_access(&self.texture, || self.device.read_texture(&self.texture))
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -864,14 +910,16 @@ impl GpuTexture {
         output_view_cache: &CachedOutputView,
     ) -> Result<()> {
         let input = self.texture_for_device(target)?;
-        target.convert_bgra_to_nv12_cached(
-            &input,
-            (self.width, self.height),
-            &self.input_view,
-            output,
-            output_dims,
-            output_view_cache,
-        )
+        self.with_access(&input, || {
+            target.convert_bgra_to_nv12_cached(
+                &input,
+                (self.width, self.height),
+                &self.input_view,
+                output,
+                output_dims,
+                output_view_cache,
+            )
+        })
     }
 }
 
@@ -996,85 +1044,70 @@ mod tests {
             Err(_) => return,
         };
         let output_view = Mutex::new(None);
-        let bgra = vec![[48_u8, 112, 176, 255]; (width * height) as usize]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let upload_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut upload = None;
-        unsafe {
-            capture_device
-                .device()
-                .CreateTexture2D(&upload_desc, None, Some(&mut upload))
-                .unwrap();
-        }
-        let upload = upload.unwrap();
-        {
-            let _guard = capture_device.lock_context();
-            unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                capture_device
-                    .context
-                    .Map(&upload, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
-                    .unwrap();
-                for row in 0..height as usize {
-                    let dst = (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize);
-                    let src = &bgra[row * width as usize * 4..(row + 1) * width as usize * 4];
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        let upload = capture_device
+            .create_texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0)
+            .unwrap();
+        assert!(capture_tex.is_shareable());
+        // A busy encoder must prevent both overwriting and reading its input.
+        let opened = capture_tex.texture_for_device(&encode_device).unwrap();
+        capture_tex
+            .with_access(&opened, || {
+                let error = capture_tex.copy_from(&upload, &[]).unwrap_err();
+                assert!(error.is::<TextureUnavailable>());
+                let error = capture_tex.read_pixels().unwrap_err();
+                assert!(error.is::<TextureUnavailable>());
+                Ok(())
+            })
+            .unwrap();
+        // Move a bright band every frame, including after both views are cached.
+        // Reading the capture texture first would force the copy to finish and
+        // mask a missing handoff between the two D3D11 devices.
+        for x in (0..width - 8).step_by(4) {
+            let bgra: Vec<u8> = (0..width * height)
+                .flat_map(|i| {
+                    if (x..x + 8).contains(&(i % width)) {
+                        [208, 208, 208, 255]
+                    } else {
+                        [48, 112, 176, 255]
+                    }
+                })
+                .collect();
+            {
+                let _guard = capture_device.lock_context();
+                unsafe {
+                    capture_device.context().UpdateSubresource(
+                        &upload,
+                        0,
+                        None,
+                        bgra.as_ptr().cast(),
+                        width * 4,
+                        0,
+                    );
                 }
-                capture_device.context.Unmap(&upload, 0);
             }
-        }
-        capture_device.copy_texture(capture_tex.texture(), &upload, &[]);
-        // CPU fallback must read the same shared texture used for GPU-direct input.
-        let mut capture_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { capture_tex.texture().GetDesc(&mut capture_desc) };
-        assert_ne!(
-            capture_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED.0 as u32,
-            0
-        );
-        assert_eq!(
-            capture_device.read_texture(capture_tex.texture()).unwrap(),
-            bgra
-        );
-
-        // Run twice so both cache-miss and cache-hit view paths are exercised.
-        for _ in 0..2 {
+            capture_tex.copy_from(&upload, &[]).unwrap();
             capture_tex
                 .convert_to_nv12_on(&encode_device, &output, (width, height), &output_view)
                 .unwrap();
-        }
-        assert!(texture_is_unshared(&output));
-        let gpu_nv12 = encode_device.read_texture(&output).unwrap();
-        let mut cpu_nv12 = Vec::new();
-        crate::nv12::pixels_to_nv12(
-            &bgra,
-            width,
-            height,
-            crate::pixel_format::PixelFormat::Bgra,
-            &mut cpu_nv12,
-        )
-        .unwrap();
-        assert_eq!(gpu_nv12.len(), cpu_nv12.len());
-        for (index, (gpu, cpu)) in gpu_nv12.iter().zip(cpu_nv12.iter()).enumerate() {
-            assert!(
-                gpu.abs_diff(*cpu) <= 3,
-                "byte {index}: gpu {gpu} != cpu {cpu}"
-            );
+            assert!(texture_is_unshared(&output));
+            let gpu_nv12 = encode_device.read_texture(&output).unwrap();
+            let mut cpu_nv12 = Vec::new();
+            crate::nv12::pixels_to_nv12(
+                &bgra,
+                width,
+                height,
+                crate::pixel_format::PixelFormat::Bgra,
+                &mut cpu_nv12,
+            )
+            .unwrap();
+            assert_eq!(gpu_nv12.len(), cpu_nv12.len());
+            for (index, (gpu, cpu)) in gpu_nv12.iter().zip(cpu_nv12.iter()).enumerate() {
+                assert!(
+                    gpu.abs_diff(*cpu) <= 3,
+                    "band at {x}, byte {index}: gpu {gpu} != cpu {cpu}"
+                );
+            }
+            assert_eq!(capture_tex.read_pixels().unwrap(), bgra);
         }
     }
 
