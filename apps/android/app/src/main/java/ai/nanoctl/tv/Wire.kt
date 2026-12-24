@@ -54,8 +54,19 @@ data class Pad(
     val leftY: Int = 0,
     val rightX: Int = 0,
     val rightY: Int = 0,
+    val kind: Int = XBOX,
+    val leftTriggerClick: Boolean = false,
+    val rightTriggerClick: Boolean = false,
+    val touchpadClick: Boolean = false,
 ) {
     companion object {
+        const val XBOX = 1
+        const val DUALSHOCK_4 = 2
+        const val DUALSENSE = 3
+
+        /** Input kind 15: tells the PC which controller to imitate. */
+        fun arrival(slot: Int, kind: Int): ByteArray = byteArrayOf(15, slot.toByte(), kind.toByte(), 0, 0, 0)
+
         /** Input kind 2: the complete state of every slot. */
         fun full(sequence: Int, pads: Map<Int, Pad>): ByteArray {
             val out = Wire.buffer(3 + pads.size * 13)
@@ -63,7 +74,7 @@ data class Pad(
             for ((_, pad) in pads.toSortedMap()) {
                 out.putShort(pad.buttons.toShort()).put(pad.leftTrigger.toByte()).put(pad.rightTrigger.toByte())
                 pad.axes().forEach { out.putShort(it.toShort()) }
-                out.put(0)
+                out.put(pad.playStationFlags().toByte())
             }
             return out.array()
         }
@@ -90,6 +101,8 @@ data class Pad(
                 pad.axes().forEachIndexed { index, value ->
                     if (value != 0) { fields = fields or (8 shl index); out.putShort(value.toShort()) }
                 }
+                val flags = pad.playStationFlags()
+                if (flags != 0) { fields = fields or 0x80; out.put(flags.toByte()) }
                 out.put(at, fields.toByte())
             }
             return out.array().copyOf(out.position())
@@ -97,6 +110,10 @@ data class Pad(
 
         private fun mask(pads: Map<Int, Pad>) = pads.keys.fold(0) { mask, slot -> mask or (1 shl slot) }.toByte()
     }
+
+    private fun playStationFlags(): Int =
+        if (kind == XBOX) 0
+        else 1 or (if (leftTriggerClick) 2 else 0) or (if (rightTriggerClick) 4 else 0) or (if (touchpadClick) 8 else 0)
 
     private fun axes() = intArrayOf(leftX, leftY, rightX, rightY)
 }
