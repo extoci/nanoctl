@@ -1,2 +1,8 @@
+[build]
+# Share compiled dependencies between worktrees and temporary target directories. Finished
+# binaries still go to each checkout's own `target`. CI overrides this, because its cache
+# action only saves `target`. `bun run clean:builds` removes old nanoctl builds from here.
+build-dir = "{cargo-cache-home}/nanoctl-build"
+
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "link-arg=-Wl,-rpath,/usr/lib/swift"]

@@ -12,6 +12,12 @@ bun run audit
 cargo test --locked --features udp --manifest-path crates/nanoctl-agent/Cargo.toml
 ```
 
+Worktrees share compiled dependencies in `$CARGO_HOME/nanoctl-build`, so a new
+worktree only compiles nanoctl itself. Finished binaries stay in each checkout's
+own `target`. Builds that share the directory take turns. Run
+`bun run clean:builds` to remove nanoctl builds older than three days and keep
+the dependencies. `cargo clean` deletes the shared directory for every worktree.
+
 The UDP tests use real loopback sockets to verify bootstrap, ping, packet
 repair, and recovery of bitrate after congestion. The shared input queue tests
 cover ordered key/text bursts, the final gamepad release under queue pressure,

@@ -26,6 +26,10 @@ concurrency:
   group: pr-build-${{ github.event.pull_request.number || inputs.pr }}-${{ github.event.label.name || 'upload-build' }}
   cancel-in-progress: true
 
+env:
+  # Keep build files in `target`, where the cache action looks for them.
+  CARGO_BUILD_BUILD_DIR: "{workspace-root}/target"
+
 jobs:
   authorize:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'upload-build'

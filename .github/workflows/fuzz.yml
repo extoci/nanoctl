@@ -16,6 +16,10 @@ concurrency:
   group: fuzz-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Keep build files in `target`, where the cache action looks for them.
+  CARGO_BUILD_BUILD_DIR: "{workspace-root}/target"
+
 jobs:
   update-envelope:
     runs-on: ubuntu-24.04

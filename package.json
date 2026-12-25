@@ -25,6 +25,7 @@
     "evidence:network": "bun run scripts/verify-network-evidence.ts",
     "evidence:performance": "bun run scripts/verify-performance-evidence.ts",
     "clean": "bun run scripts/clean.ts",
+    "clean:builds": "bun run scripts/clean-builds.ts",
     "bench": "bun scripts/perfbench/cli.ts",
     "bench:validate": "bun scripts/perfbench/cli.ts validate"
   },
