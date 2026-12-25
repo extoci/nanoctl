@@ -1007,36 +1007,24 @@ mod tests {
         assert_eq!(second.len(), 48 * 36 * 4);
     }
 
-    #[test]
-    fn parallel_bands_match_single_threaded_resizer() {
-        for (sw, sh, tw, th) in [
-            (2560u32, 1440u32, 1920u32, 1080u32),
-            (1920, 1080, 1280, 720),
-            (1920, 1080, 1890, 1064),
-            (1919, 1079, 1889, 1063),
-            (1921, 1081, 1277, 719),
-            (2573, 1447, 1913, 1073),
-            (1081, 1921, 721, 1279),
-            (853, 479, 641, 359),
-            (127, 97, 83, 67),
-            (83, 67, 127, 97),
-            (541, 3, 193, 67),
-            (17, 199, 103, 131),
-            (1, 1, 7, 67),
-        ]
-        .into_iter()
-        .chain((0..12).map(|i| (1913 + 2 * i, 1073 + 2 * i, 1877 + 2 * i, 1049 + i)))
-        {
-            let mut src = vec![0u8; sw as usize * sh as usize * 4];
-            let mut state = 0x1234_5678_u32;
-            for b in &mut src {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                *b = state as u8;
-            }
+    /// Resizes noise at each size on 2 to 8 threads, and requires every byte to be
+    /// within 1 of the single-threaded result.
+    fn assert_parallel_bands_match(sizes: &[(u32, u32, u32, u32)]) {
+        let source_len = |sw: u32, sh: u32| sw as usize * sh as usize * 4;
+        // Every size reads a prefix of one noise stream. Unoptimized test builds
+        // spend seconds per frame generating it, so do that only once.
+        let mut noise = vec![0u8; sizes.iter().map(|s| source_len(s.0, s.1)).max().unwrap()];
+        let mut state = 0x1234_5678_u32;
+        for b in &mut noise {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *b = state as u8;
+        }
+        for (sw, sh, tw, th) in sizes.iter().copied() {
+            let src = &noise[..source_len(sw, sh)];
             let mut single = Resizer::new();
-            let s = ImageRef::new(sw, sh, &src, PixelType::U8x4).unwrap();
+            let s = ImageRef::new(sw, sh, src, PixelType::U8x4).unwrap();
             let mut expected = Image::new(tw, th, PixelType::U8x4);
             single
                 .resize(
@@ -1055,15 +1043,18 @@ mod tests {
                 };
                 // Force the parallel path even for small frames and on one CPU.
                 let actual = parallel
-                    .resize_into_with_threshold(&src, sw, sh, tw, th, 0)
+                    .resize_into_with_threshold(src, sw, sh, tw, th, 0)
                     .unwrap();
                 assert_eq!(actual.len(), expected.buffer().len());
+                // Bands nearly always match exactly. Comparing whole chunks first
+                // keeps the per-byte walk, slow without optimization, for the rest.
                 let max_diff = actual
-                    .iter()
-                    .zip(expected.buffer())
-                    .map(|(a, b)| a.abs_diff(*b))
+                    .chunks(256)
+                    .zip(expected.buffer().chunks(256))
+                    .filter(|(a, b)| a != b)
+                    .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)))
                     .max()
-                    .unwrap();
+                    .unwrap_or(0);
                 assert!(
                     max_diff <= 1,
                     "{sw}x{sh}->{tw}x{th}, {threads} threads: drifted by {max_diff}"
@@ -1071,6 +1062,48 @@ mod tests {
                 assert_eq!(parallel.workers.len(), threads - 1);
             }
         }
+    }
+
+    fn near_native_sizes(range: std::ops::Range<u32>) -> Vec<(u32, u32, u32, u32)> {
+        range
+            .map(|i| (1913 + 2 * i, 1073 + 2 * i, 1877 + 2 * i, 1049 + i))
+            .collect()
+    }
+
+    // These sizes are split over several tests so they fill idle test threads.
+    // As one test they ran alone for up to a minute after the suite was done.
+    #[test]
+    fn parallel_bands_match_single_threaded_resizer() {
+        assert_parallel_bands_match(&[
+            (2560u32, 1440u32, 1920u32, 1080u32),
+            (1920, 1080, 1280, 720),
+            (1920, 1080, 1890, 1064),
+            (1919, 1079, 1889, 1063),
+            (1921, 1081, 1277, 719),
+            (2573, 1447, 1913, 1073),
+            (1081, 1921, 721, 1279),
+            (853, 479, 641, 359),
+            (127, 97, 83, 67),
+            (83, 67, 127, 97),
+            (541, 3, 193, 67),
+            (17, 199, 103, 131),
+            (1, 1, 7, 67),
+        ]);
+    }
+
+    #[test]
+    fn parallel_bands_match_single_threaded_resizer_near_native_0_to_3() {
+        assert_parallel_bands_match(&near_native_sizes(0..4));
+    }
+
+    #[test]
+    fn parallel_bands_match_single_threaded_resizer_near_native_4_to_7() {
+        assert_parallel_bands_match(&near_native_sizes(4..8));
+    }
+
+    #[test]
+    fn parallel_bands_match_single_threaded_resizer_near_native_8_to_11() {
+        assert_parallel_bands_match(&near_native_sizes(8..12));
     }
 
     #[test]
