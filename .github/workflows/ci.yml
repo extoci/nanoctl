@@ -207,11 +207,49 @@ jobs:
         timeout-minutes: 10
         run: ./scripts/windows-upgrade.test.ps1 -BinaryPath crates/nanoctl-agent/target/debug/nanoctl.exe
 
+  release-needed:
+    # A release tag promotes the artifacts built for its own commit. Once a version is tagged,
+    # later commits that still carry it cannot be released, so building them is wasted. Only an
+    # exact answer skips the build; an API error fails the job rather than losing a release.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - name: Decide whether this commit can still be released
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "build=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="$(gh api "repos/${GITHUB_REPOSITORY}/contents/package.json?ref=${GITHUB_SHA}" \
+            --jq '.content | @base64d | fromjson | .version')"
+          test -n "$version"
+          # Exact match only: matching-refs also returns tags that merely start with this name.
+          tagged="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v${version}" \
+            --jq ".[] | select(.ref == \"refs/tags/v${version}\") | .ref")"
+          build=true
+          if [ -n "$tagged" ]; then
+            # The commits endpoint peels annotated tags to the commit they release.
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/v${version}" --jq .sha)"
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "v${version} was already released from ${tag_sha}; skipping release builds."
+              build=false
+            fi
+          fi
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+
   release-candidate:
     # This is the single artifact-producing build for a master commit. The tag workflow promotes
     # these immutable artifacts instead of compiling the same commit on a second set of runners.
-    needs: checks
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    needs: [checks, release-needed]
+    if: needs.release-needed.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -296,8 +334,8 @@ jobs:
           retention-days: 30
 
   release-ios-candidate:
-    needs: checks
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    needs: [checks, release-needed]
+    if: needs.release-needed.outputs.build == 'true'
     runs-on: macos-26
     timeout-minutes: 30
     defaults:
