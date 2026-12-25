@@ -198,11 +198,11 @@ jobs:
           - os: macos-15
             part: all
           - os: windows-2025
-            part: lint-udp
+            part: lint
           - os: windows-2025
             part: media
           - os: windows-2025
-            part: native
+            part: udp-native
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -211,11 +211,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # The native part builds the same dependencies as the media part, so
-          # they share a cache that only the media part writes.
-          key: agent-${{ matrix.os }}${{ matrix.part == 'lint-udp' && '-lint-udp' || '' }}
+          # The udp-native part builds the same dependencies as the media part,
+          # so they share a cache that only the media part writes.
+          key: agent-${{ matrix.os }}${{ matrix.part == 'lint' && '-lint' || '' }}
           workspaces: crates/nanoctl-agent
-          save-if: ${{ github.event_name != 'pull_request' && matrix.part != 'native' }}
+          save-if: ${{ github.event_name != 'pull_request' && matrix.part != 'udp-native' }}
       - name: Exclude build outputs from Defender
         if: runner.os == 'Windows'
         shell: pwsh
@@ -226,7 +226,7 @@ jobs:
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
       - name: Validate PowerShell package scripts
-        if: matrix.part == 'lint-udp'
+        if: matrix.part == 'lint'
         shell: pwsh
         run: |
           $parseErrors = @()
@@ -245,29 +245,29 @@ jobs:
             exit 1
           }
       - name: Clippy (udp)
-        if: matrix.part == 'all' || matrix.part == 'lint-udp'
+        if: matrix.part == 'all' || matrix.part == 'lint'
         run: cargo clippy --all-targets --features udp --manifest-path crates/nanoctl-agent/Cargo.toml -- -D warnings
       - name: Clippy (media)
-        if: matrix.part == 'all' || matrix.part == 'lint-udp'
+        if: matrix.part == 'all' || matrix.part == 'lint'
         run: cargo clippy --all-targets --features media --manifest-path crates/nanoctl-agent/Cargo.toml -- -D warnings
       - name: Test (udp)
-        if: matrix.part == 'all' || matrix.part == 'lint-udp'
+        if: matrix.part == 'all' || matrix.part == 'udp-native'
         run: cargo test --features udp --manifest-path crates/nanoctl-agent/Cargo.toml
       - name: Test (media)
         if: matrix.part == 'all' || matrix.part == 'media'
         run: cargo test --features media --manifest-path crates/nanoctl-agent/Cargo.toml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        if: matrix.part == 'native'
+        if: matrix.part == 'udp-native'
         with:
           bun-version: 1.3.14
       - name: Build native UDP input fixture
-        if: matrix.part == 'native'
+        if: matrix.part == 'udp-native'
         run: cargo build --locked --features media --manifest-path crates/nanoctl-agent/Cargo.toml
       - name: Verify native UDP gamepad forwarding
-        if: matrix.part == 'native'
+        if: matrix.part == 'udp-native'
         run: bun scripts/verify-udp-gamepad.ts crates/nanoctl-agent/target/debug/nanoctl.exe
       - name: Verify upgrade from the per-user install
-        if: matrix.part == 'native'
+        if: matrix.part == 'udp-native'
         shell: pwsh
         timeout-minutes: 10
         run: ./scripts/windows-upgrade.test.ps1 -BinaryPath crates/nanoctl-agent/target/debug/nanoctl.exe
