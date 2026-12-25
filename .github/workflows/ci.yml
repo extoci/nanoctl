@@ -216,8 +216,10 @@ jobs:
           key: agent-${{ matrix.os }}${{ matrix.part == 'lint' && '-lint' || '' }}
           workspaces: crates/nanoctl-agent
           save-if: ${{ github.event_name != 'pull_request' && matrix.part != 'udp-native' }}
+      # Only makes builds faster, and fails now and then when Defender is not up yet.
       - name: Exclude build outputs from Defender
         if: runner.os == 'Windows'
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
