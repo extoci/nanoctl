@@ -269,6 +269,10 @@ impl UdpPacer {
     const FRAME_BURST_CAP: f64 = (48 * 1024) as f64;
     const CONGESTION_MEMORY: Duration = Duration::from_secs(4);
     const CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(2);
+    // A game that fills the host delays Pongs by 10 to 20 ms on an idle LAN.
+    // Spreading frames cannot shorten that delay, it only adds to it. This is
+    // the same allowance that the bitrate controller uses.
+    const RTT_ALLOWANCE_MS: u32 = 30;
 
     fn new(now: Instant) -> Self {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
@@ -371,7 +375,7 @@ impl UdpPacer {
         let inflated = match self.rtt_floor_ms {
             Some(floor) if rtt_ms > 0 => {
                 let floor = u32::from(floor).max(2);
-                u32::from(rtt_ms) > floor + floor / 2 + 8
+                u32::from(rtt_ms) > floor + (floor / 2 + 8).max(Self::RTT_ALLOWANCE_MS)
             }
             _ => false,
         };
@@ -4474,6 +4478,51 @@ mod tests {
             spread > Duration::from_millis(5),
             "RTT inflation must restore spreading, got {spread:?}"
         );
+    }
+
+    #[test]
+    fn busy_game_host_keeps_bursting_on_a_clean_lan() {
+        // Once-a-second reports from an Android TV on Wi-Fi. A pause menu, then
+        // a game that fills the host, then the menu again: (RTT ms, fps, Mbps).
+        // No frame was lost, and the RTT rose while the bitrate fell.
+        let reports = [
+            (6, 62, 5.1),
+            (9, 60, 6.3),
+            (8, 60, 9.7),
+            (7, 60, 15.8),
+            (7, 60, 26.1),
+            (7, 59, 26.8),
+            (13, 35, 14.8),
+            (15, 36, 15.6),
+            (20, 37, 15.4),
+            (23, 36, 16.2),
+            (24, 34, 15.6),
+            (19, 40, 17.7),
+            (17, 35, 14.7),
+            (11, 58, 25.7),
+            (11, 60, 26.9),
+        ];
+        let mut now = Instant::now();
+        let mut pacer = UdpPacer::new(now);
+        let mut gameplay = Vec::new();
+        for (rtt, fps, mbps) in reports {
+            let bytes = (mbps * 1e6 / 8.0 / f64::from(fps)) as usize;
+            for _ in 0..fps {
+                let spread = simulate_frame(&mut pacer, bytes, 30_000, false, &mut now);
+                if fps <= 40 {
+                    gameplay.push(spread);
+                }
+                now += Duration::from_secs_f64(1.0 / f64::from(fps)).saturating_sub(spread);
+            }
+            pacer.note_link_stats(fps, 0, rtt, now);
+        }
+        gameplay.sort();
+        let (median, longest) = (gameplay[gameplay.len() / 2], *gameplay.last().unwrap());
+        println!("gameplay frame send time: median {median:?}, longest {longest:?}");
+        assert!(longest < Duration::from_millis(3), "{median:?} {longest:?}");
+        // A real queue still restores spreading at once.
+        pacer.note_link_stats(60, 0, 40, now);
+        assert!(pacer.clean_until.is_none());
     }
 
     #[test]
