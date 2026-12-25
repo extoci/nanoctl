@@ -136,8 +136,57 @@ jobs:
       - run: bun run test
       - run: bun run audit
 
+  # Skips the slow native jobs on pull requests that cannot affect them. Pushes to master still
+  # run everything. It fails open: if the file list cannot be read, or a path is not known to be
+  # irrelevant, the jobs run.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      agent: ${{ steps.detect.outputs.agent }}
+      desktop: ${{ steps.detect.outputs.desktop }}
+    steps:
+      - name: Detect affected apps
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          agent=true
+          desktop=true
+          # The API lists at most 3000 files, and a rename also lists the path it left.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$CHANGED_FILES" -lt 3000 ] &&
+            files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')" && [ -n "$files" ]; then
+            agent=false
+            desktop=false
+            while IFS= read -r file; do
+              case "$file" in
+                apps/ios/* | docs/* | .github/workflows/ios.yml | README.md | AGENTS.md | LICENSE) ;;
+                apps/desktop/*) desktop=true ;;
+                crates/*) agent=true ;;
+                *)
+                  agent=true
+                  desktop=true
+                  ;;
+              esac
+            done <<<"$files"
+          fi
+          echo "agent=$agent desktop=$desktop"
+          {
+            echo "agent=$agent"
+            echo "desktop=$desktop"
+          } >>"$GITHUB_OUTPUT"
+
   agent:
-    needs: checks
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.agent != 'false' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -374,6 +423,8 @@ jobs:
           retention-days: 30
 
   desktop-windows:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.desktop != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
