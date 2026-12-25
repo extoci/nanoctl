@@ -198,9 +198,9 @@ jobs:
           - os: macos-15
             part: all
           - os: windows-2025
-            part: lint
+            part: lint-udp
           - os: windows-2025
-            part: test
+            part: media
           - os: windows-2025
             part: native
     steps:
@@ -211,9 +211,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Lint caches only check metadata. The native part reuses the test
-          # part's dependency build, and only the test part writes that cache.
-          key: agent-${{ matrix.os }}${{ matrix.part == 'lint' && '-lint' || '' }}
+          # The native part builds the same dependencies as the media part, so
+          # they share a cache that only the media part writes.
+          key: agent-${{ matrix.os }}${{ matrix.part == 'lint-udp' && '-lint-udp' || '' }}
           workspaces: crates/nanoctl-agent
           save-if: ${{ github.event_name != 'pull_request' && matrix.part != 'native' }}
       - name: Exclude build outputs from Defender
@@ -226,7 +226,7 @@ jobs:
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
       - name: Validate PowerShell package scripts
-        if: matrix.part == 'lint'
+        if: matrix.part == 'lint-udp'
         shell: pwsh
         run: |
           $parseErrors = @()
@@ -245,16 +245,16 @@ jobs:
             exit 1
           }
       - name: Clippy (udp)
-        if: matrix.part == 'all' || matrix.part == 'lint'
+        if: matrix.part == 'all' || matrix.part == 'lint-udp'
         run: cargo clippy --all-targets --features udp --manifest-path crates/nanoctl-agent/Cargo.toml -- -D warnings
       - name: Clippy (media)
-        if: matrix.part == 'all' || matrix.part == 'lint'
+        if: matrix.part == 'all' || matrix.part == 'lint-udp'
         run: cargo clippy --all-targets --features media --manifest-path crates/nanoctl-agent/Cargo.toml -- -D warnings
       - name: Test (udp)
-        if: matrix.part == 'all' || matrix.part == 'test'
+        if: matrix.part == 'all' || matrix.part == 'lint-udp'
         run: cargo test --features udp --manifest-path crates/nanoctl-agent/Cargo.toml
       - name: Test (media)
-        if: matrix.part == 'all' || matrix.part == 'test'
+        if: matrix.part == 'all' || matrix.part == 'media'
         run: cargo test --features media --manifest-path crates/nanoctl-agent/Cargo.toml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: matrix.part == 'native'
