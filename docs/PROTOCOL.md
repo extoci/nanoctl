@@ -3,7 +3,38 @@
 The host exposes its native-client API over tailnet HTTPS on port 7337.
 Every request and WebSocket upgrade is authorized through Tailscale whois.
 Types and validators live in `packages/protocol`. SDP and ICE signaling are not
-accepted. There is no browser viewer or RTP fallback.
+accepted. There is no RTP fallback.
+
+## Web viewer prototype
+
+Build the host with `cargo build --release --features media,web-viewer --manifest-path crates/nanoctl-agent/Cargo.toml`.
+Start it as usual. On another device on the tailnet, open the host's HTTPS
+address with `/viewer` appended. Select **Connect** to replace any active
+viewer. Use a browser with WebTransport certificate pinning and H.264 WebCodecs
+support. This prototype supports video, pointer, wheel and keyboard input.
+Audio, clipboard, controllers and video FEC are unavailable.
+
+The page requests `web=1&udp=1&codecs=h264&audio=0&maxFps=60` on the existing
+WebSocket. After `hello.udp`, each `web-path` message supplies a one-use URL,
+the SHA-256 certificate hash as an array of bytes and a `direct` boolean.
+The host checks the page origin and the URL. The first path also requires
+the same source IP as the WebSocket. Use the host's own HTTPS listener.
+The WebSocket carries reliable input and owns both paths. Closing it ends
+the browser session.
+
+With the [direct connection Lab](OPERATIONS.md#direct-connection) enabled,
+the host checks for a Tailscale relay after three seconds. Only then does
+it use STUN to find a public IPv4 address for a second QUIC listener. The
+listener accepts a single authorized connection within eight seconds. This
+path bypasses Tailscale's UDP rules. There are no router configuration changes
+or browser-side port probes. Restrictive NATs can prevent this path from working.
+
+The browser compares five round trips on each path. The bridge echoes a
+zero byte followed by an eight-byte timestamp without touching the UDP
+session. If the direct median is over 10% lower, a normal UDP Hello moves
+the session. Video is sent on one path at a time. If the direct connection
+closes or stops returning Pongs for 1.25 seconds, the viewer sends Hello
+on the original path.
 
 ## HTTP
 

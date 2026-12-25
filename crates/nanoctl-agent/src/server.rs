@@ -584,7 +584,12 @@ pub fn valid_origin(headers: &HeaderMap, tls: bool, serve: bool) -> bool {
 }
 
 pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "web-viewer")]
+    let router = router
+        .route("/viewer", get(viewer))
+        .route("/viewer.js", get(viewer));
+    router
         .route("/v1/info", get(info))
         .route("/v1/debug", get(debug_report))
         .route(
@@ -600,13 +605,38 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
         .layer(middleware::from_fn(security_headers))
 }
 
+#[cfg(feature = "web-viewer")]
+async fn viewer(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = state.authenticate(peer, &headers, false, tls).await {
+        return forbidden(error);
+    }
+    if uri.path() == "/viewer.js" {
+        return (
+            [(header::CONTENT_TYPE, "text/javascript")],
+            include_str!("web_viewer/viewer.js"),
+        )
+            .into_response();
+    }
+    // QUIC uses a different, ephemeral port for each authenticated path.
+    let mut page = axum::response::Html(include_str!("web_viewer/index.html")).into_response();
+    page.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' https:; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    page
+}
+
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
-    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
     headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     response
 }
@@ -825,8 +855,30 @@ async fn connect(
         Ok(result) => result,
         Err(error) => return forbidden(error),
     };
+    #[cfg(feature = "web-viewer")]
+    let browser = if uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "web=1"))
+    {
+        if !(tls || (peer.ip().is_loopback() && dev_user().is_some())) {
+            return forbidden(anyhow::anyhow!("The web viewer requires HTTPS"));
+        }
+        let Some(origin) = headers.get(header::ORIGIN).cloned() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        Some(crate::web_viewer::Viewer {
+            peer: peer.ip(),
+            origin,
+        })
+    } else {
+        None
+    };
     let resume_token = parse_resume_token(uri.query());
     let udp_offer = parse_udp_offer(uri.query());
+    #[cfg(feature = "web-viewer")]
+    if browser.is_some() && (udp_offer.is_none() || resume_token.is_some()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let startup_limits = udp_query_viewer_limits(uri.query());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
@@ -900,6 +952,8 @@ async fn connect(
                         resume_rx,
                         udp_offer,
                         startup_limits,
+                        #[cfg(feature = "web-viewer")]
+                        browser,
                     )
                     .await;
                 }),
@@ -970,6 +1024,7 @@ async fn session(
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))] udp_offer: Option<UdpOffer>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
     startup_limits: crate::adaptive::ViewerLimits,
+    #[cfg(feature = "web-viewer")] browser: Option<crate::web_viewer::Viewer>,
 ) {
     let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
@@ -1067,8 +1122,27 @@ async fn session(
         gate_prestart_media = false;
         prestart_connection = None;
     }
+    #[cfg(feature = "web-viewer")]
+    let mut web_paths = tokio::task::JoinSet::new();
+    #[cfg(feature = "web-viewer")]
+    if let Some(viewer) = browser {
+        let Some(udp) = &udp_session else { return };
+        let address = SocketAddr::new(udp.bind_ip(), udp.port());
+        let tailnet = state.tailnet.clone();
+        let outgoing = outgoing.clone();
+        web_paths.spawn(async move {
+            if let Err(error) = viewer.run(address, tailnet, outgoing.clone()).await {
+                tracing::warn!(%error, "Browser transport stopped");
+            }
+            let _ = outgoing.send(json!({"type":"web-closed"})).await;
+        });
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let reason = loop {
+        #[cfg(feature = "web-viewer")]
+        if !web_paths.is_empty() && socket.is_none() {
+            break "disconnected".into();
+        }
         tokio::select! {
             _ = stop.changed() => { break stop.borrow().clone(); }
             Some(req) = resume_rx.recv() => {
@@ -1465,6 +1539,8 @@ async fn session(
             }
         }
     };
+    #[cfg(feature = "web-viewer")]
+    web_paths.shutdown().await;
     #[cfg(feature = "media")]
     if let Some(udp) = &udp_session {
         udp.revoke_input();

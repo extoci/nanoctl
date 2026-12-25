@@ -81,6 +81,9 @@ static ELEMENTS: &[Element] = &[
     Element {
         id: DIRECT_CONNECTION,
         title: "Connect directly when Tailscale uses a relay",
+        #[cfg(feature = "web-viewer")]
+        description: "Try a faster encrypted path to the iPhone app or web viewer. Return to Tailscale if it drops.",
+        #[cfg(not(feature = "web-viewer"))]
         description: "Look for an encrypted direct path to the iPhone app, and return to Tailscale if it drops.",
         tradeoff: "Asks Cloudflare, or Google as a fallback, for each device's public address. They see that address, never your screen or keys.",
         conflicts: &[],

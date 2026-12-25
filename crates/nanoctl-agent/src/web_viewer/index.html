@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>nanoctl · Web viewer</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: dark;
+        font:
+          14px system-ui,
+          sans-serif;
+        background: #0c0d0e;
+        color: #f5f6f7;
+      }
+      body {
+        margin: 0;
+        height: 100dvh;
+        display: grid;
+        grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+      }
+      header,
+      nav {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      header {
+        min-height: 48px;
+        padding: 8px 16px;
+        border-bottom: 1px solid #252627;
+      }
+      strong {
+        letter-spacing: -0.5px;
+        font-size: 16px;
+      }
+      output,
+      p {
+        color: #abafb6;
+        line-height: 1.5;
+      }
+      output {
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      nav {
+        margin-left: auto;
+      }
+      button {
+        font: inherit;
+        font-weight: 500;
+        border: 0;
+        border-radius: 7px;
+        background: #2a2c2f;
+        color: inherit;
+        padding: 7px 12px;
+        cursor: pointer;
+      }
+      button:hover {
+        filter: brightness(1.18);
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      main {
+        grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+        display: grid;
+        place-items: center;
+        min-height: 0;
+        overflow: hidden;
+      }
+      section {
+        text-align: center;
+        padding: 24px;
+      }
+      h1 {
+        font-size: clamp(24px, 4vw, 36px);
+        letter-spacing: -0.04em;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      #connect {
+        margin-top: 12px;
+        padding: 10px 24px;
+        background: #eef0f2;
+        color: #121314;
+      }
+      canvas {
+        outline: none;
+        max-width: 100%;
+        max-height: 100%;
+        height: auto;
+        width: auto;
+        touch-action: none;
+      }
+      main:fullscreen {
+        background: black;
+      }
+      @media (max-width: 560px) {
+        header {
+          gap: 8px;
+          padding: 8px;
+        }
+        strong {
+          display: none;
+        }
+      }
+    </style>
+    <script type="module" src="/viewer.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong>nanoctl</strong>
+      <output id="stats">Web viewer</output>
+      <nav>
+        <button id="fullscreen" hidden>Full screen</button>
+        <button id="disconnect" hidden>Disconnect</button>
+      </nav>
+    </header>
+    <main>
+      <section>
+        <h1>nanoctl</h1>
+        <p role="status">Checking browser support…</p>
+        <button id="connect" hidden>Connect</button>
+      </section>
+      <canvas hidden tabindex="0" aria-label="Remote desktop"></canvas>
+    </main>
+  </body>
+</html>

@@ -46,6 +46,7 @@ media = [
   "udp",
 ]
 udp = []
+web-viewer = ["udp", "dep:quinn", "dep:rcgen", "dep:time", "dep:web-transport-quinn"]
 svt-av1 = ["media", "dep:pkg-config"]
 x264 = ["media", "dep:pkg-config"]
 
@@ -72,6 +73,11 @@ directories = "6.0"
 enigo = { version = "0.6.1", optional = true }
 hostname = "0.4"
 nanoctl-update = { path = "../nanoctl-update" }
+quinn = { version = "0.11", default-features = false, features = [
+  "runtime-tokio",
+  "rustls-ring",
+], optional = true }
+rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 ring = "0.17"
 roxmltree = "0.20"
@@ -81,6 +87,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
+time = { version = "0.3", optional = true }
 tokio = { version = "1.49", features = [
   "macros",
   "rt-multi-thread",
@@ -99,6 +106,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "std",
 ] }
 uuid = { version = "1.24", default-features = false, features = ["v4"] }
+web-transport-quinn = { version = "0.15", optional = true }
 openh264 = { version = "0.9.7", optional = true }
 openh264-sys2 = { version = "0.9.7", optional = true }
 opus = { version = "0.4", optional = true }

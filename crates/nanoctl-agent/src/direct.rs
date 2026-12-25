@@ -233,6 +233,18 @@ async fn public_addresses(
     found
 }
 
+/// Keep the STUN mapping on the socket that will accept the browser's QUIC connection.
+#[cfg(feature = "web-viewer")]
+pub(crate) async fn web_endpoint() -> Result<(std::net::UdpSocket, SocketAddr)> {
+    let socket = bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
+    let addresses = public_addresses(&socket, CLOUDFLARE, GOOGLE, false).await;
+    let address = addresses
+        .into_iter()
+        .find(|a| is_public(*a.ip()) && a.port() != 0)
+        .context("no public WebTransport address")?;
+    Ok((socket.into_std()?, address.into()))
+}
+
 async fn ask_stun(socket: &UdpSocket, names: &[&str]) -> Vec<SocketAddrV4> {
     let rng = SystemRandom::new();
     let deadline = tokio::time::Instant::now() + STUN_TIMEOUT;
