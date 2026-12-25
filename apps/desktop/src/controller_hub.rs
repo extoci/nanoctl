@@ -423,14 +423,23 @@ impl ControllerHub {
 
     pub fn send(&self, cmd: ControllerCommand) {
         let _ = self.cmd_tx.try_send(cmd);
+        self.wake_worker();
     }
 
     pub fn input_events(&self) -> async_channel::Receiver<()> {
         self.input_rx.clone()
     }
 
+    /// Ends an idle wait early so commands and shutdown do not sit out the idle interval.
+    fn wake_worker(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.try_send(ControllerCommand::Shutdown);
+        self.wake_worker();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -950,18 +959,20 @@ fn run_worker(
             }
         }
 
-        thread::sleep(poll_sleep_duration(has_controllers));
+        wait_for_next_poll(has_controllers);
     }
 }
 
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// With no controller there is no input to read, only a new connection to notice.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-fn poll_sleep_duration(has_controllers: bool) -> Duration {
+fn wait_for_next_poll(has_controllers: bool) {
     if has_controllers {
-        ACTIVE_POLL_INTERVAL
+        // Keep `sleep` here: it uses a high-resolution timer on Windows, parking does not.
+        thread::sleep(ACTIVE_POLL_INTERVAL);
     } else {
-        IDLE_POLL_INTERVAL
+        thread::park_timeout(IDLE_POLL_INTERVAL);
     }
 }
 
@@ -1947,9 +1958,19 @@ mod tests {
     }
 
     #[test]
-    fn poll_sleep_duration_switches_to_1000hz_when_controllers_are_connected() {
-        assert_eq!(poll_sleep_duration(false), Duration::from_millis(4));
-        assert_eq!(poll_sleep_duration(true), Duration::from_millis(1));
+    fn hub_polls_slowly_only_without_controllers_and_wakes_for_commands() {
+        let started = Instant::now();
+        for _ in 0..5 {
+            wait_for_next_poll(true);
+        }
+        // Five active polls finish well before five idle ones would (250 ms).
+        assert!(started.elapsed() < IDLE_POLL_INTERVAL * 4);
+
+        // A pending wake-up, as left by `send` or `shutdown`, skips the idle wait.
+        thread::current().unpark();
+        let started = Instant::now();
+        wait_for_next_poll(false);
+        assert!(started.elapsed() < IDLE_POLL_INTERVAL);
     }
 
     #[test]
