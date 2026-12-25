@@ -694,9 +694,7 @@ PY`,
 
   test("builds release candidates without Apple signing or notarization credentials", async () => {
     const job = await releaseCandidate();
-    expect(job.if).toBe(
-      "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')",
-    );
+    expect(job.if).toBe("needs.release-needed.outputs.build == 'true'");
     const stepNames = job.steps.map((step) => step.name);
     for (const name of [
       "Check macOS signing configuration",
