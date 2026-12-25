@@ -35,12 +35,16 @@ jobs:
         run: |
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
+      # Xcode spends over a minute after the last test collecting simulator
+      # diagnostics into a result bundle that this job never uploads. Test
+      # failures and crashes are still reported in this log.
       - name: Test on an iPhone simulator
         run: |
           device=$(xcrun simctl list -j devices available | jq -er \
             '[.devices | to_entries | sort_by(.key) | reverse | .[].value[] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -project Nanoctl.xcodeproj -scheme Nanoctl \
             -destination "platform=iOS Simulator,id=$device" \
+            -collect-test-diagnostics never \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
 
   device-archive:
