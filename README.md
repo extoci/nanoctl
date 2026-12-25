@@ -57,6 +57,8 @@ Bring your own Xcode, or sideload the unsigned `.ipa` from
 See [iPhone instructions](apps/ios/README.md) for controls, AirPlay external
 display, and gamepad support.
 
+An Android TV preview is in [apps/android](apps/android/README.md).
+
 ### Desktop (Preview)
 
 Native Rust/GPUI viewer for macOS and Windows — currently in **Preview**:
