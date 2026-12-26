@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
 const temporaryDirectories: string[] = [];
 const repository = resolve(import.meta.dir, "..");
@@ -113,6 +113,24 @@ fi`,
       PATH: `${tools}:${process.env.PATH ?? ""}`,
     },
   };
+}
+
+// Hide a Tailscale installed on this machine. A PATH entry that has one is replaced
+// by a directory of links to everything else in it, so the other tools still resolve.
+async function pathWithoutTailscale(path: string, directory: string) {
+  const entries = await Promise.all(
+    path.split(delimiter).map(async (entry, index) => {
+      if (!entry || !existsSync(join(entry, "tailscale"))) return entry;
+      const links = join(directory, `path-${index}`);
+      await mkdir(links);
+      const names = (await readdir(entry)).filter((name) => name !== "tailscale");
+      await Promise.all(
+        names.map((name) => symlink(join(resolve(entry), name), join(links, name))),
+      );
+      return links;
+    }),
+  );
+  return entries.join(delimiter);
 }
 
 async function installUnix(environment: NodeJS.ProcessEnv, source: string) {
@@ -334,9 +352,11 @@ for (const [platform, registration] of [
     });
 
     test("missing Tailscale is nonfatal", async () => {
-      const { source, tools, environment } = await fixture(platform);
+      const { home, source, tools, environment } = await fixture(platform);
       await rm(join(tools, "tailscale"));
-      const install = await installUnix(environment, source);
+      const PATH = await pathWithoutTailscale(environment.PATH, home);
+      expect(Bun.which("tailscale", { PATH })).toBeNull();
+      const install = await installUnix({ ...environment, PATH }, source);
       expect(install.exit).toBe(0);
       expect(install.stderr).toContain("https://tailscale.com/download");
     });
