@@ -1,8 +1,9 @@
 name: ci-rescue
 
 # GitHub drops queued jobs when it has no runner for them, mostly on macOS. That turns a run red
-# although no check failed, and somebody has to notice and re-run it. This does it for them, up to
-# three times. It never re-runs a job that started, or a run that a newer commit replaced.
+# although no check failed, and somebody has to notice and re-run it. This does it for them, once per
+# run and only while the queue is short. It never re-runs a job that started, or a run that a newer
+# commit replaced.
 #
 # A cancelled master ci run also produces no release-candidate artifacts, which leaves a later
 # release tag with nothing to promote. That is what killed the v3.0.0-alpha.4 release.
@@ -16,12 +17,13 @@ permissions:
   actions: write
   checks: read
   contents: read
+  pull-requests: read
 
 jobs:
   rerun:
     if: >-
       contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
-      && github.event.workflow_run.run_attempt <= 3
+      && github.event.workflow_run.run_attempt == 1
       && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -35,6 +37,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}

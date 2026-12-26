@@ -3,15 +3,20 @@
 #
 # When macOS runners are short, GitHub gives up on a queued job after 15 minutes or more. The job
 # ends as "cancelled" without a single step, and the run usually ends as "failure", as if a test
-# had failed. Needs RUN_ID, RUN_ATTEMPT, WORKFLOW_ID, HEAD_BRANCH, HEAD_SHA,
-# WORKFLOW_NAME and CONCLUSION.
+# had failed. Needs RUN_ID, RUN_ATTEMPT, RUN_EVENT, WORKFLOW_ID, WORKFLOW_NAME, HEAD_BRANCH, HEAD_SHA
+# and CONCLUSION.
 set -euo pipefail
 repo="repos/${GITHUB_REPOSITORY}"
 
+# One retry per run. A re-run has a higher attempt number, so it can never trigger another one.
+if [ "$RUN_ATTEMPT" != 1 ]; then
+  echo "Attempt $RUN_ATTEMPT is already a re-run."
+  exit 0
+fi
+
 # A cancelled master ci run leaves a release tag without files to promote, so it gets one full
 # re-run whatever the reason.
-if [ "$CONCLUSION" = cancelled ] && [ "$HEAD_BRANCH" = master ] && [ "$WORKFLOW_NAME" = ci ] &&
-  [ "$RUN_ATTEMPT" = 1 ]; then
+if [ "$CONCLUSION" = cancelled ] && [ "$HEAD_BRANCH" = master ] && [ "$WORKFLOW_NAME" = ci ]; then
   echo "Re-running the cancelled master run."
   exec gh run rerun -R "$GITHUB_REPOSITORY" "$RUN_ID"
 fi
@@ -46,6 +51,22 @@ newest="$(gh api "$repo/actions/workflows/$WORKFLOW_ID/runs?head_sha=$HEAD_SHA&p
   '[.workflow_runs[].id] | max')"
 if [ "$newest" != "$RUN_ID" ]; then
   echo "Run $newest already replaced this one."
+  exit 0
+fi
+
+if [ "$RUN_EVENT" = pull_request ]; then
+  open="$(gh api "$repo/commits/$HEAD_SHA/pulls" --jq '[.[] | select(.state == "open")] | length')"
+  if [ "$open" = 0 ]; then
+    echo "The pull request is no longer open."
+    exit 0
+  fi
+fi
+
+# Drops come in bursts. When this many runs already wait for a runner, one more would only make
+# the queue longer, so leave the run red.
+queued="$(gh api "$repo/actions/runs?status=queued&per_page=1" --jq .total_count)"
+if [ "$queued" -ge 5 ]; then
+  echo "$queued runs are already queued. Re-run this one by hand when the queue is shorter."
   exit 0
 fi
 

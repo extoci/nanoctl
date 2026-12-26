@@ -24,6 +24,8 @@ function rescue({
   message = dropped,
   tip = [{ ref: "refs/heads/topic", object: { sha: "abc" } }] as object[],
   runs = [{ id: 7 }],
+  pulls = [{ state: "open" }],
+  queued = 4,
   env = {} as Record<string, string>,
 }) {
   const dir = mkdtempSync(join(tmpdir(), "nanoctl-rescue-"));
@@ -34,13 +36,16 @@ function rescue({
   reply("annotations", [{ message: "Longer queue times" }, { message }]);
   reply("refs", tip);
   reply("runs", { workflow_runs: runs });
+  reply("pulls", pulls);
+  reply("queued", { total_count: queued });
   writeFileSync(
     join(dir, "gh"),
     `#!/bin/bash
 if [ "$1 $2" = "run rerun" ]; then echo "RERUN \${*:3}"; exit; fi
 case "$*" in
   */jobs*) reply=jobs ;; */annotations*) reply=annotations ;;
-  */matching-refs/*) reply=refs ;; */workflows/*) reply=runs ;; *) exit 2 ;;
+  */matching-refs/*) reply=refs ;; */workflows/*) reply=runs ;;
+  */pulls*) reply=pulls ;; *status=queued*) reply=queued ;; *) exit 2 ;;
 esac
 while [ "$1" != --jq ]; do shift; done
 jq -r "$2" "${dir}/$reply.json"
@@ -55,6 +60,7 @@ jq -r "$2" "${dir}/$reply.json"
       GITHUB_REPOSITORY: "example/repository",
       RUN_ID: "7",
       RUN_ATTEMPT: "1",
+      RUN_EVENT: "pull_request",
       WORKFLOW_ID: "5",
       WORKFLOW_NAME: "ci",
       HEAD_BRANCH: "topic",
@@ -92,6 +98,19 @@ describe.skipIf(process.platform === "win32" || !Bun.which("jq"))("CI rescue", (
 
   test("leaves a run alone when a newer run tests the same commit", () => {
     expect(rescue({ runs: [{ id: 7 }, { id: 8 }] })).toBeUndefined();
+  });
+
+  test("re-runs a run at most once", () => {
+    expect(rescue({ env: { RUN_ATTEMPT: "2" } })).toBeUndefined();
+  });
+
+  test("adds nothing to a queue that is already long", () => {
+    expect(rescue({ queued: 5 })).toBeUndefined();
+  });
+
+  test("ignores closed pull requests, but not pushes", () => {
+    expect(rescue({ pulls: [{ state: "closed" }] })).toBeUndefined();
+    expect(rescue({ pulls: [], env: { RUN_EVENT: "push" } })).toBeDefined();
   });
 
   test("still re-runs a cancelled master ci run once, in full", () => {
