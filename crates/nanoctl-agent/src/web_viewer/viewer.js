@@ -1,0 +1,545 @@
+import { enableControllers } from "./controllers.js";
+
+const $ = (selector) => document.querySelector(selector);
+const canvas = $("canvas");
+const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+const status = $("p");
+const connect = $("#connect");
+const fullscreen = $("#fullscreen");
+const disconnect = $("#disconnect");
+const stats = $("#stats");
+const codecChoice = $("#codec");
+// UDP v1 wire tags, including the version bits. See udp_transport::PacketKind.
+const wire = {
+  hello: 0x41,
+  helloAck: 0x42,
+  ping: 0x43,
+  pong: 0x44,
+  video: 0x50,
+  input: 0x60,
+  keyframe: 0x61,
+  stats: 0x62,
+  feedback: 0x63,
+  repair: 0x64,
+};
+const formats = {
+  av1: ["av01.0.08M.08"],
+  hevc: ["hev1.1.6.L123.B0", "hvc1.1.6.L123.B0"],
+  h264: ["avc1.64002a"],
+};
+const labels = { av1: "AV1", hevc: "HEVC", h264: "H.264" };
+
+// No description: the host sends Annex B for H.26x and low-overhead OBUs for AV1.
+async function probe(id) {
+  for (const hardwareAcceleration of ["prefer-hardware", "no-preference"]) {
+    for (const codec of formats[id]) {
+      const config = { codec, hardwareAcceleration, optimizeForLatency: true };
+      try {
+        if ((await VideoDecoder.isConfigSupported(config)).supported)
+          return { id, config, hardware: hardwareAcceleration === "prefer-hardware" };
+      } catch {
+        // Some browsers reject unsupported profiles instead of returning false.
+      }
+    }
+  }
+  return null;
+}
+const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLength);
+
+function start(offers) {
+  const events = new AbortController();
+  let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
+  let host, repairs;
+  let stopped = false,
+    control = false,
+    received = 0,
+    lost = 0,
+    displayed = 0;
+  let rtt = 0,
+    lastPong = 0,
+    lastFrame = 0,
+    lastReset = 0,
+    acknowledged = false;
+  const paths = new Set();
+
+  function stop(reason, retry = false) {
+    if (stopped) return;
+    stopped = true;
+    events.abort();
+    clearInterval(timer);
+    clearInterval(repairs);
+    disconnect.onclick = null;
+    if (socket?.readyState === WebSocket.OPEN) socket.send('{"type":"end"}');
+    socket?.close();
+    for (const path of paths) path.transport.close();
+    paths.clear();
+    pending.clear();
+    canvas.width = 0;
+    if (decoder?.state === "configured") decoder.close();
+    if (document.fullscreenElement) document.exitFullscreen();
+    canvas.hidden = fullscreen.hidden = disconnect.hidden = true;
+    $("section").hidden = false;
+    status.textContent = reason;
+    stats.textContent = "Web viewer";
+    if (retry) {
+      const remaining = offers.filter((offer) => offer.id !== selected);
+      if (remaining.length) return start(remaining);
+    }
+    codecChoice.disabled = false;
+    connect.hidden = connect.disabled = false;
+    connect.textContent = "Reconnect";
+  }
+
+  function decoderFailed() {
+    stop("Could not decode " + labels[selected] + ". Try another codec.", true);
+  }
+
+  function send(path, data) {
+    if (!path || stopped) return;
+    path.writer.write(data).catch(() => failed(path));
+  }
+
+  function packet(kind, payload = new Uint8Array()) {
+    const data = new Uint8Array(10 + payload.length);
+    data[0] = kind;
+    view(data).setBigUint64(2, token, true);
+    data.set(payload, 10);
+    send(active, data);
+  }
+
+  function activate(path) {
+    const switching = !!active;
+    active = path;
+    acknowledged = false;
+    lastPong = lastFrame = performance.now();
+    packet(wire.hello);
+    if (switching) resetDecoder();
+  }
+
+  function failed(path) {
+    if (!paths.delete(path) || stopped) return;
+    path.transport.close();
+    if (!path.direct) return stop("Could not keep the connection to the host.");
+    candidate = null;
+    if (path === active) activate(baseline);
+  }
+
+  async function openPath(offer) {
+    const transport = new WebTransport(offer.url, {
+      requireUnreliable: true,
+      serverCertificateHashes: [{ algorithm: "sha-256", value: new Uint8Array(offer.hash) }],
+    });
+    const path = { transport, direct: offer.direct, samples: [] };
+    paths.add(path);
+    const deadline = setTimeout(() => failed(path), 8000);
+    transport.closed.then(
+      () => failed(path),
+      () => failed(path),
+    );
+    try {
+      await transport.ready;
+      clearTimeout(deadline);
+      if (!paths.has(path) || stopped) return;
+      // Allow a short burst during decode, but discard stale video.
+      transport.datagrams.incomingMaxAge = 150;
+      if ("incomingMaxBufferedDatagrams" in transport.datagrams)
+        transport.datagrams.incomingMaxBufferedDatagrams = 256;
+      else transport.datagrams.incomingHighWaterMark = 256;
+      path.writer = transport.datagrams.writable.getWriter();
+      const reader = transport.datagrams.readable.getReader();
+      if (path.direct) {
+        candidate = path;
+        path.started = performance.now();
+        baseline.samples = [];
+      } else {
+        baseline = path;
+        activate(path);
+        timer = setInterval(tick, 250);
+        repairs = setInterval(repair, 15);
+      }
+      while (!stopped) {
+        const { value: data, done } = await reader.read();
+        if (done) break;
+        if (data.length === 9 && data[0] === 0) {
+          path.samples.push(performance.now() - view(data).getFloat64(1));
+          if (path.samples.length > 5) path.samples.shift();
+        } else if (
+          active === path &&
+          data.length >= 10 &&
+          view(data).getBigUint64(2, true) === token
+        ) {
+          if (data[0] === wire.helloAck) acknowledged = true;
+          if (data[0] === wire.pong && data.length === 18) {
+            lastPong = performance.now();
+            rtt = Math.round(lastPong - view(data).getFloat64(10));
+          }
+          if (data[0] === wire.video) video(data.subarray(10));
+          if (data[0] === wire.feedback) pads?.feedback(data.subarray(10));
+        }
+      }
+    } catch (error) {
+      console.warn("WebTransport", error.message);
+    } finally {
+      clearTimeout(deadline);
+      failed(path);
+    }
+  }
+
+  let ticks = 0;
+  function tick() {
+    const now = performance.now();
+    const stamp = new Uint8Array(9);
+    view(stamp).setFloat64(1, now);
+    if (candidate && candidate !== active) {
+      send(baseline, stamp);
+      send(candidate, stamp);
+      const median = (path) => [...path.samples].sort((a, b) => a - b)[2];
+      if (candidate.samples.length === 5 && baseline.samples.length === 5) {
+        if (median(candidate) < median(baseline) * 0.9) activate(candidate);
+        else failed(candidate);
+      } else if (now - candidate.started > 3500) failed(candidate);
+    }
+    if (active.direct) {
+      if (now - lastPong > 1250) failed(active);
+      else if (ticks % 8 === 0) send(baseline, stamp);
+    } else if (now - lastPong > 6000) return stop("The host stopped responding.");
+    if (!acknowledged) packet(wire.hello);
+    packet(wire.ping, stamp.subarray(1));
+    // A responsive ping does not guarantee that video fits this path.
+    // Ask for a fresh reference first, including on an idle desktop.
+    const stalled = now - lastFrame;
+    if (active.direct && stalled > 4000) return failed(active);
+    if (stalled > 10000) return stop("Video stopped. Try another codec.", true);
+    if (!canvas.hidden && stalled > 2000 && lastReset <= lastFrame) resetDecoder();
+    if (++ticks % 4 !== 0) return;
+    if (needKey && !pending.size) packet(wire.keyframe);
+    const report = new Uint8Array(10);
+    view(report).setUint32(0, received, true);
+    view(report).setUint32(4, lost, true);
+    view(report).setUint16(8, rtt, true);
+    packet(wire.stats, report);
+    stats.textContent = [
+      labels[selected],
+      active.direct ? "Direct" : "Tailscale",
+      rtt + " ms",
+      displayed + " fps",
+      control ? "" : "View only",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    received = lost = displayed = 0;
+  }
+
+  // Keep a short reordering window. Ask for missing fragments before abandoning
+  // the reference chain. A complete new keyframe can always skip a gap.
+  const pending = new Map();
+  let next = null,
+    needKey = true,
+    lastRequest = -Infinity;
+  function recover() {
+    pending.clear();
+    next = null;
+    needKey = true;
+    if (performance.now() - lastRequest > 350) {
+      packet(wire.keyframe);
+      lastRequest = performance.now();
+    }
+  }
+
+  function resetDecoder() {
+    lastReset = performance.now();
+    try {
+      decoder.reset();
+      decoder.configure(videoConfig);
+    } catch {
+      return decoderFailed();
+    }
+    recover();
+  }
+
+  function repair() {
+    if (stopped || !pending.size) return;
+    const now = performance.now();
+    const frame = pending.get(next);
+    if (!frame) return;
+    if (now - frame.arrived > (frame.key ? 420 : 180)) {
+      lost++;
+      recover();
+      return;
+    }
+    if (now - frame.arrived < 16 || now - frame.requested < Math.max(45, rtt)) return;
+    const request = new Uint8Array(4 + 256 * 2);
+    const fields = view(request);
+    fields.setUint32(0, next, true);
+    let length = 4;
+    for (let i = 0; i < frame.parts.length && length < request.length; i++) {
+      if (!frame.parts[i]) {
+        fields.setUint16(length, i, true);
+        length += 2;
+      }
+    }
+    packet(wire.repair, request.subarray(0, length));
+    frame.requested = now;
+  }
+
+  function emptyFrame() {
+    return { parts: [], size: 0, count: 0, arrived: performance.now(), requested: -Infinity };
+  }
+
+  function video(data) {
+    if (data.length < 5) return;
+    const fields = view(data);
+    const seq = fields.getUint32(0, true);
+    const flags = data[4];
+    const key = !!(flags & 1);
+    if (flags & 8) {
+      if (next !== null && seq !== next && (seq - next) >>> 0 < 0x80000000 && !pending.has(next))
+        pending.set(next, emptyFrame());
+      return;
+    }
+    if (needKey && !key && !pending.size) return recover();
+    if (next === null) next = seq;
+    const distance = (seq - next) >>> 0;
+    if (distance > 0x7fffffff) return;
+    if (distance > 12) {
+      lost++;
+      recover();
+      if (!key) return;
+      next = seq;
+    }
+    const offset = 5 + (flags & 2 ? 4 : 0) + (flags & 4 ? 8 : 0);
+    if (data.length <= offset) return;
+    const part = flags & 2 ? fields.getUint16(5, true) : 0;
+    const total = flags & 2 ? fields.getUint16(7, true) : 1;
+    if (part >= total || total > 8192) return;
+    if (!pending.has(next)) pending.set(next, emptyFrame());
+    if (!pending.has(seq)) pending.set(seq, emptyFrame());
+    const frame = pending.get(seq);
+    if (!frame.parts.length) {
+      frame.parts.length = total;
+      frame.key = key;
+    }
+    if (frame.parts[part] || total !== frame.parts.length || key !== frame.key) return;
+    frame.parts[part] = data.subarray(offset);
+    frame.size += data.length - offset;
+    if (++frame.count !== total) return;
+    if (key && seq !== next) {
+      for (const id of pending.keys())
+        if ((seq - id) >>> 0 < 0x80000000 && id !== seq) pending.delete(id);
+      lost++;
+      next = seq;
+    }
+    while (pending.size) {
+      if (!pending.has(next)) pending.set(next, emptyFrame());
+      const ready = pending.get(next);
+      if (!ready.count || ready.count !== ready.parts.length) return;
+      if (decoder.decodeQueueSize > 6 && videoConfig.optimizeForLatency) {
+        // Some software decoders need frame parallelism to sustain 60 fps.
+        videoConfig.optimizeForLatency = false;
+        return resetDecoder();
+      }
+      if (decoder.decodeQueueSize > 12) return resetDecoder();
+      if (needKey && !ready.key) return recover();
+      const bytes = new Uint8Array(ready.size);
+      let at = 0;
+      for (const chunk of ready.parts) {
+        bytes.set(chunk, at);
+        at += chunk.length;
+      }
+      try {
+        decoder.decode(
+          new EncodedVideoChunk({
+            type: ready.key ? "key" : "delta",
+            timestamp: Math.round(performance.now() * 1000),
+            data: bytes,
+          }),
+        );
+      } catch {
+        return decoderFailed();
+      }
+      received++;
+      needKey = false;
+      pending.delete(next);
+      next = (next + 1) >>> 0;
+    }
+  }
+
+  function display(frame) {
+    if (!stopped) {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      context.drawImage(frame, 0, 0);
+      displayed++;
+      lastFrame = performance.now();
+      if (canvas.hidden) {
+        $("section").hidden = true;
+        canvas.hidden = false;
+        fullscreen.hidden = !document.fullscreenEnabled;
+        canvas.focus();
+        if (control) controls();
+      }
+    }
+    frame.close();
+  }
+
+  function controls() {
+    const reliable = (data) => {
+      if (control && socket.readyState === WebSocket.OPEN) socket.send(data);
+    };
+    if (host.capabilities.gamepad && (navigator.getGamepads || navigator.hid)) {
+      pads = enableControllers(
+        $("#controllers"),
+        $("#dualsense"),
+        canvas,
+        reliable,
+        (data) => packet(wire.input, data),
+        host.capabilities.gamepadExtended,
+        events.signal,
+      );
+    }
+    function position(event, data, offset) {
+      const rect = canvas.getBoundingClientRect();
+      const unit = (n) => Math.round(Math.max(0, Math.min(1, n)) * 65535);
+      view(data).setUint16(offset, unit((event.clientX - rect.left) / rect.width), true);
+      view(data).setUint16(offset + 2, unit((event.clientY - rect.top) / rect.height), true);
+      return data;
+    }
+    const options = { signal: events.signal };
+    canvas.addEventListener(
+      "pointermove",
+      (event) => packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1)),
+      options,
+    );
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault(), options);
+    function pointer(event) {
+      event.preventDefault();
+      if (event.button < 0 || event.button > 2) return;
+      const down = event.type === "pointerdown";
+      if (down) {
+        canvas.focus();
+        canvas.setPointerCapture(event.pointerId);
+      }
+      reliable(
+        position(event, new Uint8Array([3, event.button | (down ? 0 : 128), 0, 0, 0, 0]), 2),
+      );
+    }
+    canvas.addEventListener("pointerdown", pointer, options);
+    canvas.addEventListener("pointerup", pointer, options);
+    canvas.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        const data = position(event, new Uint8Array(22), 1);
+        data[0] = 4;
+        data[5] = 0x88;
+        const scale = [1, 16, canvas.clientHeight][event.deltaMode];
+        view(data).setFloat64(6, event.deltaX * scale);
+        view(data).setFloat64(14, event.deltaY * scale);
+        reliable(data);
+      },
+      { passive: false, signal: events.signal },
+    );
+    const encoder = new TextEncoder();
+    function keyboard(event) {
+      if (canvas.hidden || document.activeElement !== canvas) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      const code = encoder.encode(event.code);
+      const key = encoder.encode(event.key);
+      if (!key.length || key.length > 255 || code.length > 255) return;
+      reliable(
+        new Uint8Array([
+          13,
+          Number(event.type === "keyup"),
+          code.length,
+          key.length,
+          ...code,
+          ...key,
+        ]),
+      );
+    }
+    window.addEventListener("keydown", keyboard, options);
+    window.addEventListener("keyup", keyboard, options);
+    const release = () => reliable(new Uint8Array([7]));
+    window.addEventListener("blur", release, options);
+    canvas.addEventListener("blur", release, options);
+    canvas.addEventListener("pointercancel", release, options);
+  }
+
+  connect.disabled = codecChoice.disabled = true;
+  disconnect.hidden = false;
+  status.textContent = "Connecting…";
+  disconnect.onclick = () => stop("Disconnected.");
+  window.addEventListener("pagehide", () => stop("Disconnected."), { signal: events.signal });
+  try {
+    const params = new URLSearchParams({
+      web: "1",
+      udp: "1",
+      codecs: offers.map((offer) => offer.id).join(","),
+      audio: "0",
+      maxFps: "60",
+    });
+    socket = new WebSocket("/v1/connect?" + params);
+  } catch {
+    return stop("Could not start the viewer.");
+  }
+  socket.onclose = () => stop("Connection closed.");
+  socket.onmessage = (event) => {
+    if (stopped || typeof event.data !== "string") return;
+    const message = JSON.parse(event.data);
+    if (message.type === "hello") {
+      selected = message.udp?.codec;
+      const offer = offers.find((offer) => offer.id === selected);
+      if (!offer) return stop("No shared codec. Try Auto.");
+      host = message.host;
+      token = BigInt("0x" + message.udp.token);
+      control = host.remoteInput && host.viewer.mayControl;
+      videoConfig = { ...offer.config };
+      try {
+        decoder = new VideoDecoder({ output: display, error: decoderFailed });
+        decoder.configure(videoConfig);
+      } catch {
+        decoderFailed();
+      }
+    } else if (message.type === "udp-feedback" && pads) {
+      pads.configure(Uint8Array.from(atob(message.base64), (c) => c.charCodeAt(0)));
+    } else if (message.type === "web-path") {
+      openPath(message).catch(() => {
+        if (!message.direct) stop("Could not start WebTransport.");
+      });
+    } else if (message.type === "end") {
+      stop("The host ended the connection.");
+    }
+  };
+}
+
+fullscreen.onclick = () =>
+  $("main")
+    .requestFullscreen()
+    .then(() => canvas.focus())
+    .catch(() => (fullscreen.hidden = true));
+try {
+  if (!window.isSecureContext) throw Error("Open the host over HTTPS.");
+  if (!window.WebTransport || !window.VideoDecoder)
+    throw Error("Use a browser with WebTransport and WebCodecs.");
+  const response = await fetch("/v1/info");
+  if (!response.ok) throw Error("Could not access this host.");
+  const host = await response.json();
+  $("h1").textContent = host.hostName;
+  document.title = host.hostName + " · nanoctl";
+  const choices = Object.keys(formats).filter((id) => host.capabilities.codecs.includes(id));
+  const offers = (await Promise.all(choices.map(probe)))
+    .filter(Boolean)
+    .sort((a, b) => Number(b.hardware) - Number(a.hardware));
+  if (!offers.length) throw Error("This browser and host have no video codec in common.");
+  for (const { id } of offers) codecChoice.add(new Option(labels[id], id));
+  $("label").hidden = offers.length < 2;
+  status.textContent = "Connecting will end any other session on this computer.";
+  connect.hidden = false;
+  connect.onclick = () =>
+    start(offers.filter((offer) => !codecChoice.value || offer.id === codecChoice.value));
+} catch (error) {
+  status.textContent = error.message;
+}

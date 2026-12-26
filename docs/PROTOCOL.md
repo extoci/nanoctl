@@ -3,7 +3,59 @@
 The host exposes its native-client API over tailnet HTTPS on port 7337.
 Every request and WebSocket upgrade is authorized through Tailscale whois.
 Types and validators live in `packages/protocol`. SDP and ICE signaling are not
-accepted. There is no browser viewer or RTP fallback.
+accepted. There is no RTP fallback.
+
+## Web viewer
+
+Enable the [web viewer Lab](OPERATIONS.md#web-viewer) on the host.
+On another device on the tailnet, open the HTTPS address from `nanoctl url`.
+Select **Connect** to replace any active viewer. Use a browser with
+WebTransport certificate pinning and WebCodecs.
+
+**Auto** offers the codecs that both the host and browser support. The
+viewer prefers configurations that accept the hardware acceleration hint,
+then AV1, HEVC and H.264 in that order. The host can select its preferred
+codec from the offer. If decoding fails or no frame appears for 10 seconds,
+Auto reconnects without that codec. Select a specific codec before
+connecting to disable fallback.
+
+With control permission, you can use the keyboard, mouse and scroll wheel.
+If the host and browser support gamepads, select **Controllers** and press
+a button on each controller. The viewer forwards up to four standard-mapped
+controllers and plays rumble effects where supported. Switching away from
+the tab disconnects the virtual controllers until you return.
+
+Select **DualSense** for direct USB or Bluetooth access through WebHID.
+Choose a DualSense or DualSense Edge in the browser permission dialog.
+This mode replaces standard gamepad forwarding to avoid duplicate inputs.
+It adds touch, motion and battery reports. The viewer can apply lightbar
+and adaptive trigger feedback from the host. The current Windows driver
+emulates a DualShock 4 and does not generate adaptive trigger effects.
+
+Audio, clipboard and video forward error correction (FEC) are unavailable.
+
+The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=0&maxFps=60` on
+the existing WebSocket, with the codec list adjusted as described above.
+After `hello.udp`, each `web-path` message supplies a one-use URL,
+the SHA-256 certificate hash as an array of bytes and a `direct` boolean.
+The host checks the page origin and the URL. The first path also requires
+the same source IP as the WebSocket. Use the host's own HTTPS listener.
+The WebSocket carries reliable input and owns both paths. Closing it ends
+the browser session.
+
+With the [direct connection Lab](OPERATIONS.md#direct-connection) enabled,
+the host checks for a Tailscale relay after three seconds. Only then does
+it use STUN to find a public IPv4 address for a second QUIC listener. The
+listener accepts a single authorized connection within eight seconds. This
+path bypasses Tailscale's UDP rules. There are no router configuration changes
+or browser-side port probes. Restrictive NATs can prevent this path from working.
+
+The browser compares five round trips on each path. The bridge echoes a
+zero byte followed by an eight-byte timestamp without touching the UDP
+session. If the direct median is over 10% lower, a normal UDP Hello moves
+the session. Video is sent on one path at a time. If the direct connection
+closes, stops returning Pongs for 1.25 seconds or stalls video for four
+seconds, the viewer sends Hello on the original path.
 
 ## HTTP
 

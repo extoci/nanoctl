@@ -233,6 +233,8 @@ mod update;
 mod vigem_ds4;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod vigem_ds4_encoding;
+#[cfg(feature = "web-viewer")]
+mod web_viewer;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod windows_encode_state;
 #[cfg(all(feature = "media", target_os = "windows"))]

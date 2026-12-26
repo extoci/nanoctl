@@ -75,6 +75,26 @@ Use `nanoctl labs reset --apply` to turn off all Elements. A stopped agent
 stays stopped. Each update clears applied and pending Elements. Use
 `nanoctl debug` to see the applied selection.
 
+### Web viewer
+
+Enable the viewer on the host.
+
+```sh
+nanoctl labs enable web-viewer
+nanoctl labs apply
+nanoctl url --wait
+```
+
+Open the printed HTTPS address in a browser with
+WebTransport and WebCodecs. Use the host’s own HTTPS listener. Select
+**Connect** to replace the current session. The usual tailnet permissions
+apply. The [viewer](PROTOCOL.md#web-viewer) supports video and input.
+Audio and clipboard are unavailable. The separate direct connection Lab
+can also try a faster path when Tailscale uses a relay.
+
+Run `nanoctl labs disable web-viewer` and `nanoctl labs apply` to remove
+the page and disable browser connections.
+
 ### Direct connection
 
 Tailscale sends traffic through a relay when it cannot find a direct path. This

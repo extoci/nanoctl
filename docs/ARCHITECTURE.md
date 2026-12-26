@@ -20,7 +20,8 @@ UDP inside Tailscale. Reliable controls use the WebSocket.
   evidence and measured egress, including retransmissions. Clean feedback lets
   the stream recover toward the configured ceiling.
 
-The host does not embed a web app or create WebRTC peers. Input remains gated
+The optional [web viewer](PROTOCOL.md#web-viewer) uses WebTransport
+to reach the same UDP session. The host does not create WebRTC peers. Input remains gated
 by host configuration, platform capability, and the authenticated viewer's
 control permission. Teardown releases held input and disconnects virtual pads.
 
@@ -42,5 +43,5 @@ exhausted video recovery reports an error instead of changing to RTP.
 
 `packages/protocol` retains native host discovery, UDP bootstrap message
 validation, input types, and extended-gamepad golden vectors used by the Rust
-and Swift tests. The browser app, SDP/ICE signaling, and WebRTC dependencies
+and Swift tests. The old browser app, SDP/ICE signaling, and WebRTC dependencies
 have been removed.
