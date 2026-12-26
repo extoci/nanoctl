@@ -13,6 +13,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 const QUEUE_CAPACITY: usize = 1024;
+// A peer can keep sending video over UDP while its control socket stops reading.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for a host that does not confirm a written paste.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -76,39 +78,46 @@ impl ControlWriter {
         let written = paste.clone();
         let task = async move {
             while let Some(item) = items.recv().await {
-                let result = match item {
-                    Item::Message(message) => socket.send(message).await,
-                    Item::Confirmed(message, done) => {
-                        let result = socket.send(message).await;
-                        if result.is_ok() {
-                            let _ = done.send(());
+                let closing = matches!(&item, Item::Close(..));
+                let write = async {
+                    match item {
+                        Item::Message(message) => socket.send(message).await,
+                        Item::Confirmed(message, done) => {
+                            let result = socket.send(message).await;
+                            if result.is_ok() {
+                                let _ = done.send(());
+                            }
+                            result
                         }
-                        result
-                    }
-                    Item::Paste(message, id) => {
-                        let result = async {
+                        Item::Paste(message, id) => {
                             socket.feed(message).await?;
                             // The host answers this after it has read the paste.
-                            let id = id.to_le_bytes().to_vec();
-                            socket.send(Message::Ping(id.into())).await
+                            socket
+                                .send(Message::Ping(id.to_le_bytes().to_vec().into()))
+                                .await?;
+                            let mut paste = lock(&written);
+                            if paste.last_id == id {
+                                paste.written_at = Some(Instant::now());
+                            }
+                            Ok(())
                         }
-                        .await;
-                        let mut paste = lock(&written);
-                        if paste.last_id == id {
-                            paste.written_at = Some(Instant::now());
+                        Item::Close(message, done) => {
+                            let _ = socket.send(message).await;
+                            let _ = socket.send(Message::Close(None)).await;
+                            let _ = socket.close().await;
+                            let _ = done.send(());
+                            Ok(())
                         }
-                        result
-                    }
-                    Item::Close(message, done) => {
-                        let _ = socket.send(message).await;
-                        let _ = socket.send(Message::Close(None)).await;
-                        let _ = socket.close().await;
-                        let _ = done.send(());
-                        return;
                     }
                 };
+                let result = tokio::time::timeout(WRITE_TIMEOUT, write)
+                    .await
+                    .unwrap_or_else(|_| Err(Error::Io(std::io::ErrorKind::TimedOut.into())));
                 if let Err(error) = result {
                     let _ = failed.send(error);
+                    return;
+                }
+                if closing {
                     return;
                 }
             }
@@ -232,6 +241,21 @@ mod tests {
         assert_eq!(writer.try_send_paste(message()), Err(Stalled));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_stops_reading_ends_the_writer_even_with_an_empty_queue() {
+        let (client, _host) = pair(1024).await;
+        let (writer, task, failure) = ControlWriter::new(client);
+        writer
+            .try_send_paste(Message::Text("x".repeat(60_000).into()))
+            .unwrap();
+        tokio::time::timeout(WRITE_TIMEOUT + LIMIT, task)
+            .await
+            .unwrap();
+        assert!(
+            matches!(failure.await, Ok(Error::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+    }
+
     #[tokio::test]
     async fn queueing_never_waits_for_a_paste_and_keeps_order() {
         let (client, mut host) = pair(1024).await;
@@ -282,7 +306,7 @@ mod tests {
         writer.pong(b"other");
         let now = Instant::now();
         assert!(writer.paste_in_flight(now));
-        // An unwritten paste has no time limit.
+        // Confirmation starts only after the write succeeds.
         assert!(writer.paste_in_flight(now + PASTE_CONFIRM_TIMEOUT * 2));
         let task = tokio::spawn(task);
         tokio::time::timeout(LIMIT, async {

@@ -75,6 +75,7 @@ core-foundation = "=0.10.0"
 core-video = "=0.4.3"
 
 [dev-dependencies]
+tokio = { version = "1.49", features = ["test-util"] }
 tempfile = "3.24"
 
 # Same as nanoctl-agent: keep line numbers for our code and no debug info for dependencies.
