@@ -835,6 +835,8 @@ fn is_sequenced_critical_input(bytes: &[u8], sequenced_wheel_input: bool) -> boo
 /// Hosts reject WebSocket messages and clipboard text of this size or more.
 const HOST_MESSAGE_LIMIT: usize = 64 * 1024;
 
+/// How long a disconnect waits for the host to confirm an unread paste.
+const PASTE_CLOSE_TIMEOUT: Duration = Duration::from_millis(150);
 const GAMEPAD_REPEAT_RETRY: Duration = Duration::from_millis(5);
 const GAMEPAD_FINAL_RETRY: Duration = Duration::from_millis(16);
 const GAMEPAD_ACTIVE_REFRESH: Duration = Duration::from_millis(50);
@@ -2326,7 +2328,16 @@ async fn connect_once_with_direct_udp(
                     }
                     Ok(Command::Disconnect) | Err(_) => {
                         gamepad_task.stop().await;
+                        let unread_pong = control.paste_in_flight(Instant::now());
                         control.close(Message::Text(encode_end_json().into())).await;
+                        if unread_pong {
+                            // Closing a socket with unread data resets it, and the
+                            // host could then miss the end message.
+                            let _ = tokio::time::timeout(PASTE_CLOSE_TIMEOUT, async {
+                                while let Some(Ok(_)) = read.next().await {}
+                            })
+                            .await;
+                        }
                         break Ok("Disconnected".into());
                     }
                 }
