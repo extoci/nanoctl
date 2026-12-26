@@ -898,7 +898,14 @@ fn run_worker(
         // 3. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
         if let Some(g) = gilrs.as_mut() {
             let mut gilrs_changed = false;
-            while g.next_event().is_some() {
+            while let Some(_event) = g.next_event() {
+                #[cfg(target_os = "windows")]
+                if matches!(
+                    _event.event,
+                    gilrs::EventType::Connected | gilrs::EventType::Disconnected
+                ) {
+                    xinput.devices_changed();
+                }
                 gilrs_changed = true;
             }
             state_dirty |= gilrs_changed;

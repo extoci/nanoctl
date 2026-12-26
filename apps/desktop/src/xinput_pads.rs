@@ -218,12 +218,20 @@ impl SlotMatcher {
         // gilrs only gets input while one of our windows has focus. XInput always
         // does, so without this a pad would drive the host from the background.
         let mut changed = self.focused != focused && self.pads.iter().any(|pad| pad.slot.is_some());
-        self.focused = focused;
-        if !focused {
+        if self.focused && !focused {
+            // Slots and packet numbers can be reused while we are not polling.
+            // Keep gilrs input until we can confirm the matches again.
+            self.slots.fill(None);
+            self.search_slot = 0;
+            self.search_done_at = None;
             for pad in &mut self.pads {
+                pad.slot = None;
                 pad.candidate = None;
                 pad.mismatch_since = None;
             }
+        }
+        self.focused = focused;
+        if !focused {
             return changed;
         }
 
@@ -421,6 +429,13 @@ mod windows {
                 states: HashMap::new(),
                 started: false,
             }
+        }
+
+        // A disconnect and reconnect can arrive in one batch with the same gilrs ID.
+        pub(crate) fn devices_changed(&mut self) {
+            self.matcher = SlotMatcher::default();
+            self.states.clear();
+            self.started = false;
         }
 
         /// Reads matched pads. Returns whether their input may have changed.
@@ -875,6 +890,29 @@ mod tests {
     }
 
     #[test]
+    fn swapping_slots_in_the_background_requires_fresh_matches() {
+        let mut rig = Rig::new();
+        rig.plug(0);
+        rig.plug(1);
+        rig.press(0, A);
+        rig.gilrs(&[(0, A), (1, 0)]);
+        rig.run(60);
+        assert_eq!(rig.matches(), [(0, Some(0)), (1, Some(1))]);
+
+        rig.focused = false;
+        rig.poll();
+        rig.plug(0);
+        rig.press(0, B); // Same packet number as A on the previous controller.
+        rig.gilrs(&[(0, 0), (1, B)]);
+        rig.focused = true;
+        rig.poll();
+        assert_eq!(rig.matches(), [(0, None), (1, None)]);
+        rig.run(60);
+        assert_eq!(rig.matches(), [(0, Some(1)), (1, Some(0))]);
+        assert!(rig.matcher.input(1).unwrap().buttons.circle);
+    }
+
+    #[test]
     fn losing_focus_hands_input_back_to_gilrs() {
         let mut rig = Rig::new();
         rig.plug(0);
@@ -886,7 +924,8 @@ mod tests {
         assert!(rig.matcher.input(0).is_none());
         rig.run(1_000);
         rig.focused = true;
-        assert!(rig.poll());
+        rig.gilrs(&[(0, A)]);
+        rig.run(SLOT_COUNT as u64);
         assert!(rig.matcher.input(0).unwrap().buttons.cross);
     }
 }
