@@ -6470,7 +6470,9 @@ fn spawn_video_inner(
                             .fetch_add(1, Ordering::Relaxed);
                     }
                     last_encoded = Some(captured.clone());
-                    finish_buffered = encoder.encoder.buffered_frames() > 0;
+                    // Only a changed frame is worth collecting early. A repeat of a
+                    // still screen can stay inside, and must not keep this loop awake.
+                    finish_buffered = pending_drain_frames > 0;
                     producer_stats
                         .encoded_width
                         .store(frame.width, Ordering::Relaxed);
