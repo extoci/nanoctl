@@ -1,5 +1,5 @@
-//! Labs Element `direct-connection`: an encrypted path between the viewer and
-//! this host that does not use Tailscale's relay.
+//! Direct connection: an encrypted path between the viewer and this host that
+//! does not use Tailscale's relay. `features.direct_connection` turns it off.
 //!
 //! The tunnel carries the ordinary UDP session datagrams. On this side it hands
 //! them to the session socket from this host's own address, so the session sees

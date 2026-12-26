@@ -15,7 +15,6 @@ use tokio::{sync::mpsc, time::timeout};
 use web_transport_quinn::{Request, Session};
 
 use crate::{
-    labs,
     tailnet::{Route, Tailnet},
     udp_transport::{PacketKind, UDP_HEADER_LEN, UDP_VIDEO_CHUNK, decode_packet},
 };
@@ -30,6 +29,7 @@ impl Viewer {
     pub async fn run(
         self,
         target: SocketAddr,
+        direct_connection: bool,
         tailnet: Arc<dyn Tailnet>,
         outgoing: mpsc::Sender<Value>,
     ) -> Result<()> {
@@ -39,7 +39,7 @@ impl Viewer {
         // Never delay the first frame for route discovery. The baseline stays
         // connected during probes and after a successful switch.
         let direct = async {
-            if !labs::active().contains(labs::DIRECT_CONNECTION) || self.peer.is_loopback() {
+            if !direct_connection || self.peer.is_loopback() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(3)).await;

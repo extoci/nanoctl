@@ -55,6 +55,30 @@ and prerelease installs (`-alpha`, `-rc`) follow newer prereleases and the final
 stable release. If an installation is too old or damaged to self-update, re-run
 the installer from [Setup](SETUP.md).
 
+## Direct connection
+
+Tailscale sends traffic through a relay when it cannot find a direct path. This
+is common on mobile data and adds delay. The iPhone app then looks for its own
+encrypted path to the host.
+
+The session starts on Tailscale. It moves about five seconds later if a direct
+path works and is at least 10% faster. The stats overlay then shows
+`direct, outside tailnet`. It returns to Tailscale within a few seconds if the
+path drops or the phone changes network.
+
+Each device asks Cloudflare for its public address, and Google if that is not
+enough. They see the address, not your screen, input, or keys. Nothing is asked
+when Tailscale already has a direct path. Tailscale ACLs do not filter this
+path, but it still needs an authorized session. Some mobile networks cannot be
+reached this way and stay on the relay. The desktop app does not use it.
+
+To turn it off, add this to the host's `config.toml` and restart the agent:
+
+```toml
+[features]
+direct_connection = false
+```
+
 ## Labs
 
 Run `nanoctl labs` on the host as the user who runs the agent. Use the arrow
@@ -89,32 +113,11 @@ Open the printed HTTPS address in a browser with
 WebTransport and WebCodecs. Use the host’s own HTTPS listener. Select
 **Connect** to replace the current session. The usual tailnet permissions
 apply. The [viewer](PROTOCOL.md#web-viewer) supports video and input.
-Audio and clipboard are unavailable. The separate direct connection Lab
-can also try a faster path when Tailscale uses a relay.
+Audio and clipboard are unavailable. The host also tries a faster path when
+Tailscale uses a relay, unless you turn off [Direct](#direct-connection).
 
 Run `nanoctl labs disable web-viewer` and `nanoctl labs apply` to remove
 the page and disable browser connections.
-
-### Direct connection
-
-Tailscale sends traffic through a relay when it cannot find a direct path. This
-is common on mobile data and adds delay. To let the iPhone app look for its own
-encrypted path, run on the host:
-
-```sh
-nanoctl labs enable direct-connection
-nanoctl labs apply
-```
-
-The session starts on Tailscale. It moves about five seconds later if a direct
-path works and is at least 10% faster. The stats overlay then shows
-`direct (Labs)`. It returns to Tailscale within a few seconds if the path drops
-or the phone changes network.
-
-This Lab asks Cloudflare for each device's public address, and Google if that is
-not enough. They see the address, not your screen, input, or keys. Nothing is
-asked when Tailscale already has a direct path. Some mobile networks cannot be
-reached this way and stay on the relay. The desktop app does not use this Lab.
 
 ### GPU capture on Windows
 
