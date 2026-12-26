@@ -1633,6 +1633,11 @@ fn wait_for_output(
         yield_at,
         deadline,
         |until| -> Result<Option<EncoderEvent>> {
+            // A queued event can be returned even after the wait expires.
+            // Keep the watchdog effective if the driver keeps posting events.
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
             Ok(waiter.next_event(events, until)?.map(|event| {
                 if event == METransformHaveOutput.0 as u32 {
                     EncoderEvent::HaveOutput
