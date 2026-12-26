@@ -3702,10 +3702,7 @@ impl EncodedKey {
 struct RemoteKeys {
     pressed: std::collections::BTreeMap<
         std::borrow::Cow<'static, str>,
-        (
-            std::borrow::Cow<'static, str>,
-            std::borrow::Cow<'static, str>,
-        ),
+        (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>),
     >,
     repeat_sent_at: std::collections::BTreeMap<std::borrow::Cow<'static, str>, Instant>,
 }
@@ -3783,7 +3780,8 @@ impl RemoteKeys {
                 }) {
                     return None;
                 }
-                self.repeat_sent_at.insert(dom_key_code_cow(raw_key), now);
+                self.repeat_sent_at
+                    .insert(dom_key_code_cow(raw_key), now);
             }
             return EncodedKey::encode(true, repeat, code, key);
         }
@@ -4042,10 +4040,7 @@ fn map_key_for_host(
     key_char: Option<&str>,
     windows_host: bool,
     command_to_control: bool,
-) -> (
-    std::borrow::Cow<'static, str>,
-    std::borrow::Cow<'static, str>,
-) {
+) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>) {
     if matches!(raw_key, "cmd" | "super") && windows_host && command_to_control {
         return (
             std::borrow::Cow::Borrowed("ControlLeft"),

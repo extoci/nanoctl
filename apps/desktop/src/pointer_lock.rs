@@ -661,7 +661,7 @@ mod windows {
                 if window.hwnd.is_null() {
                     return None;
                 }
-                window.registered = register_devices(RIDEV_INPUTSINK, window.hwnd);
+                window.registered = register_devices(false, window.hwnd);
                 window.registered.then_some(window)
             }
         }
@@ -671,7 +671,7 @@ mod windows {
         fn drop(&mut self) {
             unsafe {
                 if self.registered {
-                    register_devices(RIDEV_REMOVE, ptr::null_mut());
+                    register_devices(true, ptr::null_mut());
                 }
                 if !self.hwnd.is_null() {
                     let _ = DestroyWindow(self.hwnd);
@@ -682,16 +682,18 @@ mod windows {
     }
 
     /// The keyboard is only used to notice that a key is waiting for the UI.
-    unsafe fn register_devices(flags: u32, target: HWND) -> bool {
-        let device = |usage| RAWINPUTDEVICE {
+    /// It has no INPUTSINK, so keys typed in other apps are never received.
+    /// The mouse needs it to see the release of a button after focus loss.
+    unsafe fn register_devices(remove: bool, target: HWND) -> bool {
+        let device = |usage, flags| RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,
             usUsage: usage,
-            dwFlags: flags,
+            dwFlags: if remove { RIDEV_REMOVE } else { flags },
             hwndTarget: target,
         };
         let devices = [
-            device(HID_USAGE_GENERIC_MOUSE),
-            device(HID_USAGE_GENERIC_KEYBOARD),
+            device(HID_USAGE_GENERIC_MOUSE, RIDEV_INPUTSINK),
+            device(HID_USAGE_GENERIC_KEYBOARD, 0),
         ];
         unsafe {
             RegisterRawInputDevices(
@@ -706,6 +708,10 @@ mod windows {
         fn mouse_event(&self, mouse: &RAWMOUSE) {
             // INPUTSINK also reports input meant for other windows.
             let focused = unsafe { GetForegroundWindow() } == self.foreground;
+            if !focused {
+                // Key releases are not reported to us while another app has focus.
+                self.pressed.borrow_mut().clear();
+            }
             // Other flags can coexist with relative movement. Bit 0
             // selects absolute devices, which do not report deltas.
             if focused && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
