@@ -3,10 +3,10 @@ name: iOS prototype
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["apps/ios/**", ".github/workflows/ios.yml"]
+    paths: ["apps/ios/**", ".github/workflows/ios.yml", ".github/scripts/content-pass.sh"]
   push:
     branches: [master]
-    paths: ["apps/ios/**", ".github/workflows/ios.yml"]
+    paths: ["apps/ios/**", ".github/workflows/ios.yml", ".github/scripts/content-pass.sh"]
 
 permissions:
   contents: read
@@ -18,7 +18,30 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  # Most merges carry exactly the iOS files their pull request already tested. Testing them again
+  # holds a macOS runner that other pull requests are queueing for.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact: ${{ steps.simulator.outputs.artifact }}
+      passed: ${{ steps.simulator.outputs.passed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look for an earlier pass of the same files
+        id: simulator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          .github/scripts/content-pass.sh ios-simulator
+          apps/ios .github/workflows/ios.yml .github/scripts/content-pass.sh
+
   simulator:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.passed != 'true' }}
     runs-on: macos-26
     timeout-minutes: 20
     defaults:
@@ -46,6 +69,18 @@ jobs:
             -destination "platform=iOS Simulator,id=$device" \
             -collect-test-diagnostics never \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+      - name: Record the pass
+        if: needs.changes.outputs.artifact != ''
+        run: git rev-parse HEAD >"$RUNNER_TEMP/tested-commit.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.changes.outputs.artifact != ''
+        # Only a missed shortcut. It must not fail tests that passed.
+        continue-on-error: true
+        with:
+          name: ${{ needs.changes.outputs.artifact }}
+          path: ${{ runner.temp }}/tested-commit.txt
+          # The job runs again at least this often, which covers runner image updates.
+          retention-days: 14
 
   device-archive:
     if: github.event_name == 'workflow_dispatch'
