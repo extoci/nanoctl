@@ -46,6 +46,8 @@ mod decoder {
     }
 }
 mod dualsense;
+#[cfg(any(target_os = "windows", test))]
+mod game_mouse;
 mod gamepad;
 mod pointer_lock;
 mod protocol;
@@ -140,6 +142,7 @@ impl Render for AppView {
         while let Ok(snapshot) = self.update_events.try_recv() {
             self.updates = snapshot;
         }
+        self.pointer_lock.ui_frame();
         let active = window.is_window_active();
         if active && self.session.is_some() && self.pointer_lock.is_active() {
             self.flush_relative_mouse();
@@ -273,11 +276,18 @@ impl Render for AppView {
             .bg(rgb(theme::APP_BG))
             .text_color(rgb(theme::TEXT))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, w, cx)))
-            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
-            .on_modifiers_changed(
-                cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
-            );
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                this.key(e, w, cx);
+                this.pointer_lock.ui_handled_input();
+            }))
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
+                this.key_up(e, cx);
+                this.pointer_lock.ui_handled_input();
+            }))
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                this.modifiers_changed(e, cx);
+                this.pointer_lock.ui_handled_input();
+            }));
         if connected {
             if self.controls
                 && self.controls_touched.elapsed() >= std::time::Duration::from_secs(6)
@@ -2811,7 +2821,7 @@ impl AppView {
         if enabled {
             self.more_open = false;
             self.controls = false;
-            self.pointer_lock.lock();
+            self.pointer_lock.lock(self.session.as_ref());
             if self.pointer_lock.is_active() {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
@@ -2933,6 +2943,10 @@ impl AppView {
         self.mods = current;
     }
     fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
+        if self.pointer_lock.sends_buttons() {
+            self.pointer_lock.ui_reached_click(button, true);
+            return;
+        }
         if let Some(session) = &self.session {
             if self.pointer_lock.is_active() {
                 let bytes = self.mouse_buttons.press_relative(button);
@@ -2945,6 +2959,10 @@ impl AppView {
         }
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, button: u8) {
+        if self.pointer_lock.sends_buttons() {
+            self.pointer_lock.ui_reached_click(button, false);
+            return;
+        }
         let bytes = if self.pointer_lock.is_active() {
             self.mouse_buttons.release_relative(button)
         } else {
@@ -2969,6 +2987,7 @@ impl AppView {
                 encode_wheel_stack(x, y, dx, dy)
             };
             s.send_input_slice(&buf[..len]);
+            self.pointer_lock.ui_handled_input();
         }
     }
     fn paste_host(&mut self, cx: &mut Context<Self>) {
@@ -3683,7 +3702,10 @@ impl EncodedKey {
 struct RemoteKeys {
     pressed: std::collections::BTreeMap<
         std::borrow::Cow<'static, str>,
-        (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>),
+        (
+            std::borrow::Cow<'static, str>,
+            std::borrow::Cow<'static, str>,
+        ),
     >,
     repeat_sent_at: std::collections::BTreeMap<std::borrow::Cow<'static, str>, Instant>,
 }
@@ -3761,8 +3783,7 @@ impl RemoteKeys {
                 }) {
                     return None;
                 }
-                self.repeat_sent_at
-                    .insert(dom_key_code_cow(raw_key), now);
+                self.repeat_sent_at.insert(dom_key_code_cow(raw_key), now);
             }
             return EncodedKey::encode(true, repeat, code, key);
         }
@@ -4021,7 +4042,10 @@ fn map_key_for_host(
     key_char: Option<&str>,
     windows_host: bool,
     command_to_control: bool,
-) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>) {
+) -> (
+    std::borrow::Cow<'static, str>,
+    std::borrow::Cow<'static, str>,
+) {
     if matches!(raw_key, "cmd" | "super") && windows_host && command_to_control {
         return (
             std::borrow::Cow::Borrowed("ControlLeft"),
