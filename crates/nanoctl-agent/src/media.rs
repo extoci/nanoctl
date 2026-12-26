@@ -1455,6 +1455,11 @@ pub(crate) trait FrameEncoder {
     fn buffered_frames(&self) -> usize {
         0
     }
+    /// Waits briefly for a frame that was submitted earlier. Never submits
+    /// input. `None` means that the frame may need more input to come out.
+    fn finish_buffered(&mut self) -> Result<Option<EncodedFrame>> {
+        Ok(None)
+    }
     /// Equivalent to `is_keyframe` for the last non-empty output, when known.
     fn last_frame_is_keyframe(&self) -> Option<bool> {
         None
@@ -3421,6 +3426,27 @@ impl EncoderBackend {
         self.active
             .as_ref()
             .map_or(0, |active| active.encoder.buffered_frames())
+    }
+
+    /// The next submission reports a persistent encoder failure and selects
+    /// another backend, so a failure here only costs the buffered frame.
+    fn finish_buffered(&mut self) -> Option<EncodedFrame> {
+        let codec = self.settings.codec;
+        let active = self.active.as_mut()?;
+        let finished = active.encoder.finish_buffered().and_then(|frame| {
+            if active.needs_initial_idr
+                && let Some(frame) = &frame
+            {
+                crate::codec::validate_initial_access_unit(codec, &frame.bytes)?;
+                active.needs_initial_idr = false;
+            }
+            Ok(frame)
+        });
+        finished.unwrap_or_else(|error| {
+            tracing::warn!(%error, "a buffered frame was lost");
+            active.encoder.force_keyframe();
+            None
+        })
     }
 
     fn last_frame_is_keyframe(&self) -> Option<bool> {
@@ -5812,6 +5838,9 @@ fn spawn_video_inner(
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
                 let mut pending_drain_frames: usize = 0;
+                // The encoder returned an earlier frame and still works on the
+                // newest one. Collect it now instead of with the next change.
+                let mut finish_buffered = false;
                 // Damage for captures the pacer dropped still has to reach the
                 // next encoded frame; x264's constant-macroblock hints must be
                 // relative to the last frame the decoder actually saw.
@@ -5894,7 +5923,7 @@ fn spawn_video_inner(
                             // Keep listening for fresh captures after submission.
                             Duration::from_millis(1)
                         }
-                    } else if keyframe_ready && last.is_some() {
+                    } else if (keyframe_ready || finish_buffered) && last.is_some() {
                         Duration::ZERO
                     } else if last.is_some() {
                         pacer.next_deadline(now).saturating_duration_since(now)
@@ -6056,6 +6085,7 @@ fn spawn_video_inner(
                                 recovery_wake.bind(&encoder.latest_frame);
                                 last = None;
                                 last_encoded = None;
+                                finish_buffered = false;
                                 damage_since_encode = None;
                                 pacer = DamagePacer::new(fps);
                                 if let Some(scaler) = &mut compute_scale {
@@ -6156,6 +6186,62 @@ fn spawn_video_inner(
                         last_forced_idr = Some(now);
                         forced_keyframe = false;
                     }
+                    if pending_drain_frames > 0 && !changed && !force_now {
+                        let finish_only = std::mem::take(&mut finish_buffered);
+                        let finish_started = Instant::now();
+                        if let Some(mut frame) = encoder.encoder.finish_buffered() {
+                            let is_idr =
+                                encoder.encoder.last_frame_is_keyframe().unwrap_or_else(|| {
+                                    crate::codec::prepare_access_unit(
+                                        quality.codec,
+                                        &mut frame.bytes,
+                                    )
+                                });
+                            if is_idr {
+                                last_idr_at = Instant::now();
+                            }
+                            pending_drain_frames = encoder.encoder.buffered_frames();
+                            finish_buffered = pending_drain_frames > 0;
+                            let frame_id = next_frame_id;
+                            next_frame_id = next_frame_id.wrapping_add(1);
+                            let wait = finish_started.elapsed();
+                            #[cfg(windows)]
+                            if let Some(source) = &last_encoded {
+                                producer_stream.udp_sink.gaming.encode(
+                                    frame_id,
+                                    source.captured_at.elapsed(),
+                                    wait,
+                                );
+                            }
+                            if crate::flight_recorder::enabled() {
+                                crate::flight_recorder::record_json_with_frame(
+                                    "video",
+                                    "video.finish_buffered",
+                                    frame_id,
+                                    serde_json::json!({
+                                        "wait_us": wait.as_micros() as u64,
+                                        "is_keyframe": is_idr,
+                                        "encoded_bytes": frame.bytes.len(),
+                                        "still_buffered": pending_drain_frames,
+                                    }),
+                                );
+                            }
+                            producer_stats
+                                .frames_encoded
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !producer_slot
+                                .0
+                                .replace_with_keyframe(frame, Some(frame_id), is_idr)
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if finish_only {
+                            // Keep the normal schedule for submitting it again.
+                            continue;
+                        }
+                    }
                     let encode_demand = changed || pending_drain_frames > 0;
                     let keepalive = pacer.idle() && !encode_demand && !force_now;
                     #[cfg(target_os = "windows")]
@@ -6244,6 +6330,7 @@ fn spawn_video_inner(
                     while let Some(buf) = producer_slot.0.take_recycled_buffer() {
                         encoder.encoder.recycle_output_buffer(buf);
                     }
+                    let buffered_before = encoder.encoder.buffered_frames();
                     let (mut frame, timing) = encoder.encode_captured_frame_with_damage(
                         captured,
                         max_width,
@@ -6262,8 +6349,15 @@ fn spawn_video_inner(
                             crate::codec::prepare_access_unit(quality.codec, &mut frame.bytes)
                         });
                     if frame.bytes.is_empty() {
-                        pending_drain_frames =
-                            pending_drain_frames.max(encoder.encoder.buffered_frames());
+                        let buffered = encoder.encoder.buffered_frames();
+                        // The encoder holds this frame, so later captures must be
+                        // compared with it. A frame dropped before submission does
+                        // not raise the count.
+                        if buffered > buffered_before {
+                            last_encoded = Some(captured.clone());
+                        }
+                        finish_buffered = false;
+                        pending_drain_frames = pending_drain_frames.max(buffered);
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
                                 crate::flight_recorder::VideoDropMeta {
@@ -6376,6 +6470,7 @@ fn spawn_video_inner(
                             .fetch_add(1, Ordering::Relaxed);
                     }
                     last_encoded = Some(captured.clone());
+                    finish_buffered = encoder.encoder.buffered_frames() > 0;
                     producer_stats
                         .encoded_width
                         .store(frame.width, Ordering::Relaxed);

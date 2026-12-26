@@ -381,6 +381,13 @@ impl FrameEncoder for NativeOwner {
         self.status.buffered_frames
     }
 
+    fn finish_buffered(&mut self) -> Result<Option<EncodedFrame>> {
+        if self.status.buffered_frames == 0 {
+            return Ok(None);
+        }
+        self.call(|encoder| encoder.finish_buffered())
+    }
+
     #[cfg(any(windows, test))]
     fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > super::MAX_RECYCLED_ENCODED_CAPACITY {
@@ -1130,6 +1137,80 @@ mod tests {
     #[test]
     fn capture_device_alias_keeps_readback_and_later_capture_running() {
         readback_and_capture_after_gpu_timeout(GpuInput::CaptureAlias);
+    }
+
+    #[test]
+    fn a_buffered_frame_is_collected_without_new_input() {
+        /// Returns each frame one submission late, like a pipelined encoder.
+        #[derive(Default)]
+        struct Pipelined {
+            submitted: u8,
+            inside: std::collections::VecDeque<u8>,
+            finish_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Pipelined {
+            fn output(&mut self) -> EncodedFrame {
+                EncodedFrame {
+                    bytes: self.inside.pop_front().into_iter().collect(),
+                    width: 4,
+                    height: 4,
+                }
+            }
+        }
+
+        impl FrameEncoder for Pipelined {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+                self.submitted += 1;
+                self.inside.push_back(self.submitted);
+                if self.submitted == 1 {
+                    return Ok(EncodedFrame {
+                        bytes: Vec::new(),
+                        width: 4,
+                        height: 4,
+                    });
+                }
+                Ok(self.output())
+            }
+            fn buffered_frames(&self) -> usize {
+                self.inside.len()
+            }
+            fn finish_buffered(&mut self) -> Result<Option<EncodedFrame>> {
+                self.finish_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some(self.output()))
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        let admission = Admission::new(|| {});
+        let mut owner = NativeOwner::open_with(admission.clone(), "pipelined", WAIT, move || {
+            Ok(Box::new(Pipelined {
+                finish_calls: worker_calls,
+                ..Default::default()
+            }))
+        })
+        .unwrap();
+        let pixels = [0; 64];
+        let view = RgbaFrame::from_raw(4, 4, &pixels[..]).unwrap();
+
+        // Nothing is inside, so the worker is not asked.
+        assert!(owner.finish_buffered().unwrap().is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(owner.encode(&view).unwrap().bytes.is_empty());
+        assert_eq!(owner.encode(&view).unwrap().bytes, [1]);
+        assert_eq!(owner.buffered_frames(), 1);
+        // The newest frame comes out now, not with the next change.
+        assert_eq!(owner.finish_buffered().unwrap().unwrap().bytes, [2]);
+        assert_eq!(owner.buffered_frames(), 0);
+        assert!(owner.finish_buffered().unwrap().is_none());
+        drop(owner);
+        wait_empty(&admission);
     }
 
     #[test]
