@@ -15,6 +15,16 @@ pub(crate) const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 const RETRY_WINDOW: Duration = Duration::from_millis(5);
 const MAX_QUEUED: usize = 8;
 
+/// What the driver did with one report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Taken,
+    Refused,
+    /// The driver already had this state, so there was no driver call. This
+    /// says nothing about whether anyone reads the pad.
+    Unchanged,
+}
+
 /// The only path for button and stick state to a pad. States go out in order,
 /// so a retry can never replace a newer state that the driver already took.
 #[derive(Debug)]
@@ -34,15 +44,14 @@ impl<T> Default for Refusals<T> {
 }
 
 impl<T: Copy> Refusals<T> {
-    /// Send `report` behind any refused states. `send` returns whether the
-    /// driver took it. `same_edges` allows a newer state to replace the last
+    /// Send `report` behind any refused states. `same_edges` allows a newer state to replace the last
     /// refused one when no button changed between them.
     pub(crate) fn submit<E>(
         &mut self,
         report: T,
         now: Instant,
         same_edges: impl FnOnce(&T, &T) -> bool,
-        send: impl FnMut(T) -> Result<bool, E>,
+        send: impl FnMut(T) -> Result<Delivery, E>,
     ) -> Result<(), E> {
         self.expire(now);
         let full = self.queued.len() >= MAX_QUEUED;
@@ -58,7 +67,7 @@ impl<T: Copy> Refusals<T> {
     pub(crate) fn retry<E>(
         &mut self,
         now: Instant,
-        send: impl FnMut(T) -> Result<bool, E>,
+        send: impl FnMut(T) -> Result<Delivery, E>,
     ) -> Result<(), E> {
         // A delayed worker wake must not deliver an old button edge after
         // the retry window has ended.
@@ -69,15 +78,18 @@ impl<T: Copy> Refusals<T> {
     fn drain<E>(
         &mut self,
         now: Instant,
-        mut send: impl FnMut(T) -> Result<bool, E>,
+        mut send: impl FnMut(T) -> Result<Delivery, E>,
     ) -> Result<(), E> {
         while let Some(&report) = self.queued.front() {
             match send(report) {
-                Ok(true) => {
+                Ok(Delivery::Taken) => {
                     self.queued.pop_front();
                     self.since = None;
                 }
-                Ok(false) => {
+                Ok(Delivery::Unchanged) => {
+                    self.queued.pop_front();
+                }
+                Ok(Delivery::Refused) => {
                     self.since.get_or_insert(now);
                     break;
                 }
@@ -126,14 +138,17 @@ mod tests {
     }
 
     impl Driver {
-        fn send(&mut self, state: State) -> Result<bool, ()> {
+        fn send(&mut self, state: State) -> Result<Delivery, ()> {
+            if self.taken.last() == Some(&state) {
+                return Ok(Delivery::Unchanged);
+            }
             self.attempts += 1;
             if self.reads == 0 {
-                return Ok(false);
+                return Ok(Delivery::Refused);
             }
             self.reads -= 1;
             self.taken.push(state);
-            Ok(true)
+            Ok(Delivery::Taken)
         }
     }
 
@@ -175,7 +190,11 @@ mod tests {
                     if took {
                         taken.push(state);
                     }
-                    Ok::<_, ()>(took)
+                    Ok::<_, ()>(if took {
+                        Delivery::Taken
+                    } else {
+                        Delivery::Refused
+                    })
                 };
                 if step % 3 == 2 {
                     refusals.retry(now, send).unwrap();
@@ -216,6 +235,25 @@ mod tests {
         submit(&mut refusals, &mut driver, (0, 0), now);
         assert!(!refusals.is_empty());
         assert_eq!(driver.taken, [(1, 0)]);
+    }
+
+    #[test]
+    fn unchanged_state_does_not_restart_the_retry_window() {
+        let start = Instant::now();
+        let mut refusals = Refusals::default();
+        let mut driver = Driver {
+            reads: 1,
+            ..Default::default()
+        };
+        submit(&mut refusals, &mut driver, (0, 0), start);
+        submit(&mut refusals, &mut driver, (1, 0), start);
+        assert!(!refusals.is_empty());
+        let later = start + RETRY_WINDOW;
+        submit(&mut refusals, &mut driver, (0, 0), later);
+        assert!(refusals.is_empty());
+        submit(&mut refusals, &mut driver, (1, 0), later);
+        assert!(refusals.is_empty());
+        assert_eq!(driver.taken, [(0, 0)]);
     }
 
     #[test]

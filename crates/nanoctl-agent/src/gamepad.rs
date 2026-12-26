@@ -14,6 +14,8 @@ use crate::gamepad_wire::{
 #[path = "gamepad_refusals.rs"]
 mod refusals;
 #[cfg(feature = "media")]
+use refusals::Delivery;
+#[cfg(feature = "media")]
 pub(crate) use refusals::RETRY_INTERVAL;
 
 const MAX_PADS: usize = 4;
@@ -502,8 +504,7 @@ impl Gamepads {
                     &self.extended[slot],
                     self.feedback_ready.as_ref(),
                     &mut self.activity,
-                )?;
-                Ok(took(current, report))
+                )
             };
             let result: Result<()> =
                 self.refusals[slot].submit(report, now, PadReport::same_edges, send);
@@ -544,8 +545,7 @@ impl Gamepads {
                 &self.extended[slot],
                 self.feedback_ready.as_ref(),
                 &mut self.activity,
-            )?;
-            Ok(took(current, report))
+            )
         });
         self.activity.unread = unread;
         if let Err(error) = result {
@@ -1037,12 +1037,6 @@ impl SharedGamepads {
     }
 }
 
-/// Whether the driver has `report` after `apply`.
-#[cfg(feature = "media")]
-fn took(pad: &Option<Pad>, report: PadReport) -> bool {
-    pad.as_ref().and_then(|pad| pad.last) == Some(report)
-}
-
 #[cfg(feature = "media")]
 fn apply(
     current: &mut Option<Pad>,
@@ -1052,7 +1046,7 @@ fn apply(
     extended: &ExtendedPadState,
     feedback_ready: Option<&std::sync::Arc<tokio::sync::Notify>>,
     activity: &mut PadActivity,
-) -> Result<()> {
+) -> Result<Delivery> {
     if current.is_none() {
         *current = Some(Pad {
             kind,
@@ -1069,12 +1063,16 @@ fn apply(
                 UpdateStatus::Applied => {
                     activity.changed += 1;
                     pad.last = Some(report);
+                    return Ok(Delivery::Taken);
                 }
-                UpdateStatus::Retry => activity.unread += 1,
+                UpdateStatus::Retry => {
+                    activity.unread += 1;
+                    return Ok(Delivery::Refused);
+                }
             }
         }
     }
-    Ok(())
+    Ok(Delivery::Unchanged)
 }
 
 #[cfg(feature = "media")]
@@ -2487,6 +2485,22 @@ mod tests {
                 shared.retry_refused();
                 assert!(taken.lock().unwrap().is_empty());
             }
+        }
+
+        #[test]
+        fn unchanged_report_does_not_restart_retries_for_an_unread_pad() {
+            let (shared, reads, _) = read_limited_pads();
+            let now = Instant::now();
+            baseline(&shared, &reads, now);
+            // Nothing reads the pad. The press expires, and its release equals
+            // the last report the driver took, so it needs no driver call.
+            shared.update_at(sparse(1, 0, 0x1000), now).unwrap();
+            assert!(shared.has_refused());
+            let later = now + Duration::from_millis(20);
+            shared.update_at(sparse(2, 0, 0), later).unwrap();
+            assert!(!shared.has_refused());
+            shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
+            assert!(!shared.has_refused(), "the unread pad retried again");
         }
 
         #[test]
