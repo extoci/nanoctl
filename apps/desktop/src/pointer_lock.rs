@@ -32,13 +32,21 @@ impl PointerLock {
         self.active
     }
 
-    pub fn lock(&mut self) {
+    /// Windows sends mouse buttons to `session` from its input thread.
+    pub fn lock(&mut self, session: Option<&crate::session::SessionHandle>) {
         if self.active {
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(not(target_os = "windows"))]
+        let _ = session;
+        #[cfg(target_os = "macos")]
         {
             self.capture = platform::Capture::lock();
+            self.active = self.capture.is_some();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.capture = platform::Capture::lock(session.cloned());
             self.active = self.capture.is_some();
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -47,11 +55,50 @@ impl PointerLock {
         }
     }
 
-    pub fn unlock(&mut self) {
+    /// Returns the buttons that the capture left down on the host. The UI must
+    /// release those.
+    pub fn unlock(&mut self) -> [bool; 3] {
         self.active = false;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
+        if let Some(capture) = self.capture.take() {
+            return capture.finish();
+        }
+        #[cfg(target_os = "macos")]
         {
             self.capture = None;
+        }
+        [false; 3]
+    }
+
+    /// Whether the capture sends mouse buttons itself. GPUI's copies must then
+    /// not be sent again.
+    pub fn sends_buttons(&self) -> bool {
+        cfg!(target_os = "windows") && self.active
+    }
+
+    /// The UI reached its own copy of a locked click.
+    pub fn ui_reached_click(&self, button: u8, down: bool) {
+        #[cfg(target_os = "windows")]
+        if let Some(capture) = &self.capture {
+            capture.ui_reached_click(button, down);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (button, down);
+    }
+
+    /// The UI has sent the key or wheel event it is handling.
+    pub fn ui_handled_input(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(capture) = &self.capture {
+            capture.ui_handled_input();
+        }
+    }
+
+    /// Clears events that never reached a handler, such as swallowed keys.
+    pub fn ui_frame(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(capture) = &self.capture {
+            capture.ui_frame();
         }
     }
 
@@ -109,7 +156,7 @@ impl DeltaAccumulator {
             .unwrap_or(false)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn add_int(&self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -206,7 +253,7 @@ impl DeltaAccumulator {
         out
     }
 
-    fn drain(&self) -> (i32, i32) {
+    pub(crate) fn drain(&self) -> (i32, i32) {
         let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
         self.take(&mut delta)
     }
@@ -345,23 +392,37 @@ mod macos {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::DeltaAccumulator;
-    use std::{marker::PhantomData, mem::size_of, ptr, rc::Rc, sync::Arc};
+    use crate::{
+        game_mouse::{GameMouse, SessionSink},
+        relative_mouse_relay::elevate_input_thread_priority,
+        session::SessionHandle,
+    };
+    use std::{
+        cell::RefCell, collections::HashSet, marker::PhantomData, mem::size_of, ptr, rc::Rc,
+        sync::Arc, thread::JoinHandle,
+    };
     use windows_sys::{
         Win32::{
-            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::Gdi::ClientToScreen,
-            System::LibraryLoader::GetModuleHandleW,
+            System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount},
             UI::{
                 Input::{
                     GetRawInputData, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-                    RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
-                    RegisterRawInputDevices,
+                    RAWKEYBOARD, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
+                    RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
                 },
                 WindowsAndMessaging::{
                     CREATESTRUCTW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
-                    HWND_MESSAGE, RegisterClassW, SetCursorPos, SetWindowLongPtrW, ShowCursor,
-                    UnregisterClassW, WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
+                    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
+                    GetMessageTime, GetMessageW, GetQueueStatus, GetSystemMetrics,
+                    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW,
+                    PostQuitMessage, QS_KEY, QS_MOUSEBUTTON, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+                    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+                    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+                    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
+                    RegisterClassW, SM_SWAPBUTTON, SetCursorPos, SetWindowLongPtrW, ShowCursor,
+                    UnregisterClassW, WM_APP, WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
                 },
             },
         },
@@ -371,26 +432,30 @@ mod windows {
     const CLASS_NAME: *const u16 = w!("NanoctlGameMouseRawInput");
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+    const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+    const WM_STOP: u32 = WM_APP;
 
     pub struct Capture {
-        hwnd: HWND,
-        instance: HINSTANCE,
-        // Arc keeps the callback address stable when Capture moves and lets an
-        // input relay wait for the same accumulator off the UI thread.
+        input: InputThread,
+        // Shared with the relay, which sends motion when direct UDP is missing.
         deltas: Arc<DeltaAccumulator>,
-        registered: bool,
+        mouse: Arc<GameMouse>,
         confined: bool,
         hide_calls: u32,
-        // Window callbacks and destruction belong to the creating UI thread.
+        // Cursor visibility belongs to the UI thread that hid it.
         _ui_thread: PhantomData<Rc<()>>,
     }
 
     impl Capture {
-        pub fn lock() -> Option<Self> {
+        pub fn lock(session: Option<SessionHandle>) -> Option<Self> {
             unsafe {
                 let foreground = GetForegroundWindow();
+                // A focus change can race the UI command that starts capture.
+                let mut owner = 0;
+                GetWindowThreadProcessId(foreground, &mut owner);
                 let mut rect = RECT::default();
-                if foreground.is_null()
+                if owner != std::process::id()
+                    || foreground.is_null()
                     || GetClientRect(foreground, &mut rect) == 0
                     || rect.right <= rect.left
                     || rect.bottom <= rect.top
@@ -410,57 +475,24 @@ mod windows {
                     right: center.x + 1,
                     bottom: center.y + 1,
                 };
-                let instance = GetModuleHandleW(ptr::null());
-                if instance.is_null() {
-                    return None;
-                }
-                let class = WNDCLASSW {
-                    lpfnWndProc: Some(window_proc),
-                    hInstance: instance,
-                    lpszClassName: CLASS_NAME,
-                    ..Default::default()
-                };
-                if RegisterClassW(&class) == 0 {
-                    return None;
-                }
+                let deltas = Arc::<DeltaAccumulator>::default();
+                let mouse = Arc::new(GameMouse::new(SessionSink {
+                    deltas: deltas.clone(),
+                    session,
+                }));
                 let mut capture = Self {
-                    hwnd: ptr::null_mut(),
-                    instance,
-                    deltas: Arc::default(),
-                    registered: false,
+                    input: InputThread::start(foreground, mouse.clone())?,
+                    deltas,
+                    mouse,
                     confined: false,
                     hide_calls: 0,
                     _ui_thread: PhantomData,
                 };
-                capture.hwnd = CreateWindowExW(
-                    0,
-                    CLASS_NAME,
-                    w!(""),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    ptr::null_mut(),
-                    instance,
-                    (&*capture.deltas as *const DeltaAccumulator).cast(),
-                );
-                if capture.hwnd.is_null() {
-                    return None;
-                }
-                let device = RAWINPUTDEVICE {
-                    usUsagePage: HID_USAGE_PAGE_GENERIC,
-                    usUsage: HID_USAGE_GENERIC_MOUSE,
-                    dwFlags: RIDEV_INPUTSINK,
-                    hwndTarget: capture.hwnd,
-                };
-                if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
-                    return None;
-                }
-                capture.registered = true;
                 // Keep gameplay clicks away from the title bar and window controls.
-                if SetCursorPos(center.x, center.y) == 0 || ClipCursor(&rect) == 0 {
+                if GetForegroundWindow() != foreground
+                    || SetCursorPos(center.x, center.y) == 0
+                    || ClipCursor(&rect) == 0
+                {
                     return None;
                 }
                 capture.confined = true;
@@ -481,25 +513,43 @@ mod windows {
         pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
             self.deltas.clone()
         }
+
+        /// Stops the input thread, then reports the buttons still down.
+        pub fn finish(mut self) -> [bool; 3] {
+            self.input.stop();
+            self.mouse.down_on_host()
+        }
+
+        pub fn ui_reached_click(&self, button: u8, down: bool) {
+            self.mouse.ui_reached_click(button, down);
+            self.ui_handled_input();
+        }
+
+        pub fn ui_handled_input(&self) {
+            if !self.ui_frame() {
+                let time = unsafe { GetMessageTime() } as u32;
+                self.mouse.ui_handled(time, false);
+            }
+        }
+
+        /// Returns whether the UI thread had no key or button left to handle.
+        pub fn ui_frame(&self) -> bool {
+            self.mouse.ui_frame(|| unsafe {
+                let now = GetTickCount();
+                // The high word lists the message types that are in the queue.
+                // GPUI waits with GetMessage, which ignores the "new" flags
+                // that this call resets.
+                let drained = GetQueueStatus(QS_KEY | QS_MOUSEBUTTON) >> 16 == 0;
+                drained.then_some(now)
+            })
+        }
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
+            // Nothing may follow the releases that the UI sends after unlock.
+            self.input.stop();
             unsafe {
-                if self.registered {
-                    let device = RAWINPUTDEVICE {
-                        usUsagePage: HID_USAGE_PAGE_GENERIC,
-                        usUsage: HID_USAGE_GENERIC_MOUSE,
-                        dwFlags: RIDEV_REMOVE,
-                        hwndTarget: ptr::null_mut(),
-                    };
-                    let _ = RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
-                }
-                if !self.hwnd.is_null() {
-                    // DestroyWindow runs WM_NCDESTROY before the Box is freed.
-                    let _ = DestroyWindow(self.hwnd);
-                }
-                let _ = UnregisterClassW(CLASS_NAME, self.instance);
                 if self.confined {
                     let _ = ClipCursor(ptr::null());
                 }
@@ -511,14 +561,232 @@ mod windows {
         }
     }
 
+    /// Owns the raw input window. Its message queue is separate from the UI's.
+    struct InputThread {
+        window: usize,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl InputThread {
+        fn start(foreground: HWND, mouse: Arc<GameMouse>) -> Option<Self> {
+            let foreground = foreground as usize;
+            let (ready, started) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new()
+                .name("nanoctl-game-mouse".into())
+                .spawn(move || {
+                    elevate_input_thread_priority();
+                    let context = InputContext {
+                        foreground: foreground as HWND,
+                        mouse,
+                        pressed: RefCell::default(),
+                    };
+                    // The window keeps a pointer to `context`, which outlives it.
+                    let Some(window) = InputWindow::open(&context) else {
+                        return;
+                    };
+                    if ready.send(window.hwnd as usize).is_err() {
+                        return;
+                    }
+                    unsafe {
+                        let mut message = MSG::default();
+                        while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+                            DispatchMessageW(&message);
+                        }
+                    }
+                })
+                .ok()?;
+            // The sender is dropped without a value when setup fails.
+            match started.recv() {
+                Ok(window) => Some(Self {
+                    window,
+                    worker: Some(worker),
+                }),
+                Err(_) => {
+                    let _ = worker.join();
+                    None
+                }
+            }
+        }
+
+        fn stop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                // Posting can only fail for long when the window is already gone.
+                while unsafe { PostMessageW(self.window as HWND, WM_STOP, 0, 0) } == 0
+                    && !worker.is_finished()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _ = worker.join();
+            }
+        }
+    }
+
+    impl Drop for InputThread {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct InputContext {
+        foreground: HWND,
+        mouse: Arc<GameMouse>,
+        /// Tells a new press from a key repeat. Never leaves this thread.
+        pressed: RefCell<HashSet<(u16, u32)>>,
+    }
+
+    struct InputWindow {
+        hwnd: HWND,
+        registered: bool,
+    }
+
+    impl InputWindow {
+        fn open(context: &InputContext) -> Option<Self> {
+            unsafe {
+                let instance = GetModuleHandleW(ptr::null());
+                if instance.is_null() {
+                    return None;
+                }
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: CLASS_NAME,
+                    ..Default::default()
+                };
+                if RegisterClassW(&class) == 0 {
+                    return None;
+                }
+                // Dropping this also unregisters the class.
+                let mut window = Self {
+                    hwnd: ptr::null_mut(),
+                    registered: false,
+                };
+                window.hwnd = CreateWindowExW(
+                    0,
+                    CLASS_NAME,
+                    w!(""),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    instance,
+                    (context as *const InputContext).cast(),
+                );
+                if window.hwnd.is_null() {
+                    return None;
+                }
+                window.registered = register_devices(false, window.hwnd);
+                window.registered.then_some(window)
+            }
+        }
+    }
+
+    impl Drop for InputWindow {
+        fn drop(&mut self) {
+            unsafe {
+                if self.registered {
+                    register_devices(true, ptr::null_mut());
+                }
+                if !self.hwnd.is_null() {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                let _ = UnregisterClassW(CLASS_NAME, GetModuleHandleW(ptr::null()));
+            }
+        }
+    }
+
+    /// The keyboard is only used to notice that a key is waiting for the UI.
+    /// It has no INPUTSINK, so keys typed in other apps are never received.
+    /// The mouse needs it to see the release of a button after focus loss.
+    unsafe fn register_devices(remove: bool, target: HWND) -> bool {
+        let device = |usage, flags| RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC,
+            usUsage: usage,
+            dwFlags: if remove { RIDEV_REMOVE } else { flags },
+            hwndTarget: target,
+        };
+        let devices = [
+            device(HID_USAGE_GENERIC_MOUSE, RIDEV_INPUTSINK),
+            device(HID_USAGE_GENERIC_KEYBOARD, 0),
+        ];
+        unsafe {
+            RegisterRawInputDevices(
+                devices.as_ptr(),
+                devices.len() as u32,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            ) != 0
+        }
+    }
+
+    impl InputContext {
+        fn mouse_event(&self, mouse: &RAWMOUSE) {
+            // INPUTSINK also reports input meant for other windows.
+            let focused = unsafe { GetForegroundWindow() } == self.foreground;
+            if !focused {
+                // Key releases are not reported to us while another app has focus.
+                self.pressed.borrow_mut().clear();
+            }
+            // Other flags can coexist with relative movement. Bit 0
+            // selects absolute devices, which do not report deltas.
+            if focused && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                self.mouse.motion(mouse.lLastX, mouse.lLastY);
+            }
+            let flags = u32::from(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
+            if flags == 0 {
+                return;
+            }
+            // GPUI sends the wheel, because touchpads scroll only through
+            // window messages. Clicks after it must wait for it.
+            if focused && flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0 {
+                self.mouse
+                    .ui_event_queued(unsafe { GetMessageTime() } as u32);
+            }
+            // Raw input reports physical buttons. Window messages apply the
+            // "switch primary and secondary buttons" setting.
+            let (left, right) = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+                (2, 0)
+            } else {
+                (0, 2)
+            };
+            for (flag, button, down) in [
+                (RI_MOUSE_LEFT_BUTTON_DOWN, left, true),
+                (RI_MOUSE_LEFT_BUTTON_UP, left, false),
+                (RI_MOUSE_RIGHT_BUTTON_DOWN, right, true),
+                (RI_MOUSE_RIGHT_BUTTON_UP, right, false),
+                (RI_MOUSE_MIDDLE_BUTTON_DOWN, 1, true),
+                (RI_MOUSE_MIDDLE_BUTTON_UP, 1, false),
+            ] {
+                if flags & flag != 0 {
+                    self.mouse.button(button, down, focused);
+                }
+            }
+        }
+
+        fn key_event(&self, key: &RAWKEYBOARD) {
+            let flags = u32::from(key.Flags);
+            let id = (key.MakeCode, flags & (RI_KEY_E0 | RI_KEY_E1));
+            let changed = if flags & RI_KEY_BREAK != 0 {
+                self.pressed.borrow_mut().remove(&id);
+                true
+            } else {
+                self.pressed.borrow_mut().insert(id)
+            };
+            if changed && unsafe { GetForegroundWindow() } == self.foreground {
+                self.mouse
+                    .ui_event_queued(unsafe { GetMessageTime() } as u32);
+            }
+        }
+    }
+
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // The window is created, dispatched and destroyed on one UI thread. The
-        // accumulator itself is thread-safe and may also be drained by the input relay.
+        // The window is created, dispatched and destroyed on the input thread.
         // Never unwind from this callback into Win32.
         unsafe {
             match message {
@@ -527,8 +795,8 @@ mod windows {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
                 }
                 WM_INPUT => {
-                    let deltas = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DeltaAccumulator;
-                    if !deltas.is_null() {
+                    let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const InputContext;
+                    if !context.is_null() {
                         let mut input = RAWINPUT::default();
                         let mut size = size_of::<RAWINPUT>() as u32;
                         let copied = GetRawInputData(
@@ -538,19 +806,24 @@ mod windows {
                             &mut size,
                             size_of::<RAWINPUTHEADER>() as u32,
                         );
-                        if copied != u32::MAX
-                            && copied as usize
-                                >= size_of::<RAWINPUTHEADER>() + size_of::<RAWMOUSE>()
-                            && input.header.dwType == RIM_TYPEMOUSE
-                        {
-                            let mouse = input.data.mouse;
-                            // Other flags can coexist with relative movement. Bit 0
-                            // selects absolute devices, which do not report deltas.
-                            if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-                                (*deltas).add_int(mouse.lLastX, mouse.lLastY);
+                        if copied != u32::MAX {
+                            let payload =
+                                (copied as usize).saturating_sub(size_of::<RAWINPUTHEADER>());
+                            match input.header.dwType {
+                                RIM_TYPEMOUSE if payload >= size_of::<RAWMOUSE>() => {
+                                    (*context).mouse_event(&input.data.mouse);
+                                }
+                                RIM_TYPEKEYBOARD if payload >= size_of::<RAWKEYBOARD>() => {
+                                    (*context).key_event(&input.data.keyboard);
+                                }
+                                _ => {}
                             }
                         }
                     }
+                }
+                WM_STOP => {
+                    PostQuitMessage(0);
+                    return 0;
                 }
                 WM_NCDESTROY => {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

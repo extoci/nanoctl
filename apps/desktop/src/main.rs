@@ -46,6 +46,8 @@ mod decoder {
     }
 }
 mod dualsense;
+#[cfg(any(target_os = "windows", test))]
+mod game_mouse;
 mod gamepad;
 mod pointer_lock;
 mod protocol;
@@ -139,6 +141,10 @@ impl Render for AppView {
         self.scale_factor = f64::from(window.scale_factor()).max(1.0);
         while let Ok(snapshot) = self.update_events.try_recv() {
             self.updates = snapshot;
+        }
+        if self.pointer_lock.is_active() {
+            // GPUI may render before it hands over a key, so wait until after.
+            cx.on_next_frame(window, |this, _, _| this.pointer_lock.ui_frame());
         }
         let active = window.is_window_active();
         if active && self.session.is_some() && self.pointer_lock.is_active() {
@@ -273,11 +279,18 @@ impl Render for AppView {
             .bg(rgb(theme::APP_BG))
             .text_color(rgb(theme::TEXT))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, w, cx)))
-            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
-            .on_modifiers_changed(
-                cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
-            );
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                this.key(e, w, cx);
+                this.pointer_lock.ui_handled_input();
+            }))
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
+                this.key_up(e, cx);
+                this.pointer_lock.ui_handled_input();
+            }))
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                this.modifiers_changed(e, cx);
+                this.pointer_lock.ui_handled_input();
+            }));
         if connected {
             if self.controls
                 && self.controls_touched.elapsed() >= std::time::Duration::from_secs(6)
@@ -2811,7 +2824,7 @@ impl AppView {
         if enabled {
             self.more_open = false;
             self.controls = false;
-            self.pointer_lock.lock();
+            self.pointer_lock.lock(self.session.as_ref());
             if self.pointer_lock.is_active() {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
@@ -2832,7 +2845,10 @@ impl AppView {
             self.relative_mouse_relay = None;
         }
         if self.pointer_lock.is_active() {
-            self.pointer_lock.unlock();
+            // A reconnect keeps the host's buttons down, so their releases must
+            // still be sent from the UI.
+            let down = self.pointer_lock.unlock();
+            self.mouse_buttons.adopt(down);
             if self.session.is_some() {
                 self.status = "Connected".into();
             }
@@ -2933,6 +2949,10 @@ impl AppView {
         self.mods = current;
     }
     fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
+        if self.pointer_lock.sends_buttons() {
+            self.pointer_lock.ui_reached_click(button, true);
+            return;
+        }
         if let Some(session) = &self.session {
             if self.pointer_lock.is_active() {
                 let bytes = self.mouse_buttons.press_relative(button);
@@ -2945,6 +2965,10 @@ impl AppView {
         }
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, button: u8) {
+        if self.pointer_lock.sends_buttons() {
+            self.pointer_lock.ui_reached_click(button, false);
+            return;
+        }
         let bytes = if self.pointer_lock.is_active() {
             self.mouse_buttons.release_relative(button)
         } else {
@@ -2969,6 +2993,7 @@ impl AppView {
                 encode_wheel_stack(x, y, dx, dy)
             };
             s.send_input_slice(&buf[..len]);
+            self.pointer_lock.ui_handled_input();
         }
     }
     fn paste_host(&mut self, cx: &mut Context<Self>) {
@@ -3828,6 +3853,12 @@ impl RemoteMouseButtons {
             .then(|| encode_pointer_button_relative_array(false, button))
     }
 
+    fn adopt(&mut self, down: [bool; 3]) {
+        for (held, down) in self.0.iter_mut().zip(down) {
+            *held |= down;
+        }
+    }
+
     fn clear(&mut self) {
         self.0 = [false; 3];
     }
@@ -4238,6 +4269,15 @@ mod input_tests {
         for button in 0..3 {
             assert_eq!(buttons.release_relative(button), None);
         }
+    }
+
+    #[test]
+    fn a_game_mouse_button_held_across_a_reconnect_is_still_released() {
+        let mut buttons = RemoteMouseButtons::default();
+        buttons.adopt([true, false, false]);
+        assert!(buttons.release(0, 0.5, 0.5).is_some());
+        assert_eq!(buttons.release(0, 0.5, 0.5), None);
+        assert_eq!(buttons.release(1, 0.5, 0.5), None);
     }
 
     #[test]
