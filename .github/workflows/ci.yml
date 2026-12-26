@@ -454,6 +454,9 @@ jobs:
         with:
           key: desktop-windows
           workspaces: apps/desktop
+          # A pull request's copy is over 1 GB, helps no other branch, and pushes shared caches out
+          # of the 10 GB limit.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Exclude build outputs from Defender
         shell: pwsh
         run: |
