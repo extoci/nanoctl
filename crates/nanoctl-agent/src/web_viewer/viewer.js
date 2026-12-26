@@ -108,11 +108,12 @@ function start(offers) {
   }
 
   function activate(path) {
+    const switching = !!active;
     active = path;
     acknowledged = false;
     lastPong = lastFrame = performance.now();
     packet(wire.hello);
-    if (!canvas.hidden) resetDecoder();
+    if (switching) resetDecoder();
   }
 
   function failed(path) {
@@ -207,9 +208,9 @@ function start(offers) {
     // A responsive ping does not guarantee that video fits this path.
     // Ask for a fresh reference first, including on an idle desktop.
     const stalled = now - lastFrame;
+    if (active.direct && stalled > 4000) return failed(active);
     if (stalled > 10000) return stop("Video stopped. Try another codec.", true);
-    if (!canvas.hidden && stalled > 4000 && active.direct) failed(active);
-    else if (!canvas.hidden && stalled > 2000 && lastReset <= lastFrame) resetDecoder();
+    if (!canvas.hidden && stalled > 2000 && lastReset <= lastFrame) resetDecoder();
     if (++ticks % 4 !== 0) return;
     if (needKey && !pending.size) packet(wire.keyframe);
     const report = new Uint8Array(10);
