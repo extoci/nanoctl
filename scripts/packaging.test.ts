@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -115,8 +115,8 @@ fi`,
   };
 }
 
-async function installUnix(environment: NodeJS.ProcessEnv, source: string) {
-  const install = Bun.spawn(["sh", "install.sh"], {
+async function installUnix(environment: NodeJS.ProcessEnv, source: string, script = "install.sh") {
+  const install = Bun.spawn(["sh", script], {
     cwd: repository,
     env: {
       ...environment,
@@ -334,9 +334,20 @@ for (const [platform, registration] of [
     });
 
     test("missing Tailscale is nonfatal", async () => {
-      const { source, tools, environment } = await fixture(platform);
+      const { home, source, tools, environment } = await fixture(platform);
       await rm(join(tools, "tailscale"));
-      const install = await installUnix(environment, source);
+      // Expose only the utilities used by a local install, even on a Tailscale host.
+      const utilities = "awk cat chmod cp grep id mkdir mktemp mv rm rmdir sed sh".split(" ");
+      for (const name of utilities) {
+        const path = Bun.which(name);
+        if (!path) throw new Error(`Missing installer utility: ${name}`);
+        await symlink(path, join(tools, name));
+      }
+      // The macOS app lookup bypasses PATH. Redirect it to the empty test home.
+      const script = join(home, "install.sh");
+      const installer = await readFile(join(repository, "install.sh"), "utf8");
+      await writeFile(script, installer.replaceAll("/Applications/", '"$HOME"/Applications/'));
+      const install = await installUnix({ ...environment, PATH: tools }, source, script);
       expect(install.exit).toBe(0);
       expect(install.stderr).toContain("https://tailscale.com/download");
     });
