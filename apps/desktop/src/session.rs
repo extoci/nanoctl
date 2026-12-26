@@ -1833,6 +1833,7 @@ async fn connect_once_with_direct_udp(
             let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
             let mut motion_buf: Vec<[u8; 19]> = Vec::with_capacity(8);
             let mut touch_move_buf: Vec<[u8; 8]> = Vec::with_capacity(4);
+            let mut late_touches = crate::gamepad::LateTouches::default();
             let mut reliable_buf: Vec<Vec<u8>> = Vec::with_capacity(8);
             let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
@@ -1917,12 +1918,11 @@ async fn connect_once_with_direct_udp(
                         );
                         let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
                     }
+                    if !pasting {
+                        late_touches.clear();
+                    }
                     for touch_move in &touch_move_buf {
-                        if pasting {
-                            // The touch-down may be stuck behind the paste.
-                            let message =
-                                encode_websocket_control(touch_move.to_vec(), binary_ws_input_gp);
-                            control_gp.try_send(message);
+                        if late_touches.skips_move(touch_move) {
                             continue;
                         }
                         let mut pkt = [0u8; 32];
@@ -1936,6 +1936,7 @@ async fn connect_once_with_direct_udp(
                         let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
                     }
                     for extended in reliable_buf.drain(..) {
+                        late_touches.queued(&extended, pasting);
                         let message = encode_websocket_control(extended, binary_ws_input_gp);
                         control_gp.send(message).await;
                     }
@@ -2219,7 +2220,9 @@ async fn connect_once_with_direct_udp(
                                     let _ = socket.try_send(pkt);
                                 }
                                 let message = encode_websocket_control(payload, binary_ws_input);
-                                control.send(message).await;
+                                if let Err(stalled) = control.try_send(message) {
+                                    break Err(stalled.into());
+                                }
                                 if let Some(pkt) = udp_copy {
                                     // Preserve the second copy and bounded retry waves.
                                     let _ = send_udp_fast(&socket, &pkt).await;
@@ -2268,7 +2271,9 @@ async fn connect_once_with_direct_udp(
                         // backup. Keep the asynchronous fallback on backpressure.
                         let sent = udp_copy.as_ref().is_some_and(|pkt| socket.try_send(pkt).is_ok());
                         let message = encode_websocket_control(payload, binary_ws_input);
-                        control.send(message).await;
+                        if let Err(stalled) = control.try_send(message) {
+                            break Err(stalled.into());
+                        }
                         if let Some(pkt) = udp_copy {
                             if !sent {
                                 let _ = send_udp_fast(&socket, &pkt).await;
@@ -2296,22 +2301,28 @@ async fn connect_once_with_direct_udp(
                     }
                     Ok(Command::ControlJson(s)) => {
                         let message = encode_websocket_control(s.into_bytes(), binary_ws_input);
-                        control.send(message).await;
+                        if let Err(stalled) = control.try_send(message) {
+                            break Err(stalled.into());
+                        }
                     }
                     Ok(Command::ClipboardText(t)) => {
                         let msg = encode_clipboard_json(&t);
                         if msg.len() < HOST_MESSAGE_LIMIT {
-                            control.send_paste(Message::Text(msg.into())).await;
+                            if let Err(stalled) = control.try_send_paste(Message::Text(msg.into())) {
+                                break Err(stalled.into());
+                            }
                         } else {
                             // The host closes the connection on a larger message.
                             let _ = events.try_send(Event::Log(
-                                "Clipboard text is too large to send (64 KB limit)".into(),
+                                "Clipboard text is too large to send".into(),
                             ));
                         }
                     }
                     Ok(Command::AudioOutput(id)) => {
                         let msg = encode_select_audio_output_json(Some(&id));
-                        control.send(Message::Text(msg.into())).await;
+                        if let Err(stalled) = control.try_send(Message::Text(msg.into())) {
+                            break Err(stalled.into());
+                        }
                     }
                     Ok(Command::Disconnect) | Err(_) => {
                         gamepad_task.stop().await;
@@ -6792,7 +6803,8 @@ mod tests {
         let mut seen = host.await.unwrap();
         // The controller task may add its own messages on a machine with a pad.
         seen.retain(|(kind, _)| kind != "udp-start");
-        assert_eq!(seen[0], ("clipboard".into(), 60_000));
+        let clipboard: Vec<_> = seen.iter().filter(|(kind, _)| kind == "clipboard").collect();
+        assert_eq!(clipboard, [&("clipboard".to_string(), 60_000)]);
         assert!(seen.contains(&("binary".into(), 2)));
         assert_eq!(seen.last().unwrap().0, "end");
     }

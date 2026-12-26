@@ -24,6 +24,18 @@ enum Item {
     Close(Message, oneshot::Sender<()>),
 }
 
+/// The queue is full because the host stopped reading.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Stalled;
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Control connection stalled")
+    }
+}
+
+impl std::error::Error for Stalled {}
+
 #[derive(Default)]
 struct Paste {
     last_id: u64,
@@ -110,11 +122,21 @@ impl ControlWriter {
         let _ = self.queue.send(Item::Message(message)).await;
     }
 
-    pub(crate) fn try_send(&self, message: Message) -> bool {
-        self.queue.try_send(Item::Message(message)).is_ok()
+    /// Queues a message without waiting. Fails when the queue is full, which
+    /// means that the connection has stalled.
+    pub(crate) fn try_send(&self, message: Message) -> Result<(), Stalled> {
+        self.try_queue(Item::Message(message))
     }
 
-    pub(crate) async fn send_paste(&self, message: Message) {
+    fn try_queue(&self, item: Item) -> Result<(), Stalled> {
+        match self.queue.try_send(item) {
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Stalled),
+            // A closed queue means the task failed, which it reports itself.
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn try_send_paste(&self, message: Message) -> Result<(), Stalled> {
         let id = {
             let mut paste = lock(&self.paste);
             paste.last_id += 1;
@@ -122,7 +144,7 @@ impl ControlWriter {
             paste.written_at = None;
             paste.last_id
         };
-        let _ = self.queue.send(Item::Paste(message, id)).await;
+        self.try_queue(Item::Paste(message, id))
     }
 
     /// Queues a full controller report, unless a paste is in the way.
@@ -198,6 +220,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_queue_fails_instead_of_waiting() {
+        // The task never runs, like a socket that accepts nothing.
+        let (writer, _task, _failure) =
+            ControlWriter::new(futures_util::sink::drain().sink_map_err(|never| match never {}));
+        let message = || Message::Text("{}".into());
+        for _ in 0..QUEUE_CAPACITY {
+            writer.try_send(message()).unwrap();
+        }
+        assert_eq!(writer.try_send(message()), Err(Stalled));
+        assert_eq!(writer.try_send_paste(message()), Err(Stalled));
+    }
+
+    #[tokio::test]
     async fn queueing_never_waits_for_a_paste_and_keeps_order() {
         let (client, mut host) = pair(1024).await;
         let (sink, mut stream) = client.split();
@@ -207,9 +242,9 @@ mod tests {
         tokio::time::timeout(LIMIT, async {
             // The host reads nothing yet, so the socket is full right away.
             writer.send(Message::Text("first".into())).await;
-            writer.send_paste(paste.clone()).await;
+            writer.try_send_paste(paste.clone()).unwrap();
             writer.send(Message::Text("second".into())).await;
-            assert!(writer.try_send(Message::Text("third".into())));
+            writer.try_send(Message::Text("third".into())).unwrap();
             assert!(writer.paste_in_flight(Instant::now()));
             assert!(writer.try_send_report(report(1), Instant::now()).is_none());
 
@@ -241,8 +276,8 @@ mod tests {
         let (client, _host) = pair(1 << 20).await;
         let (sink, _stream) = client.split();
         let (writer, task, _failure) = ControlWriter::new(sink);
-        writer.send_paste(Message::Text("a".into())).await;
-        writer.send_paste(Message::Text("b".into())).await;
+        writer.try_send_paste(Message::Text("a".into())).unwrap();
+        writer.try_send_paste(Message::Text("b".into())).unwrap();
         writer.pong(&1u64.to_le_bytes());
         writer.pong(b"other");
         let now = Instant::now();
@@ -379,7 +414,7 @@ mod tests {
                     let session_writer = writer.clone();
                     let session = tokio::spawn(async move {
                         match session_writer {
-                            Ok(writer) => writer.send_paste(paste).await,
+                            Ok(writer) => writer.try_send_paste(paste).unwrap(),
                             Err(sink) => sink.lock().await.send(paste).await.unwrap(),
                         }
                         started.elapsed()

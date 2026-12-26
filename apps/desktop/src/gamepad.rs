@@ -460,6 +460,36 @@ pub(crate) fn sparse_snapshot_for_update(
     sparse_snapshot_for_update_into(previous, full, full_due, &mut out).then_some(out)
 }
 
+/// Touches whose Down is queued behind a paste. The host treats a Move without
+/// a contact as a new touch, so their moves must not go ahead over UDP.
+#[derive(Default)]
+pub(crate) struct LateTouches([[bool; 2]; 4]);
+
+impl LateTouches {
+    pub(crate) fn queued(&mut self, message: &[u8], pasting: bool) {
+        if pasting
+            && let [GAMEPAD_TOUCH_KIND, slot, pointer, 0, ..] = *message
+            && let Some(late) = self.touch(slot, pointer)
+        {
+            *late = true;
+        }
+    }
+
+    pub(crate) fn skips_move(&mut self, message: &[u8; 8]) -> bool {
+        self.touch(message[1], message[2]).is_some_and(|late| *late)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn touch(&mut self, slot: u8, pointer: u8) -> Option<&mut bool> {
+        self.0
+            .get_mut(usize::from(slot))?
+            .get_mut(usize::from(pointer))
+    }
+}
+
 pub(crate) fn sparse_snapshot_for_update_into(
     previous: Option<&[u8]>,
     full: &[u8],
@@ -616,6 +646,18 @@ mod tests {
     use super::*;
     use crate::controller_hub::preview_dualsense_state;
     use crate::dualsense::{DualSenseColorway, DualSenseOutput};
+
+    #[test]
+    fn only_moves_of_touches_that_start_during_a_paste_are_skipped() {
+        let message = |pointer, event| [GAMEPAD_TOUCH_KIND, 1, pointer, event, 0, 0, 0, 0];
+        let mut late = LateTouches::default();
+        late.queued(&message(0, 0), false);
+        late.queued(&message(1, 0), true);
+        assert!(!late.skips_move(&message(0, 1)));
+        assert!(late.skips_move(&message(1, 1)));
+        late.clear();
+        assert!(!late.skips_move(&message(1, 1)));
+    }
 
     #[test]
     fn sparse_snapshot_matches_ios_golden_vectors() {
