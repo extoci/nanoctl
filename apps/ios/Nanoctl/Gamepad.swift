@@ -467,12 +467,14 @@ final class DirectGamepadBridge: @unchecked Sendable {
         var motion = Array(repeating: MotionState(), count: 4)
         var mainNotifyPending = false
         var repeats = RepeatAnchorPolicy()
-        var repeatWakePending = false
+        var repeatWakeAt: TimeInterval?
+        var repeatWakeID = 0
 
         /// Forgets everything sent to the current host. A scheduled wake cannot
-        /// be recalled, so keep its flag or a second chain of wakes would start.
+        /// be recalled, so keep track of it or a second chain of wakes would start.
         mutating func reset() {
-            self = State(active: active, controllers: controllers, repeatWakePending: repeatWakePending)
+            self = State(active: active, controllers: controllers,
+                         repeatWakeAt: repeatWakeAt, repeatWakeID: repeatWakeID)
         }
     }
 
@@ -577,13 +579,17 @@ final class DirectGamepadBridge: @unchecked Sendable {
         armRepeat(&state, now: now)
     }
 
-    /// Keeps at most one wake scheduled. A stick that moves on every report
-    /// pushes the repeat back without queueing a timer for each report.
+    /// Keeps one wake in effect. A stick that moves on every report pushes the
+    /// repeat back without queueing a timer for each report. A repeat that is due
+    /// before the scheduled wake gets a new one, and the old one does nothing.
     private func armRepeat(_ state: inout State, now: TimeInterval) {
-        guard !state.repeatWakePending, let fireAt = state.repeats.fireAt else { return }
-        state.repeatWakePending = true
+        guard let fireAt = state.repeats.fireAt else { return }
+        if let wakeAt = state.repeatWakeAt, wakeAt <= fireAt { return }
+        state.repeatWakeAt = fireAt
+        state.repeatWakeID &+= 1
+        let id = state.repeatWakeID
         let delay = max(0, fireAt - now)
-        let fire: @Sendable () -> Void = { [weak self] in self?.repeatWake() }
+        let fire: @Sendable () -> Void = { [weak self] in self?.repeatWake(id: id) }
         if let scheduleRepeat {
             scheduleRepeat(delay, fire)
         } else {
@@ -593,9 +599,10 @@ final class DirectGamepadBridge: @unchecked Sendable {
 
     /// Repeats the current state after a change, in case UDP lost the change.
     /// Runs on `queue`, so a stalled main thread cannot leave a button held.
-    func repeatWake(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    func repeatWake(id: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lock.withLock { state in
-            state.repeatWakePending = false
+            guard id == state.repeatWakeID else { return }
+            state.repeatWakeAt = nil
             guard state.active, let fireAt = state.repeats.fireAt else { return }
             defer { armRepeat(&state, now: now) }
             guard now >= fireAt else { return }

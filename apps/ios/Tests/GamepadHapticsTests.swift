@@ -509,11 +509,11 @@ final class DirectGamepadBridgeTests: XCTestCase {
         button.setValue(1)
         _ = bridge.handlePadChanged(now: 100.004)
         XCTAssertEqual(delays.withLock { $0.count }, 1)
-        XCTAssertEqual(sequencesUsed { bridge.repeatWake(now: 100.005) }, 0)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 1, now: 100.005) }, 0)
         XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.004, accuracy: 0.000001)
-        XCTAssertEqual(sequencesUsed { bridge.repeatWake(now: 100.0091) }, 1)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 2, now: 100.0091) }, 1)
         XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.0129, accuracy: 0.000001)
-        XCTAssertEqual(sequencesUsed { bridge.repeatWake(now: 100.0221) }, 1)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 3, now: 100.0221) }, 1)
         XCTAssertEqual(delays.withLock { $0.count }, 3)
 
         // A wake left over from an inactive or replaced session sends nothing
@@ -525,7 +525,43 @@ final class DirectGamepadBridgeTests: XCTestCase {
         _ = bridge.reserveMainSend(now: 101.001)
         XCTAssertEqual(delays.withLock { $0.count }, 4)
         bridge.setActive(false)
-        XCTAssertEqual(sequencesUsed { bridge.repeatWake(now: 101.02) }, 0)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 4, now: 101.02) }, 0)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+    }
+
+    func testAChangeBetweenRepeatsStillGetsItsFastRepeat() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true)
+        let controller = GCController.withExtendedGamepad()
+        let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
+        let delays = OSAllocatedUnfairLock(initialState: [TimeInterval]())
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { delay, _ in
+            delays.withLock { $0.append(delay) }
+        })
+        func sequencesUsed(_ body: () -> Void) -> Int {
+            let before = slot.reserveGamepadSequence()
+            body()
+            return Int(slot.reserveGamepadSequence() &- before) - 1
+        }
+        bridge.setControllers([controller, nil, nil, nil])
+        bridge.setActive(true)
+        _ = bridge.reserveMainSend(now: 100)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 1, now: 100.005) }, 1)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.013, accuracy: 0.000001)
+
+        // A second change lands while the 18 ms repeat of the first is scheduled.
+        button.setValue(1)
+        _ = bridge.handlePadChanged(now: 100.0051)
+        XCTAssertEqual(delays.withLock { $0.count }, 3)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.005, accuracy: 0.000001)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 3, now: 100.0102) }, 1)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+        // The replaced wake neither sends nor starts a second chain.
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 2, now: 100.018) }, 0)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 4, now: 100.0232) }, 1)
         XCTAssertEqual(delays.withLock { $0.count }, 4)
     }
 

@@ -1864,6 +1864,7 @@ async fn connect_once_with_direct_udp(
                     // move packets FIRST before acquiring the shared WebSocket
                     // writer lock for reliable extended metadata or full-snapshot sync.
                     let mut send_full_ws = false;
+                    let mut sent_change = false;
                     if has_report {
                         let changed =
                             last_snapshot.is_empty() || last_snapshot[2..] != report_buf[2..];
@@ -1895,6 +1896,7 @@ async fn connect_once_with_direct_udp(
                             } else {
                                 false
                             };
+                            sent_change = sent && changed;
                             if sent && !full_due {
                                 schedule.record_sparse_sent(now, changed);
                                 std::mem::swap(&mut last_snapshot, &mut report_buf);
@@ -1938,6 +1940,10 @@ async fn connect_once_with_direct_udp(
                             break;
                         }
                         schedule.record_full_sent(now);
+                        if sent_change {
+                            // Its UDP copy can be lost while the WebSocket is stalled.
+                            schedule.record_sparse_sent(now, true);
+                        }
                         std::mem::swap(&mut last_snapshot, &mut report_buf);
                     } else if !has_report && !last_snapshot.is_empty() {
                         sequence = next_seq;

@@ -73,6 +73,9 @@ final class TouchGestures {
 
     var mode: TouchMode
     var relativeMode = false
+    /// Whether the host scrolls by less than a notch. A Mac host adds pixels up
+    /// to whole lines, so a leftover would eat the start of a reversed scroll.
+    var takesFineScroll: () -> Bool = { true }
     var pointerSensitivity: Double
     var scrollSpeed: Double
     var geometry: () -> CGRect?
@@ -267,8 +270,9 @@ final class TouchGestures {
             let speed = CGFloat(scrollSpeed)
             scroll.x -= dx * 5 * speed
             scroll.y -= dy * 5 * speed
-            let deltaX = Self.takeScroll(&scroll.x, scrolling: &scrollingX, wholeNotches: relativeMode)
-            let deltaY = Self.takeScroll(&scroll.y, scrolling: &scrollingY, wholeNotches: relativeMode)
+            let wholeNotches = relativeMode || !takesFineScroll()
+            let deltaX = Self.takeScroll(&scroll.x, scrolling: &scrollingX, wholeNotches: wholeNotches)
+            let deltaY = Self.takeScroll(&scroll.y, scrolling: &scrollingY, wholeNotches: wholeNotches)
             if deltaX != 0 || deltaY != 0 {
                 send(PointerEvent(action: "wheel", x: relativeMode ? 0 : cursor.x, y: relativeMode ? 0 : cursor.y,
                                   deltaX: deltaX, deltaY: deltaY, relative: relativeMode))

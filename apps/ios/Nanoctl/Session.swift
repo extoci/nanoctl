@@ -331,6 +331,7 @@ final class Session {
         }
         return Self.activeDisplayMaxFps(scenes: scenes)
     }
+    var takesFineScroll: Bool { connection?.host?.platform == "windows" }
     var gamepadAllowed: Bool { connection?.host?.capabilities.gamepad == true }
     var gamepadNotice: String? {
         guard let host = connection?.host else { return "Connect to a host to use this controller." }

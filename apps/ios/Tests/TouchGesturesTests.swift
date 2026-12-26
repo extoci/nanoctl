@@ -121,6 +121,19 @@ final class TouchGesturesTests: XCTestCase {
         XCTAssertTrue(events.allSatisfy { $0.action == "wheel" })
     }
 
+    func testAHostWithoutFineScrollGetsWholeNotches() {
+        let g = setup()
+        g.takesFineScroll = { false }
+        g.down(sample(1))
+        g.down(sample(2, 200))
+        for frame in 1...50 {
+            let y = 100 + CGFloat(frame) * 2, t = Double(frame) * 8
+            g.move(sample(1, 100, y, t))
+            g.move(sample(2, 200, y, t))
+        }
+        XCTAssertEqual(events.filter { $0.action == "wheel" }.map(\.deltaY), Array(repeating: -100, count: 5))
+    }
+
     func testScrollFollowsFingersAfterFirstNotchExceptInGameMode() {
         for relative in [false, true] {
             let g = setup()
