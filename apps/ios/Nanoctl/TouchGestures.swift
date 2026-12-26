@@ -102,6 +102,8 @@ final class TouchGestures {
     private var decision = Decision.pending
     private var pair: Pair?
     private var scroll = CGPoint.zero
+    private var scrollingX = false
+    private var scrollingY = false
     private var relativeAccumulator = RelativeMouseAccumulator()
     private static let relativePointsToPixels: Double = 2
 
@@ -135,6 +137,8 @@ final class TouchGestures {
             consumed = false
             decision = .pending
             scroll = .zero
+            scrollingX = false
+            scrollingY = false
             relativeAccumulator.reset()
         }
         fingers[sample.id] = Finger(start: sample, last: sample)
@@ -263,14 +267,12 @@ final class TouchGestures {
             let speed = CGFloat(scrollSpeed)
             scroll.x -= dx * 5 * speed
             scroll.y -= dy * 5 * speed
-            let deltaX = (scroll.x / 100).rounded(.towardZero) * 100
-            let deltaY = (scroll.y / 100).rounded(.towardZero) * 100
+            let deltaX = Self.takeScroll(&scroll.x, scrolling: &scrollingX, wholeNotches: relativeMode)
+            let deltaY = Self.takeScroll(&scroll.y, scrolling: &scrollingY, wholeNotches: relativeMode)
             if deltaX != 0 || deltaY != 0 {
                 send(PointerEvent(action: "wheel", x: relativeMode ? 0 : cursor.x, y: relativeMode ? 0 : cursor.y,
                                   deltaX: deltaX, deltaY: deltaY, relative: relativeMode))
             }
-            scroll.x -= deltaX
-            scroll.y -= deltaY
             pair.center = current.center
             self.pair = pair
         }
@@ -332,6 +334,21 @@ final class TouchGestures {
         relativeAccumulator.reset()
         lastTap = -.infinity
         lastTwoTap = -.infinity
+    }
+
+    /// An axis starts after one whole notch (100 pixels), so a vertical scroll
+    /// does not drift sideways. It then follows the fingers in 5-pixel steps,
+    /// each exactly 6 Windows wheel units. Games count wheel events, so game
+    /// mode keeps whole notches.
+    private static func takeScroll(_ pending: inout CGFloat, scrolling: inout Bool,
+                                   wholeNotches: Bool) -> CGFloat {
+        guard scrolling || abs(pending) >= 100 else { return 0 }
+        scrolling = true
+        let step: CGFloat = wholeNotches ? 100 : 5
+        let steps = (pending / step).rounded(.towardZero)
+        guard steps != 0 else { return 0 }
+        pending -= steps * step
+        return steps * step
     }
 
     private func clearTimer() {

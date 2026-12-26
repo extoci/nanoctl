@@ -121,6 +121,43 @@ final class TouchGesturesTests: XCTestCase {
         XCTAssertTrue(events.allSatisfy { $0.action == "wheel" })
     }
 
+    func testScrollFollowsFingersAfterFirstNotchExceptInGameMode() {
+        for relative in [false, true] {
+            let g = setup()
+            g.relativeMode = relative
+            g.down(sample(1))
+            g.down(sample(2, 200))
+            // Both fingers move 2 points per frame down and drift slightly sideways.
+            for frame in 1...50 {
+                let y = 100 + CGFloat(frame) * 2, x = CGFloat(frame) * 0.2, t = Double(frame) * 8
+                g.move(sample(1, 100 + x, y, t))
+                g.move(sample(2, 200 + x, y, t))
+            }
+            let wheels = events.filter { $0.action == "wheel" }
+            // 100 points of finger travel is 500 pixels in either mode.
+            XCTAssertEqual(wheels.map(\.deltaY).reduce(0, +), -500)
+            XCTAssertTrue(wheels.allSatisfy { $0.deltaX == 0 })
+            XCTAssertEqual(wheels.first?.deltaY, -100)
+            if relative {
+                XCTAssertEqual(wheels.map(\.deltaY), Array(repeating: -100, count: 5))
+            } else {
+                XCTAssertTrue(wheels.dropFirst().allSatisfy { $0.deltaY == -5 })
+                // Reversing responds on the next finger move.
+                g.move(sample(1, 110, 196, 408))
+                XCTAssertEqual(events.last?.deltaY, 10)
+            }
+            g.cancel()
+
+            // The next gesture has to pass the first notch again.
+            events.removeAll()
+            g.down(sample(1))
+            g.down(sample(2, 200))
+            g.move(sample(1, 100, 116, 508))
+            g.move(sample(2, 200, 116, 508))
+            XCTAssertTrue(events.isEmpty)
+        }
+    }
+
     func testDirectLongPressRightClicksWithoutALeftClick() {
         let g = setup(.direct)
         g.down(sample(1))

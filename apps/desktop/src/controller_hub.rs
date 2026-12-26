@@ -14,9 +14,10 @@ use crate::dualsense::{
 use crate::protocol::GamepadFeedback;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Gamepad, Gilrs};
-use hidapi::{HidApi, HidDevice};
+use hidapi::{DeviceInfo, HidApi, HidDevice};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -214,6 +215,8 @@ pub enum ControllerCommand {
     Shutdown,
 }
 
+const MAX_INPUT_REPORT_LEN: usize = 128;
+
 struct OpenSonyHid {
     model: SonyModel,
     device: HidDevice,
@@ -223,6 +226,11 @@ struct OpenSonyHid {
     sequence: u8,
     bt_fade_cleared: bool,
     pulses: OutputPulses,
+    /// Set when `state.output` still has to be written to the controller.
+    output_pending: bool,
+    /// Newest undecoded input report. `latest_len` is 0 when there is none.
+    latest: [u8; MAX_INPUT_REPORT_LEN],
+    latest_len: usize,
     reports_in_window: u32,
     window_start: Instant,
     rainbow_phase: f32,
@@ -333,7 +341,26 @@ impl OutputPulses {
 }
 
 impl OpenSonyHid {
+    /// Sleeps until this controller sends a report or one poll interval passes.
+    /// Returns false when the wait failed and the caller still has to pause.
+    fn wait_for_report(&mut self) -> bool {
+        match self
+            .device
+            .read_timeout(&mut self.latest, ACTIVE_POLL_INTERVAL.as_millis() as i32)
+        {
+            Ok(0) => true,
+            Ok(len) => {
+                self.latest_len = len;
+                self.reports_in_window = self.reports_in_window.saturating_add(1);
+                true
+            }
+            // The next nonblocking read reports the error and drops the device.
+            Err(_) => false,
+        }
+    }
+
     fn write_output(&mut self) {
+        self.output_pending = false;
         let mut report = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
         let len = if self.model.is_dualsense() {
             let clear_fade = self.transport == Transport::Bluetooth && !self.bt_fade_cleared;
@@ -358,11 +385,11 @@ impl OpenSonyHid {
         }
     }
 
-    fn reset_and_flush(&mut self) {
+    fn reset_outputs(&mut self) {
         self.state.rainbow = false;
         self.pulses = OutputPulses::default();
         self.state.output = DualSenseOutput::default();
-        self.write_output();
+        self.output_pending = true;
     }
 
     fn stop_actuators_on_close(&mut self) {
@@ -379,6 +406,7 @@ pub struct ControllerHub {
     snapshot: Arc<Mutex<ControllerSnapshot>>,
     cmd_tx: async_channel::Sender<ControllerCommand>,
     input_rx: async_channel::Receiver<()>,
+    motion_wanted: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -390,17 +418,20 @@ impl ControllerHub {
         // serializing one report only needs to know that input changed again.
         let (input_tx, input_rx) = async_channel::bounded(1);
         let snap_clone = Arc::clone(&snapshot);
+        let motion_wanted = Arc::new(AtomicBool::new(false));
+        let worker_motion_wanted = Arc::clone(&motion_wanted);
         let worker = thread::Builder::new()
             .name("nanoctl-controller-hub".into())
             .spawn(move || {
                 crate::relative_mouse_relay::elevate_input_thread_priority();
-                run_worker(snap_clone, cmd_rx, input_tx)
+                run_worker(snap_clone, cmd_rx, input_tx, worker_motion_wanted)
             })
             .ok();
         Self {
             snapshot,
             cmd_tx,
             input_rx,
+            motion_wanted,
             worker,
         }
     }
@@ -428,6 +459,12 @@ impl ControllerHub {
 
     pub fn input_events(&self) -> async_channel::Receiver<()> {
         self.input_rx.clone()
+    }
+
+    /// Selects whether new IMU samples wake `input_events`. Keep this off unless
+    /// the host asked for motion: a controller at rest still reports IMU noise.
+    pub fn set_motion_wanted(&self, wanted: bool) {
+        self.motion_wanted.store(wanted, Ordering::Relaxed);
     }
 
     /// Ends an idle wait early so commands and shutdown do not sit out the idle interval.
@@ -509,38 +546,420 @@ fn apply_host_feedback(output: &mut DualSenseOutput, feedback: &GamepadFeedback)
     true
 }
 
+/// Result of one device scan.
+struct HidScan {
+    /// Every connected Sony controller, or `None` when enumeration failed.
+    present_ids: Option<Vec<String>>,
+    /// Controllers that were not open yet when the scan was requested.
+    opened: Vec<OpenSonyHid>,
+    available: bool,
+    error: Option<String>,
+}
+
+/// Enumerates and opens controllers on its own thread. Enumeration queries every
+/// HID device on the system, so running it between input polls would pause all
+/// connected controllers on each scan.
+struct HidDiscovery {
+    requests: Option<mpsc::Sender<Vec<String>>>,
+    scans: mpsc::Receiver<HidScan>,
+    in_flight: bool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HidDiscovery {
+    /// `hub` is unparked after each scan so an idle hub picks it up at once.
+    fn start(hub: thread::Thread) -> Self {
+        let (requests, request_rx) = mpsc::channel::<Vec<String>>();
+        let (scan_tx, scans) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("nanoctl-hid-discovery".into())
+            .spawn(move || {
+                let mut api = None;
+                while let Ok(open_ids) = request_rx.recv() {
+                    if scan_tx.send(scan_hid_devices(&mut api, &open_ids)).is_err() {
+                        return;
+                    }
+                    hub.unpark();
+                }
+            })
+            .ok();
+        Self {
+            requests: Some(requests),
+            scans,
+            in_flight: false,
+            worker,
+        }
+    }
+
+    fn request(&mut self, open_ids: Vec<String>) {
+        self.in_flight = self
+            .requests
+            .as_ref()
+            .is_some_and(|requests| requests.send(open_ids).is_ok());
+    }
+
+    fn finish(&mut self, scan: Option<HidScan>) -> Option<HidScan> {
+        if scan.is_some() {
+            self.in_flight = false;
+        }
+        scan
+    }
+
+    fn try_take(&mut self) -> Option<HidScan> {
+        let scan = self.scans.try_recv().ok();
+        self.finish(scan)
+    }
+
+    fn wait(&mut self) -> Option<HidScan> {
+        if !self.in_flight {
+            return None;
+        }
+        let scan = self.scans.recv().ok();
+        self.finish(scan)
+    }
+}
+
+impl Drop for HidDiscovery {
+    fn drop(&mut self) {
+        // Join, so a stopped hub never leaves a controller open.
+        self.requests = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
+    if let Some(api) = api.as_mut() {
+        let refreshed = {
+            let _discovery = hid_discovery_lock();
+            api.refresh_devices()
+        };
+        if let Err(err) = refreshed {
+            return HidScan {
+                present_ids: None,
+                opened: Vec::new(),
+                available: true,
+                error: Some(err.to_string()),
+            };
+        }
+    } else {
+        // Creating the API already enumerates once.
+        *api = new_hid_api();
+    }
+    let Some(api) = api.as_ref() else {
+        return HidScan {
+            present_ids: None,
+            opened: Vec::new(),
+            available: false,
+            error: Some("HID API unavailable".to_string()),
+        };
+    };
+    let mut present_ids = Vec::new();
+    let mut opened: Vec<OpenSonyHid> = Vec::new();
+    for info in api.device_list() {
+        if info.vendor_id() != SONY_VID {
+            continue;
+        }
+        let Some(model) = SonyModel::from_product_id(info.product_id()) else {
+            continue;
+        };
+        let id = format!("hid:{}", info.path().to_string_lossy());
+        let known = open_ids.contains(&id) || opened.iter().any(|dev| dev.state.id == id);
+        present_ids.push(id.clone());
+        if known {
+            continue;
+        }
+        let device = {
+            // Opening rewrites hidapi's global error string, as enumeration does.
+            let _discovery = hid_discovery_lock();
+            info.open_device(api)
+        };
+        if let Ok(device) = device {
+            opened.push(prepare_sony_device(id, model, info, device));
+        }
+    }
+    HidScan {
+        present_ids: Some(present_ids),
+        opened,
+        available: true,
+        error: None,
+    }
+}
+
+/// Reads the metadata of a newly opened controller. The feature reports are slow
+/// over Bluetooth, so this runs on the discovery thread.
+fn prepare_sony_device(
+    id: String,
+    model: SonyModel,
+    info: &DeviceInfo,
+    device: HidDevice,
+) -> OpenSonyHid {
+    let _ = device.set_blocking_mode(false);
+    // Request calibration feature report:
+    // - DualSense uses 0x05 (USB and BT; on BT also enables full 0x31 reports)
+    // - DualShock 4 uses 0x02 on USB and 0x05 on Bluetooth
+    let mut cal_buf = [0u8; 64];
+    let calibration = if model == SonyModel::DualShock4 {
+        cal_buf[0] = 0x02;
+        device
+            .get_feature_report(&mut cal_buf)
+            .ok()
+            .and_then(|n| parse_sony_calibration(&cal_buf[..n], model, false))
+            .or_else(|| {
+                cal_buf.fill(0);
+                cal_buf[0] = 0x05;
+                device
+                    .get_feature_report(&mut cal_buf)
+                    .ok()
+                    .and_then(|n| parse_sony_calibration(&cal_buf[..n], model, true))
+            })
+    } else {
+        cal_buf[0] = 0x05;
+        device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
+            parse_sony_calibration(&cal_buf[..n], model, false)
+                .or_else(|| parse_sony_calibration(&cal_buf[..n], model, true))
+        })
+    };
+    let serial = if model.is_dualsense() {
+        read_dualsense_serial(&device).or_else(|| {
+            info.serial_number()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    } else {
+        info.serial_number()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let colorway = serial
+        .as_deref()
+        .and_then(colorway_from_serial)
+        .unwrap_or_else(|| DualSenseColorway::default_for(model));
+    let name = info
+        .product_string()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| model.display_name())
+        .to_string();
+    let state = ControllerState {
+        id,
+        name,
+        kind: ControllerKind::from_sony(model),
+        colorway,
+        serial,
+        transport: Some(Transport::Usb),
+        has_hid_output: true,
+        has_adaptive_triggers: model.is_dualsense(),
+        has_touchpad: true,
+        has_imu: true,
+        buttons: ButtonState::default(),
+        left_stick: [0.0, 0.0],
+        right_stick: [0.0, 0.0],
+        l2_analog: 0,
+        r2_analog: 0,
+        touches: [TouchPoint::default(); 2],
+        imu: ImuState::default(),
+        battery_percent: None,
+        charging: false,
+        poll_hz: 0,
+        output: DualSenseOutput::default(),
+        rainbow: false,
+        last_error: None,
+    };
+    OpenSonyHid {
+        model,
+        device,
+        transport: Transport::Usb,
+        calibration,
+        state,
+        sequence: 0,
+        bt_fade_cleared: false,
+        pulses: OutputPulses::default(),
+        output_pending: false,
+        latest: [0; MAX_INPUT_REPORT_LEN],
+        latest_len: 0,
+        reports_in_window: 0,
+        window_start: Instant::now(),
+        rainbow_phase: 0.0,
+        last_rainbow_write: Instant::now(),
+    }
+}
+
 fn run_worker(
     snapshot: Arc<Mutex<ControllerSnapshot>>,
     cmd_rx: async_channel::Receiver<ControllerCommand>,
     input_tx: async_channel::Sender<()>,
+    motion_wanted: Arc<AtomicBool>,
 ) {
-    let mut hid_api = new_hid_api();
-    let mut hid_error = if hid_api.is_none() {
-        Some("HID API unavailable".to_string())
-    } else {
-        None
-    };
+    let mut discovery = HidDiscovery::start(thread::current());
+    let mut hid_available = false;
+    let mut hid_error = None;
     let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
     let mut gilrs = Gilrs::new().ok();
     let mut effects: HashMap<String, Effect> = HashMap::new();
-    let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_scan: Option<Instant> = None;
     let mut last_input_signature: Vec<InputSignatureEntry> = Vec::new();
     let mut dead_ids: Vec<String> = Vec::new();
     let mut opened_sony_models: Vec<SonyModel> = Vec::new();
-    let mut buf = [0u8; 128];
-    let mut latest_buf = [0u8; 128];
+    let mut buf = [0u8; MAX_INPUT_REPORT_LEN];
     let mut controllers: Vec<ControllerState> = Vec::new();
     let mut initialized = false;
-    let mut has_controllers = false;
 
     loop {
         let mut state_dirty = !initialized;
-        initialized = true;
 
-        // 1. Drain commands
+        // 1. Look for new Sony HID devices every two seconds, off this thread.
+        if !discovery.in_flight && last_scan.is_none_or(|at| at.elapsed() >= HID_SCAN_INTERVAL) {
+            last_scan = Some(Instant::now());
+            discovery.request(sony_devices.keys().cloned().collect());
+        }
+        // Wait for the first scan only. Publishing before it would announce a
+        // PlayStation controller as a generic pad until its HID device opens.
+        let scan = if initialized {
+            discovery.try_take()
+        } else {
+            discovery.wait()
+        };
+        initialized = true;
+        if let Some(scan) = scan {
+            state_dirty = true;
+            hid_available = scan.available;
+            hid_error = scan.error;
+            if let Some(present_ids) = scan.present_ids {
+                for dev in scan.opened {
+                    sony_devices.insert(dev.state.id.clone(), dev);
+                }
+                sony_devices.retain(|id, _| present_ids.contains(id));
+            }
+        }
+
+        // 2. Poll open Sony HID devices (drain queued reports to stay low-latency)
+        let now = Instant::now();
+        let mut motion_changed = false;
+        dead_ids.clear();
+        for (id, dev) in sony_devices.iter_mut() {
+            for _ in 0..16 {
+                match dev.device.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        dev.reports_in_window = dev.reports_in_window.saturating_add(1);
+                        std::mem::swap(&mut buf, &mut dev.latest);
+                        dev.latest_len = n;
+                    }
+                    Err(_) => {
+                        dead_ids.push(id.clone());
+                        break;
+                    }
+                }
+            }
+            let latest_len = std::mem::take(&mut dev.latest_len);
+            if latest_len > 0
+                && let Some(parsed) = decode_sony_input(
+                    &dev.latest[..latest_len],
+                    dev.model,
+                    dev.calibration.as_ref(),
+                )
+            {
+                state_dirty = true;
+                dev.transport = parsed.transport;
+                dev.state.transport = Some(parsed.transport);
+                dev.state.buttons = parsed.buttons;
+                dev.state.left_stick = parsed.left_stick;
+                dev.state.right_stick = parsed.right_stick;
+                dev.state.l2_analog = parsed.l2_analog;
+                dev.state.r2_analog = parsed.r2_analog;
+                dev.state.touches = parsed.touches;
+                motion_changed |= dev.state.imu != parsed.imu;
+                dev.state.imu = parsed.imu;
+                if parsed.battery_percent.is_some() {
+                    dev.state.battery_percent = parsed.battery_percent;
+                }
+                dev.state.charging = parsed.charging;
+            }
+            let elapsed = now.duration_since(dev.window_start);
+            if elapsed >= Duration::from_millis(500) {
+                state_dirty = true;
+                let secs = elapsed.as_secs_f32().max(0.001);
+                dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
+                dev.reports_in_window = 0;
+                dev.window_start = now;
+            }
+        }
+        if !dead_ids.is_empty() {
+            state_dirty = true;
+            for id in dead_ids.drain(..) {
+                sony_devices.remove(&id);
+            }
+        }
+
+        // 3. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
+        if let Some(g) = gilrs.as_mut() {
+            while g.next_event().is_some() {
+                state_dirty = true;
+            }
+        }
+
+        if state_dirty {
+            let mut count = 0usize;
+            opened_sony_models.clear();
+            for dev in sony_devices.values() {
+                if count < controllers.len() {
+                    controllers[count].copy_from(&dev.state);
+                } else {
+                    controllers.push(dev.state.clone());
+                }
+                count += 1;
+                opened_sony_models.push(dev.model);
+            }
+
+            if let Some(g) = gilrs.as_mut() {
+                for (gid, pad) in g.gamepads() {
+                    if !pad.is_connected() {
+                        continue;
+                    }
+                    if should_skip_gilrs_pad(
+                        &opened_sony_models,
+                        pad.vendor_id(),
+                        pad.product_id(),
+                        pad.name(),
+                    ) {
+                        continue;
+                    }
+                    if count < controllers.len() {
+                        fill_gilrs_state(gid, &pad, &mut controllers[count]);
+                    } else {
+                        controllers.push(gilrs_to_state(gid, &pad));
+                    }
+                    count += 1;
+                }
+            }
+            controllers.truncate(count);
+            sort_controllers(&mut controllers);
+
+            // Only wake sessions for input-relevant state transitions. Output
+            // feedback, battery bookkeeping, and poll-rate metadata change in the
+            // same worker loop but must not make every session reserialize input.
+            let input_changed = update_input_signature(&controllers, &mut last_input_signature);
+
+            if let Ok(mut guard) = snapshot.lock() {
+                sync_controllers_vec(&controllers, &mut guard.controllers);
+                guard.hid_available = hid_available;
+                if guard.hid_error != hid_error {
+                    guard.hid_error = hid_error.clone();
+                }
+            }
+            if input_changed || (motion_changed && motion_wanted.load(Ordering::Relaxed)) {
+                let _ = input_tx.try_send(());
+            }
+        }
+
+        // 4. Apply commands *after* publishing input. HID output writes block
+        // until the controller accepts them, so only mark devices here and
+        // write the newest output once below, however many commands queued up.
+        let mut output_dirty = false;
         let mut should_shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
-            state_dirty = true;
+            output_dirty = true;
             match cmd {
                 ControllerCommand::HostFeedback { id, feedback } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
@@ -556,7 +975,7 @@ fn run_worker(
                                 }
                                 _ => {}
                             }
-                            dev.write_output();
+                            dev.output_pending = true;
                         }
                     } else if let (
                         Some(g),
@@ -613,7 +1032,7 @@ fn run_worker(
                 ControllerCommand::SetOutput { id, patch } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
                         dev.pulses.apply_patch(&mut dev.state.output, patch);
-                        dev.write_output();
+                        dev.output_pending = true;
                     }
                 }
                 ControllerCommand::PulseRumble {
@@ -629,7 +1048,7 @@ fn run_worker(
                             right,
                             Instant::now() + Duration::from_millis(duration_ms.max(50)),
                         );
-                        dev.write_output();
+                        dev.output_pending = true;
                     }
                 }
                 ControllerCommand::PulseTriggers {
@@ -645,20 +1064,20 @@ fn run_worker(
                             right,
                             Instant::now() + Duration::from_millis(duration_ms.max(50)),
                         );
-                        dev.write_output();
+                        dev.output_pending = true;
                     }
                 }
                 ControllerCommand::SetRainbow { id, enabled } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
                         dev.state.rainbow = enabled;
                         if !enabled {
-                            dev.write_output();
+                            dev.output_pending = true;
                         }
                     }
                 }
                 ControllerCommand::ResetOutputs { id } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.reset_and_flush();
+                        dev.reset_outputs();
                     }
                 }
                 ControllerCommand::StopActuators => {
@@ -683,270 +1102,23 @@ fn run_worker(
             break;
         }
 
-        // 2. Periodically scan for new Sony HID devices
-        if last_scan.elapsed() >= Duration::from_secs(2) {
-            last_scan = Instant::now();
-            state_dirty = true;
-            if hid_api.is_none() {
-                hid_api = new_hid_api();
-            }
-            if let Some(api) = hid_api.as_mut() {
-                let refreshed = {
-                    let _discovery = hid_discovery_lock();
-                    api.refresh_devices()
-                };
-                if let Err(err) = refreshed {
-                    hid_error = Some(err.to_string());
-                } else {
-                    hid_error = None;
-                    let mut present_ids = Vec::new();
-                    for info in api.device_list() {
-                        if info.vendor_id() != SONY_VID {
-                            continue;
-                        }
-                        let Some(model) = SonyModel::from_product_id(info.product_id()) else {
-                            continue;
-                        };
-                        let path = info.path().to_string_lossy().into_owned();
-                        let id = format!("hid:{path}");
-                        present_ids.push(id.clone());
-                        if sony_devices.contains_key(&id) {
-                            continue;
-                        }
-                        if let Ok(device) = info.open_device(api) {
-                            let _ = device.set_blocking_mode(false);
-                            // Request calibration feature report:
-                            // - DualSense uses 0x05 (USB and BT; on BT also enables full 0x31 reports)
-                            // - DualShock 4 uses 0x02 on USB and 0x05 on Bluetooth
-                            let mut cal_buf = [0u8; 64];
-                            let calibration = if model == SonyModel::DualShock4 {
-                                cal_buf[0] = 0x02;
-                                device
-                                    .get_feature_report(&mut cal_buf)
-                                    .ok()
-                                    .and_then(|n| {
-                                        parse_sony_calibration(&cal_buf[..n], model, false)
-                                    })
-                                    .or_else(|| {
-                                        cal_buf.fill(0);
-                                        cal_buf[0] = 0x05;
-                                        device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
-                                            parse_sony_calibration(&cal_buf[..n], model, true)
-                                        })
-                                    })
-                            } else {
-                                cal_buf[0] = 0x05;
-                                device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
-                                    parse_sony_calibration(&cal_buf[..n], model, false).or_else(
-                                        || parse_sony_calibration(&cal_buf[..n], model, true),
-                                    )
-                                })
-                            };
-                            let serial = if model.is_dualsense() {
-                                read_dualsense_serial(&device).or_else(|| {
-                                    info.serial_number()
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                })
-                            } else {
-                                info.serial_number()
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                            };
-                            let colorway = serial
-                                .as_deref()
-                                .and_then(colorway_from_serial)
-                                .unwrap_or_else(|| DualSenseColorway::default_for(model));
-                            let product_name = info
-                                .product_string()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| model.display_name())
-                                .to_string();
-                            let output = DualSenseOutput::default();
-                            let state = ControllerState {
-                                id: id.clone(),
-                                name: product_name.clone(),
-                                kind: ControllerKind::from_sony(model),
-                                colorway,
-                                serial,
-                                transport: Some(Transport::Usb),
-                                has_hid_output: true,
-                                has_adaptive_triggers: model.is_dualsense(),
-                                has_touchpad: true,
-                                has_imu: true,
-                                buttons: ButtonState::default(),
-                                left_stick: [0.0, 0.0],
-                                right_stick: [0.0, 0.0],
-                                l2_analog: 0,
-                                r2_analog: 0,
-                                touches: [TouchPoint::default(); 2],
-                                imu: ImuState::default(),
-                                battery_percent: None,
-                                charging: false,
-                                poll_hz: 0,
-                                output,
-                                rainbow: false,
-                                last_error: None,
-                            };
-                            sony_devices.insert(
-                                id,
-                                OpenSonyHid {
-                                    model,
-                                    device,
-                                    transport: Transport::Usb,
-                                    calibration,
-                                    state,
-                                    sequence: 0,
-                                    bt_fade_cleared: false,
-                                    pulses: OutputPulses::default(),
-                                    reports_in_window: 0,
-                                    window_start: Instant::now(),
-                                    rainbow_phase: 0.0,
-                                    last_rainbow_write: Instant::now(),
-                                },
-                            );
-                        }
-                    }
-                    sony_devices.retain(|k, _| present_ids.contains(k));
-                }
-            }
-        }
-
-        // 3. Poll open Sony HID devices (drain queued reports to stay low-latency)
-        let now = Instant::now();
-        dead_ids.clear();
-        for (id, dev) in sony_devices.iter_mut() {
-            let mut latest_len = 0usize;
-            for _ in 0..16 {
-                match dev.device.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        dev.reports_in_window = dev.reports_in_window.saturating_add(1);
-                        std::mem::swap(&mut buf, &mut latest_buf);
-                        latest_len = n;
-                    }
-                    Err(_) => {
-                        dead_ids.push(id.clone());
-                        break;
-                    }
-                }
-            }
-            if latest_len > 0
-                && let Some(parsed) = decode_sony_input(
-                    &latest_buf[..latest_len],
-                    dev.model,
-                    dev.calibration.as_ref(),
-                )
-            {
-                state_dirty = true;
-                dev.transport = parsed.transport;
-                dev.state.transport = Some(parsed.transport);
-                dev.state.buttons = parsed.buttons;
-                dev.state.left_stick = parsed.left_stick;
-                dev.state.right_stick = parsed.right_stick;
-                dev.state.l2_analog = parsed.l2_analog;
-                dev.state.r2_analog = parsed.r2_analog;
-                dev.state.touches = parsed.touches;
-                dev.state.imu = parsed.imu;
-                if parsed.battery_percent.is_some() {
-                    dev.state.battery_percent = parsed.battery_percent;
-                }
-                dev.state.charging = parsed.charging;
-            }
-            let elapsed = now.duration_since(dev.window_start);
-            if elapsed >= Duration::from_millis(500) {
-                state_dirty = true;
-                let secs = elapsed.as_secs_f32().max(0.001);
-                dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
-                dev.reports_in_window = 0;
-                dev.window_start = now;
-            }
-        }
-        if !dead_ids.is_empty() {
-            state_dirty = true;
-            for id in dead_ids.drain(..) {
-                sony_devices.remove(&id);
-            }
-        }
-
-        // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
-        if let Some(g) = gilrs.as_mut() {
-            while g.next_event().is_some() {
-                state_dirty = true;
-            }
-        }
-
-        if state_dirty {
-            let mut count = 0usize;
-            opened_sony_models.clear();
-            for dev in sony_devices.values() {
-                if count < controllers.len() {
-                    controllers[count].copy_from(&dev.state);
-                } else {
-                    controllers.push(dev.state.clone());
-                }
-                count += 1;
-                opened_sony_models.push(dev.model);
-            }
-
-            if let Some(g) = gilrs.as_mut() {
-                for (gid, pad) in g.gamepads() {
-                    if !pad.is_connected() {
-                        continue;
-                    }
-                    if should_skip_gilrs_pad(
-                        &opened_sony_models,
-                        pad.vendor_id(),
-                        pad.product_id(),
-                        pad.name(),
-                    ) {
-                        continue;
-                    }
-                    if count < controllers.len() {
-                        fill_gilrs_state(gid, &pad, &mut controllers[count]);
-                    } else {
-                        controllers.push(gilrs_to_state(gid, &pad));
-                    }
-                    count += 1;
-                }
-            }
-            controllers.truncate(count);
-            sort_controllers(&mut controllers);
-
-            // Only wake sessions for input-relevant state transitions. Output
-            // feedback, battery bookkeeping, and poll-rate metadata change in the
-            // same worker loop but must not make every session reserialize input.
-            let input_changed = update_input_signature(&controllers, &mut last_input_signature);
-
-            has_controllers = !controllers.is_empty();
-            if let Ok(mut guard) = snapshot.lock() {
-                sync_controllers_vec(&controllers, &mut guard.controllers);
-                guard.hid_available = hid_api.is_some();
-                if guard.hid_error != hid_error {
-                    guard.hid_error = hid_error.clone();
-                }
-            }
-            if input_changed {
-                let _ = input_tx.try_send(());
-            }
-        }
-
-        // Run blocking USB/Bluetooth HID output writes (pulse expiry & rainbow
-        // LED updates) *after* publishing freshly-read input and waking the
-        // session task so hid_write stalls cannot delay outgoing gamepad UDP.
-        let mut output_dirty = false;
+        // 5. Run blocking USB/Bluetooth HID output writes (commands, pulse expiry
+        // and rainbow LED updates) last, at most once per device, so hid_write
+        // stalls cannot delay outgoing gamepad UDP.
         for dev in sony_devices.values_mut() {
             if dev.pulses.expire(&mut dev.state.output, now) {
-                output_dirty = true;
-                dev.write_output();
+                dev.output_pending = true;
             }
             if dev.state.rainbow
                 && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
             {
-                output_dirty = true;
                 dev.last_rainbow_write = now;
                 dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
                 dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
+                dev.output_pending = true;
+            }
+            if dev.output_pending {
+                output_dirty = true;
                 dev.write_output();
             }
         }
@@ -954,18 +1126,34 @@ fn run_worker(
             for dev in sony_devices.values() {
                 if let Some(slot) = guard.controllers.iter_mut().find(|c| c.id == dev.state.id) {
                     slot.output = dev.state.output;
+                    slot.rainbow = dev.state.rainbow;
                     slot.last_error.clone_from(&dev.state.last_error);
                 }
             }
         }
 
-        wait_for_next_poll(has_controllers);
+        wait_for_input(&mut sony_devices, controllers.len());
     }
 }
 
+/// How often to look for newly connected Sony controllers.
+const HID_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// With no controller there is no input to read, only a new connection to notice.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits for the next worker pass. A lone Sony controller wakes the worker as soon
+/// as its report arrives. Other setups have several sources and stay on a timer.
+fn wait_for_input(sony_devices: &mut HashMap<String, OpenSonyHid>, controller_count: usize) {
+    if controller_count == 1
+        && sony_devices.len() == 1
+        && let Some(dev) = sony_devices.values_mut().next()
+        && dev.wait_for_report()
+    {
+        return;
+    }
+    wait_for_next_poll(controller_count > 0);
+}
 
 fn wait_for_next_poll(has_controllers: bool) {
     if has_controllers {
@@ -976,7 +1164,15 @@ fn wait_for_next_poll(has_controllers: bool) {
     }
 }
 
-type InputSignatureEntry = (String, ButtonState, [f32; 2], [f32; 2], u8, u8);
+type InputSignatureEntry = (
+    String,
+    ButtonState,
+    [f32; 2],
+    [f32; 2],
+    u8,
+    u8,
+    [TouchPoint; 2],
+);
 
 /// Compares `controllers` against `last` without allocating, and updates `last`
 /// in place (reusing both `Vec` and `String` capacity) only when an input-relevant
@@ -993,6 +1189,7 @@ fn update_input_signature(
                 && prev.3 == pad.right_stick
                 && prev.4 == pad.l2_analog
                 && prev.5 == pad.r2_analog
+                && prev.6 == pad.touches
         });
     if unchanged {
         return false;
@@ -1011,6 +1208,7 @@ fn update_input_signature(
             entry.3 = pad.right_stick;
             entry.4 = pad.l2_analog;
             entry.5 = pad.r2_analog;
+            entry.6 = pad.touches;
         } else {
             last.push((
                 pad.id.clone(),
@@ -1019,6 +1217,7 @@ fn update_input_signature(
                 pad.right_stick,
                 pad.l2_analog,
                 pad.r2_analog,
+                pad.touches,
             ));
         }
     }
@@ -1884,6 +2083,17 @@ mod tests {
         ));
         assert_eq!(last.as_ptr(), vec_ptr);
         assert_eq!(last[0].0.as_ptr(), id_ptr);
+        assert!(!update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
+
+        // Touch contacts wake the session too, instead of waiting for its timer.
+        pad.touches[0].active = !pad.touches[0].active;
+        assert!(update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
         assert!(!update_input_signature(
             std::slice::from_ref(&pad),
             &mut last

@@ -29,6 +29,28 @@ struct RepeatAnchorPolicy: Equatable {
     }
 }
 
+/// Paces motion samples to the rate the host asked for. Due times advance by
+/// whole periods, so a callback that lands slightly early or late does not
+/// discard the next sample. One late sample is the most it can catch up.
+struct MotionPacer: Equatable {
+    private(set) var rateHz: UInt16 = 0
+    private var nextAt: TimeInterval?
+
+    mutating func setRate(_ rateHz: UInt16) {
+        if rateHz != self.rateHz { nextAt = nil }
+        self.rateHz = rateHz
+    }
+
+    func isDue(at now: TimeInterval) -> Bool {
+        rateHz > 0 && nextAt.map { now >= $0 } ?? true
+    }
+
+    mutating func sent(at now: TimeInterval) {
+        guard rateHz > 0 else { return }
+        nextAt = max((nextAt ?? now) + 1 / TimeInterval(rateHz), now)
+    }
+}
+
 enum GamepadCapabilities {
     static let rumble: UInt16 = 0x0001
     static let triggerRumble: UInt16 = 0x0002
@@ -433,10 +455,8 @@ final class HapticLane {
 /// stalls never delay controller input.
 final class DirectGamepadBridge: @unchecked Sendable {
     private struct MotionState {
-        var gyroRate: UInt16 = 0
-        var accelRate: UInt16 = 0
-        var gyroSentAt: TimeInterval?
-        var accelSentAt: TimeInterval?
+        var gyro = MotionPacer()
+        var accel = MotionPacer()
     }
 
     private struct State {
@@ -446,21 +466,32 @@ final class DirectGamepadBridge: @unchecked Sendable {
         var fullAt: TimeInterval?
         var motion = Array(repeating: MotionState(), count: 4)
         var mainNotifyPending = false
-        var pendingChangedAt: TimeInterval?
+        var repeats = RepeatAnchorPolicy()
+        var repeatWakePending = false
+
+        /// Forgets everything sent to the current host. A scheduled wake cannot
+        /// be recalled, so keep its flag or a second chain of wakes would start.
+        mutating func reset() {
+            self = State(active: active, controllers: controllers, repeatWakePending: repeatWakePending)
+        }
     }
+
+    typealias Schedule = @Sendable (_ delay: TimeInterval, _ fire: @escaping @Sendable () -> Void) -> Void
 
     let queue = DispatchQueue(label: "nanoctl.gamepad.input", qos: .userInteractive)
     private let udpSlot: DirectUdpTransportSlot
+    private let scheduleRepeat: Schedule?
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    init(udpSlot: DirectUdpTransportSlot) {
+    init(udpSlot: DirectUdpTransportSlot, scheduleRepeat: Schedule? = nil) {
         self.udpSlot = udpSlot
+        self.scheduleRepeat = scheduleRepeat
     }
 
     func setActive(_ active: Bool) {
         lock.withLock { state in
             state.active = active
-            if !active { state = State(controllers: state.controllers) }
+            if !active { state.reset() }
         }
     }
 
@@ -472,14 +503,12 @@ final class DirectGamepadBridge: @unchecked Sendable {
             state.controllers = controllers
             state.lastSent = nil
             state.fullAt = nil
-            state.pendingChangedAt = nil
+            state.repeats.cancel()
         }
     }
 
     func resetAll() {
-        lock.withLock { state in
-            state = State(active: state.active, controllers: state.controllers)
-        }
+        lock.withLock { $0.reset() }
     }
 
     @discardableResult
@@ -487,14 +516,10 @@ final class DirectGamepadBridge: @unchecked Sendable {
         lock.withLock { state in
             guard state.motion.indices.contains(slot) else { return false }
             switch sensor {
-            case .gyro:
-                state.motion[slot].gyroRate = rateHz
-                if rateHz == 0 { state.motion[slot].gyroSentAt = nil }
-            case .accel:
-                state.motion[slot].accelRate = rateHz
-                if rateHz == 0 { state.motion[slot].accelSentAt = nil }
+            case .gyro: state.motion[slot].gyro.setRate(rateHz)
+            case .accel: state.motion[slot].accel.setRate(rateHz)
             }
-            return state.motion[slot].gyroRate > 0 || state.motion[slot].accelRate > 0
+            return state.motion[slot].gyro.rateHz > 0 || state.motion[slot].accel.rateHz > 0
         }
     }
 
@@ -515,38 +540,77 @@ final class DirectGamepadBridge: @unchecked Sendable {
     /// sequence number, and commits `lastSent`/`fullAt` under the same lock used
     /// by `handlePadChanged`, guaranteeing sample order matches sequence order.
     func reserveMainSend(now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                         force: Bool = false,
-                         repeatAnchor: Bool = false) -> (send: ReservedMainSend?, changed: Bool, hasPads: Bool) {
+                         force: Bool = false) -> (send: ReservedMainSend?, hasPads: Bool) {
         lock.withLock { state in
-            guard state.active else { return (nil, false, false) }
+            guard state.active else { return (nil, false) }
             let message = Self.buildMessage(controllers: state.controllers).message
             if message.pads.isEmpty {
-                guard state.lastSent == nil else { return (nil, false, false) }
+                guard state.lastSent == nil else { return (nil, false) }
                 let seq = udpSlot.reserveGamepadSequence()
                 state.lastSent = message
                 state.fullAt = now
-                return (ReservedMainSend(message: message, sequence: seq, sparse: false),
-                        false, false)
+                return (ReservedMainSend(message: message, sequence: seq, sparse: false), false)
             }
             let changed = message != state.lastSent
-            let needsFull = state.fullAt.map { now - $0 >= 2.0 } ?? true
-            guard changed || repeatAnchor || needsFull || force else {
-                return (nil, false, true)
-            }
+            // Full reports use the reliable channel, which can stall behind lost
+            // data. Send a new change over UDP and let the next tick refresh the
+            // baseline, but never put that off for long.
+            let needsFull = state.fullAt.map { now - $0 >= (changed ? 2.25 : 2) } ?? true
+            guard changed || needsFull || force else { return (nil, true) }
             let seq = udpSlot.reserveGamepadSequence()
             state.lastSent = message
             if needsFull { state.fullAt = now }
-            return (ReservedMainSend(message: message, sequence: seq, sparse: !needsFull),
-                    changed, true)
+            if changed { startRepeats(&state, changedAt: now) }
+            return (ReservedMainSend(message: message, sequence: seq, sparse: !needsFull), true)
         }
     }
 
-    func drainMainNotification() -> (lastSent: GamepadMessage?, changedAt: TimeInterval?) {
+    func drainMainNotification() -> GamepadMessage? {
         lock.withLock { state in
             state.mainNotifyPending = false
-            let changedAt = state.pendingChangedAt
-            state.pendingChangedAt = nil
-            return (state.lastSent, changedAt)
+            return state.lastSent
+        }
+    }
+
+    private func startRepeats(_ state: inout State, changedAt now: TimeInterval) {
+        _ = state.repeats.stateChanged(at: now)
+        armRepeat(&state, now: now)
+    }
+
+    /// Keeps at most one wake scheduled. A stick that moves on every report
+    /// pushes the repeat back without queueing a timer for each report.
+    private func armRepeat(_ state: inout State, now: TimeInterval) {
+        guard !state.repeatWakePending, let fireAt = state.repeats.fireAt else { return }
+        state.repeatWakePending = true
+        let delay = max(0, fireAt - now)
+        let fire: @Sendable () -> Void = { [weak self] in self?.repeatWake() }
+        if let scheduleRepeat {
+            scheduleRepeat(delay, fire)
+        } else {
+            queue.asyncAfter(deadline: .now() + delay, execute: fire)
+        }
+    }
+
+    /// Repeats the current state after a change, in case UDP lost the change.
+    /// Runs on `queue`, so a stalled main thread cannot leave a button held.
+    func repeatWake(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock { state in
+            state.repeatWakePending = false
+            guard state.active, let fireAt = state.repeats.fireAt else { return }
+            defer { armRepeat(&state, now: now) }
+            guard now >= fireAt else { return }
+            _ = state.repeats.fired(at: now)
+            // Without a baseline the host drops sparse reports. The main tick sends one.
+            guard state.fullAt != nil else { return }
+            let message = Self.buildMessage(controllers: state.controllers).message
+            guard !message.pads.isEmpty else { return }
+            let changed = message != state.lastSent
+            guard udpSlot.sendSparseGamepad(message) else {
+                state.fullAt = nil
+                return
+            }
+            state.lastSent = message
+            if changed { _ = state.repeats.stateChanged(at: now) }
         }
     }
 
@@ -606,7 +670,7 @@ final class DirectGamepadBridge: @unchecked Sendable {
 
     /// Invoked on `queue` (`.userInteractive`) by `GCExtendedGamepad.valueChangedHandler`.
     /// Returns whether the caller should schedule a coalesced MainActor follow-up
-    /// (`syncTouches` / `repeatAnchor`) or fall back to MainActor `send()`.
+    /// (`syncTouches`) or fall back to MainActor `send()`.
     enum PadDispatchOutcome: Equatable {
         case ignored
         case directSentNeedsMainSync
@@ -617,7 +681,9 @@ final class DirectGamepadBridge: @unchecked Sendable {
     func handlePadChanged(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> PadDispatchOutcome {
         lock.withLock { state in
             guard state.active else { return .ignored }
-            guard let fullAt = state.fullAt, now - fullAt < 2 else { return .fallbackToMain }
+            // The host needs one full report before it accepts sparse ones. Later
+            // full reports only refresh it, so their age must not delay a change.
+            guard state.fullAt != nil else { return .fallbackToMain }
             let (message, hasSony) = Self.buildMessage(controllers: state.controllers)
             guard !message.pads.isEmpty else { return .fallbackToMain }
             if message != state.lastSent {
@@ -626,7 +692,7 @@ final class DirectGamepadBridge: @unchecked Sendable {
                     return .fallbackToMain
                 }
                 state.lastSent = message
-                state.pendingChangedAt = now
+                startRepeats(&state, changedAt: now)
             } else if !hasSony {
                 return .ignored
             }
@@ -643,15 +709,15 @@ final class DirectGamepadBridge: @unchecked Sendable {
             guard state.active, state.controllers.indices.contains(slot),
                   state.controllers[slot] === controller else { return }
             var timing = state.motion[slot]
-            let gyroDue = timing.gyroRate > 0 && timing.gyroSentAt.map { now - $0 >= 1 / TimeInterval(timing.gyroRate) } ?? true
-            let accelDue = timing.accelRate > 0 && timing.accelSentAt.map { now - $0 >= 1 / TimeInterval(timing.accelRate) } ?? true
+            let gyroDue = timing.gyro.isDue(at: now)
+            let accelDue = timing.accel.isDue(at: now)
             guard gyroDue || accelDue else { return }
             let timestampUs = UInt32((now * 1_000_000).truncatingRemainder(dividingBy: 4_294_967_296))
             if gyroDue {
                 let rot = motion.rotationRate
                 if udpSlot.sendGamepadMotion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
                                              x: Float(rot.x), y: Float(rot.y), z: Float(rot.z)) {
-                    timing.gyroSentAt = now
+                    timing.gyro.sent(at: now)
                 }
             }
             if accelDue {
@@ -661,7 +727,7 @@ final class DirectGamepadBridge: @unchecked Sendable {
                 if udpSlot.sendGamepadMotion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
                                              x: Float(user.x + gravity.x), y: Float(user.y + gravity.y),
                                              z: Float(user.z + gravity.z)) {
-                    timing.accelSentAt = now
+                    timing.accel.sent(at: now)
                 }
             }
             state.motion[slot] = timing
@@ -687,8 +753,6 @@ final class Gamepad {
 
     private var haptics: [HapticLaneKey: HapticLane] = [:]
     private var keepalive: Timer?
-    private var repeatAnchor: Timer?
-    private var repeatAnchorPolicy = RepeatAnchorPolicy()
     private var lastSent: GamepadMessage?
     private var statusTimer: Timer?
     private(set) var statuses: [GamepadStatus] = []
@@ -737,9 +801,6 @@ final class Gamepad {
         directBridge.setActive(active)
         keepalive?.invalidate()
         keepalive = nil
-        repeatAnchor?.invalidate()
-        repeatAnchor = nil
-        repeatAnchorPolicy.cancel()
         if active {
             // The host neutralizes pads after 750 ms without a report. The
             // 50 ms tick refreshes the actual state, so losing both a change
@@ -829,7 +890,7 @@ final class Gamepad {
 
         // The next report must be full: it is both the sparse baseline and the
         // host's detach signal for any slot that disappeared.
-        resetState()
+        lastSent = nil
         send(force: true)
         onChange?()
     }
@@ -918,13 +979,6 @@ final class Gamepad {
         onStatuses?(next)
     }
 
-    private func resetState() {
-        repeatAnchor?.invalidate()
-        repeatAnchor = nil
-        repeatAnchorPolicy.cancel()
-        lastSent = nil
-    }
-
     private func controlTransportClosed() {
         stopAllHaptics()
         stopMotionSensors()
@@ -933,40 +987,19 @@ final class Gamepad {
         // never seen them, even when the same physical controller is still present.
         runtimes = Array(repeating: SlotRuntime(), count: 4)
         directBridge.resetAll()
-        resetState()
+        lastSent = nil
     }
 
     private func syncAfterDirectSend() {
-        let (latest, changedAt) = directBridge.drainMainNotification()
+        let latest = directBridge.drainMainNotification()
         guard active else { return }
         if let latest { lastSent = latest }
-        if let changedAt {
-            scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: changedAt))
-        }
         syncTouches()
-    }
-
-    private func scheduleRepeatAnchor(at fireAt: TimeInterval, now: TimeInterval? = nil) {
-        repeatAnchor?.invalidate()
-        let current = now ?? ProcessInfo.processInfo.systemUptime
-        let delay = max(0, fireAt - current)
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let firedAt = ProcessInfo.processInfo.systemUptime
-                if let next = self.repeatAnchorPolicy.fired(at: firedAt) {
-                    self.scheduleRepeatAnchor(at: next, now: firedAt)
-                }
-                self.send(repeatAnchor: true)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        repeatAnchor = timer
     }
 
     private func release() {
         if lastSent != nil { session.sendGamepad(GamepadMessage(pads: [])) }
-        resetState()
+        lastSent = nil
     }
 
     private func touchpads(_ pad: GCExtendedGamepad) -> (GCControllerDirectionPad, GCControllerDirectionPad)? {
@@ -1260,7 +1293,7 @@ final class Gamepad {
         }
     }
 
-    private func send(force: Bool = false, repeatAnchor: Bool = false) {
+    private func send(force: Bool = false) {
         guard active else { return }
         if force {
             enforceFeedbackDeadlines()
@@ -1275,8 +1308,7 @@ final class Gamepad {
             }
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let reserved = directBridge.reserveMainSend(now: now, force: force, repeatAnchor: repeatAnchor)
+        let reserved = directBridge.reserveMainSend(force: force)
         if let send = reserved.send {
             if session.sendGamepad(send.message, sparse: send.sparse, sequence: send.sequence) {
                 lastSent = send.message
@@ -1285,9 +1317,6 @@ final class Gamepad {
                 directBridge.clearBaseline()
             }
         }
-        if reserved.hasPads {
-            if reserved.changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now), now: now) }
-            syncTouches()
-        }
+        if reserved.hasPads { syncTouches() }
     }
 }

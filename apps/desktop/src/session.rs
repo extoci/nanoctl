@@ -1872,10 +1872,14 @@ async fn connect_once_with_direct_udp(
                             gamepad_sequence.store(sequence, Ordering::Relaxed);
                             let prev =
                                 (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
+                            let full_due = now >= schedule.next_full;
+                            // A state change that lands on the periodic full
+                            // refresh still goes out over UDP first. The full
+                            // report reuses its sequence as the new baseline.
                             let sparse = crate::gamepad::sparse_snapshot_for_update_into(
                                 prev,
                                 &report_buf,
-                                now >= schedule.next_full,
+                                full_due && !changed,
                                 &mut sparse_buf,
                             );
                             let sent = if sparse {
@@ -1891,7 +1895,7 @@ async fn connect_once_with_direct_udp(
                             } else {
                                 false
                             };
-                            if sent {
+                            if sent && !full_due {
                                 schedule.record_sparse_sent(now, changed);
                                 std::mem::swap(&mut last_snapshot, &mut report_buf);
                             } else {
