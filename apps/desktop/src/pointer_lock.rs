@@ -416,9 +416,9 @@ mod windows {
                     CREATESTRUCTW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
                     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
                     GetMessageTime, GetMessageW, GetQueueStatus, GetSystemMetrics,
-                    GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, QS_KEY,
-                    QS_MOUSEBUTTON, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, RI_MOUSE_HWHEEL,
-                    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+                    GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW,
+                    PostQuitMessage, QS_KEY, QS_MOUSEBUTTON, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+                    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
                     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
                     RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
                     RegisterClassW, SM_SWAPBUTTON, SetCursorPos, SetWindowLongPtrW, ShowCursor,
@@ -450,8 +450,12 @@ mod windows {
         pub fn lock(session: Option<SessionHandle>) -> Option<Self> {
             unsafe {
                 let foreground = GetForegroundWindow();
+                // A focus change can race the UI command that starts capture.
+                let mut owner = 0;
+                GetWindowThreadProcessId(foreground, &mut owner);
                 let mut rect = RECT::default();
-                if foreground.is_null()
+                if owner != std::process::id()
+                    || foreground.is_null()
                     || GetClientRect(foreground, &mut rect) == 0
                     || rect.right <= rect.left
                     || rect.bottom <= rect.top
@@ -485,7 +489,10 @@ mod windows {
                     _ui_thread: PhantomData,
                 };
                 // Keep gameplay clicks away from the title bar and window controls.
-                if SetCursorPos(center.x, center.y) == 0 || ClipCursor(&rect) == 0 {
+                if GetForegroundWindow() != foreground
+                    || SetCursorPos(center.x, center.y) == 0
+                    || ClipCursor(&rect) == 0
+                {
                     return None;
                 }
                 capture.confined = true;
@@ -527,18 +534,14 @@ mod windows {
 
         /// Returns whether the UI thread had no key or button left to handle.
         pub fn ui_frame(&self) -> bool {
-            unsafe {
-                // Read the clock first. Input that arrives later is newer.
+            self.mouse.ui_frame(|| unsafe {
                 let now = GetTickCount();
                 // The high word lists the message types that are in the queue.
                 // GPUI waits with GetMessage, which ignores the "new" flags
                 // that this call resets.
                 let drained = GetQueueStatus(QS_KEY | QS_MOUSEBUTTON) >> 16 == 0;
-                if drained {
-                    self.mouse.ui_handled(now, true);
-                }
-                drained
-            }
+                drained.then_some(now)
+            })
         }
     }
 

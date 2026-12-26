@@ -163,25 +163,21 @@ impl<S: GameMouseSink> GameMouse<S> {
         down
     }
 
+    /// Keep the queue check and the drain together. The input thread must not
+    /// queue a new key between those two operations.
+    pub(crate) fn ui_frame(&self, drained_at: impl FnOnce() -> Option<u32>) -> bool {
+        let mut state = self.state();
+        let Some(time) = drained_at() else {
+            return false;
+        };
+        state.ui_handled(time, true);
+        true
+    }
+
     /// UI thread: handled input up to `time`. `drained` means that no key or
     /// button is left in its queue. Otherwise input with the same time may be.
     pub(crate) fn ui_handled(&self, time: u32, drained: bool) {
-        let mut state = self.state();
-        let done = if drained { time } else { time.wrapping_sub(1) };
-        state.ui_handled = Some(done);
-        if state.ui_event.is_some_and(|event| reached(done, event)) {
-            state.ui_event = None;
-        }
-        if drained {
-            state.ahead = [[0; 2]; 3];
-        }
-        while state
-            .pending
-            .front()
-            .is_some_and(|next| next.after.is_none_or(|event| reached(done, event)))
-        {
-            state.send_next();
-        }
+        self.state().ui_handled(time, drained);
     }
 
     /// UI thread: reached its own copy of a click, so it has sent everything
@@ -203,6 +199,26 @@ impl<S: GameMouseSink> GameMouse<S> {
 }
 
 impl<S: GameMouseSink> State<S> {
+    fn ui_handled(&mut self, time: u32, drained: bool) {
+        let done = if drained { time } else { time.wrapping_sub(1) };
+        // Even after a drain, a later key can have the same timestamp.
+        // Only events already in this queue are known to be handled through `time`.
+        self.ui_handled = Some(time.wrapping_sub(1));
+        if self.ui_event.is_some_and(|event| reached(done, event)) {
+            self.ui_event = None;
+        }
+        if drained {
+            self.ahead = [[0; 2]; 3];
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|next| next.after.is_none_or(|event| reached(done, event)))
+        {
+            self.send_next();
+        }
+    }
+
     fn send_next(&mut self) {
         match self.pending.pop_front().map(|next| next.event) {
             Some(Event::Motion { dx, dy }) => self.sink.motion(dx, dy),
@@ -319,10 +335,17 @@ mod tests {
     #[test]
     fn a_key_the_ui_already_handled_does_not_hold_clicks() {
         let (mouse, log) = setup();
-        mouse.ui_handled(100, true);
-        mouse.ui_event_queued(100);
+        assert!(mouse.ui_frame(|| Some(100)));
+        mouse.ui_event_queued(99);
         mouse.button(2, true, true);
         assert_eq!(log.take(), [button(2, true)]);
+
+        // A new key may arrive in the same clock tick as the previous drain.
+        mouse.ui_event_queued(100);
+        mouse.button(2, false, true);
+        assert!(log.take().is_empty());
+        assert!(mouse.ui_frame(|| Some(100)));
+        assert_eq!(log.take(), [button(2, false)]);
     }
 
     #[test]
