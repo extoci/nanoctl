@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 const temporaryDirectories: string[] = [];
 const repository = resolve(import.meta.dir, "..");
@@ -115,26 +115,8 @@ fi`,
   };
 }
 
-// Hide a Tailscale installed on this machine. A PATH entry that has one is replaced
-// by a directory of links to everything else in it, so the other tools still resolve.
-async function pathWithoutTailscale(path: string, directory: string) {
-  const entries = await Promise.all(
-    path.split(delimiter).map(async (entry, index) => {
-      if (!entry || !existsSync(join(entry, "tailscale"))) return entry;
-      const links = join(directory, `path-${index}`);
-      await mkdir(links);
-      const names = (await readdir(entry)).filter((name) => name !== "tailscale");
-      await Promise.all(
-        names.map((name) => symlink(join(resolve(entry), name), join(links, name))),
-      );
-      return links;
-    }),
-  );
-  return entries.join(delimiter);
-}
-
-async function installUnix(environment: NodeJS.ProcessEnv, source: string) {
-  const install = Bun.spawn(["sh", "install.sh"], {
+async function installUnix(environment: NodeJS.ProcessEnv, source: string, script = "install.sh") {
+  const install = Bun.spawn(["sh", script], {
     cwd: repository,
     env: {
       ...environment,
@@ -354,9 +336,18 @@ for (const [platform, registration] of [
     test("missing Tailscale is nonfatal", async () => {
       const { home, source, tools, environment } = await fixture(platform);
       await rm(join(tools, "tailscale"));
-      const PATH = await pathWithoutTailscale(environment.PATH, home);
-      expect(Bun.which("tailscale", { PATH })).toBeNull();
-      const install = await installUnix({ ...environment, PATH }, source);
+      // Expose only the utilities used by a local install, even on a Tailscale host.
+      const utilities = "awk cat chmod cp grep id mkdir mktemp mv rm rmdir sed sh".split(" ");
+      for (const name of utilities) {
+        const path = Bun.which(name);
+        if (!path) throw new Error(`Missing installer utility: ${name}`);
+        await symlink(path, join(tools, name));
+      }
+      // The macOS app lookup bypasses PATH. Redirect it to the empty test home.
+      const script = join(home, "install.sh");
+      const installer = await readFile(join(repository, "install.sh"), "utf8");
+      await writeFile(script, installer.replaceAll("/Applications/", '"$HOME"/Applications/'));
+      const install = await installUnix({ ...environment, PATH: tools }, source, script);
       expect(install.exit).toBe(0);
       expect(install.stderr).toContain("https://tailscale.com/download");
     });
