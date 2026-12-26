@@ -1,30 +1,43 @@
 name: ci-rescue
 
-# A cancelled master ci run (runner capacity flake, runner acquisition timeout)
-# produces no release-candidate artifacts, which leaves a later release tag with
-# nothing to promote — that is what killed the v3.0.0-alpha.4 release. Re-run a
-# cancelled master ci run once. Only master is covered: on pull_request branches
-# cancellations are usually intentional concurrency supersedes, and re-entering
-# the shared ci-<ref> concurrency group could cancel the newer run.
+# GitHub drops queued jobs when it has no runner for them, mostly on macOS. That turns a run red
+# although no check failed, and somebody has to notice and re-run it. This does it for them, up to
+# three times. It never re-runs a job that started, or a run that a newer commit replaced.
+#
+# A cancelled master ci run also produces no release-candidate artifacts, which leaves a later
+# release tag with nothing to promote. That is what killed the v3.0.0-alpha.4 release.
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [ci, iOS prototype, desktop macOS]
     types: [completed]
 
 permissions:
   actions: write
+  checks: read
   contents: read
 
 jobs:
   rerun:
     if: >-
-      github.event.workflow_run.conclusion == 'cancelled'
-      && github.event.workflow_run.head_branch == 'master'
-      && github.event.workflow_run.run_attempt == 1
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt <= 3
+      && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Re-run the cancelled ci run
+      # workflow_run always checks out the default branch, never the pull request's code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Re-run jobs GitHub never started
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run rerun -R "$GITHUB_REPOSITORY" "${{ github.event.workflow_run.id }}"
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: .github/scripts/rescue-run.sh
