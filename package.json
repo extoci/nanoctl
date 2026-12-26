@@ -18,7 +18,7 @@
     "lint": "oxlint --deny-warnings .",
     "audit": "bun audit --audit-level high",
     "typecheck": "node node_modules/@typescript/native/bin/tsc --build",
-    "test": "bun test packages scripts",
+    "test": "bun test --parallel packages scripts",
     "test:agent": "bun run scripts/cargo.ts test --features udp",
     "evidence:latency": "bun run scripts/verify-latency-evidence.ts",
     "evidence:media": "bun run scripts/verify-media-evidence.ts",

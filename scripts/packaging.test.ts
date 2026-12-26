@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,10 +6,13 @@ import { join, resolve } from "node:path";
 
 const temporaryDirectories: string[] = [];
 const repository = resolve(import.meta.dir, "..");
-const describeUnix = describe.skipIf(process.platform === "win32");
+// Each installer test has its own home and tools, and mostly waits for shell scripts.
+const describeUnix = process.platform === "win32" ? describe.skip : describe.concurrent;
 const testUnix = test.skipIf(process.platform === "win32");
 
-afterEach(async () => {
+// Concurrent tests share this list, so clean up once at the end.
+setDefaultTimeout(60_000);
+afterAll(async () => {
   await Promise.all(
     temporaryDirectories.splice(0).map(async (directory) => {
       await rm(directory, { recursive: true, force: true });
@@ -187,7 +190,7 @@ describeUnix("one-command Linux installer", () => {
     const paused = join(home, "paused-startup");
     const first = installUnix({ ...environment, NANOCTL_TEST_PAUSE_STARTUP: "1" }, source);
     try {
-      for (let attempt = 0; attempt < 100 && !existsSync(paused); attempt++) {
+      for (let attempt = 0; attempt < 1000 && !existsSync(paused); attempt++) {
         await Bun.sleep(10);
       }
       expect(existsSync(paused)).toBe(true);
