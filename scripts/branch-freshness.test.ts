@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
 
 // Run the actual workflow shell. Only GitHub's API is replaced; ancestry is
 // evaluated by git against real commits, including divergent stacked branches.
@@ -14,7 +13,10 @@ const job = workflow.split("  branch-freshness:\n")[1]!.split("\n  checks:")[0]!
 const shell = job.split("        run: |\n")[1]!.replace(/^          /gm, "");
 const describeUnix = describe.skipIf(process.platform === "win32");
 const dirs: string[] = [];
-afterEach(() => {
+// Every test has its own repository and mostly waits for git and the workflow shell,
+// so they run concurrently. Clean up once at the end: another test may still be running.
+setDefaultTimeout(60_000);
+afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -26,18 +28,28 @@ type Options = {
   postFails?: boolean;
 };
 
-function fixture() {
+async function spawn(command: string[], cwd: string, env = process.env) {
+  const child = Bun.spawn(command, { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const [status, stdout, stderr] = await Promise.all([
+    child.exited,
+    child.stdout.text(),
+    child.stderr.text(),
+  ]);
+  return { status, stdout, stderr };
+}
+
+async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "nanoctl-freshness-"));
   dirs.push(dir);
-  function git(...args: string[]) {
-    const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
+  async function git(...args: string[]) {
+    const result = await spawn(["git", ...args], dir);
     if (result.status !== 0) throw new Error(result.stderr);
     return result.stdout.trim();
   }
-  git("init", "-q");
-  git("config", "user.name", "Freshness fixture");
-  git("config", "user.email", "fixture@example.invalid");
-  const tree = git("mktree");
+  await git("init", "-q");
+  await git("config", "user.name", "Freshness fixture");
+  await git("config", "user.email", "fixture@example.invalid");
+  const tree = await git("mktree");
   let sequence = 0;
   function commit(parent?: string) {
     return git(
@@ -48,13 +60,13 @@ function fixture() {
       ...(parent ? ["-p", parent] : []),
     );
   }
-  const root = commit();
-  const parent = commit(root);
-  const child = commit(parent);
-  const movedMaster = commit(root);
-  const movedParent = commit(parent);
-  git("update-ref", "refs/heads/master", root);
-  git("update-ref", "refs/heads/parent", parent);
+  const root = await commit();
+  const parent = await commit(root);
+  const child = await commit(parent);
+  const movedMaster = await commit(root);
+  const movedParent = await commit(parent);
+  await git("update-ref", "refs/heads/master", root);
+  await git("update-ref", "refs/heads/parent", parent);
   writeFileSync(join(dir, "workflow.sh"), shell);
   writeFileSync(
     join(dir, "gh"),
@@ -102,7 +114,7 @@ if (branch) {
 `,
   );
   chmodSync(join(dir, "gh"), 0o755);
-  function run(
+  async function run(
     event: "pull_request" | "push",
     base = "parent",
     head = child,
@@ -111,18 +123,14 @@ if (branch) {
   ) {
     const config = join(dir, "config.json");
     writeFileSync(config, JSON.stringify({ dir, prs, ...options }));
-    const result = spawnSync("bash", [join(dir, "workflow.sh")], {
-      cwd: dir,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: `${dir}:${process.env.PATH}`,
-        FIXTURE: config,
-        GITHUB_REPOSITORY: "fixture/repo",
-        GITHUB_EVENT_NAME: event,
-        BASE_REF: base,
-        HEAD_SHA: head,
-      },
+    const result = await spawn(["bash", join(dir, "workflow.sh")], dir, {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH}`,
+      FIXTURE: config,
+      GITHUB_REPOSITORY: "fixture/repo",
+      GITHUB_EVENT_NAME: event,
+      BASE_REF: base,
+      HEAD_SHA: head,
     });
     const statuses = (() => {
       try {
@@ -147,52 +155,54 @@ test("extracts branch-freshness workflow shell regardless of line endings", () =
 
 describeUnix("branch-freshness workflow shell", () => {
   for (const event of ["pull_request", "push"] as const) {
-    test.each(["master", "parent"])(
+    test.concurrent.each(["master", "parent"])(
       `${event} accepts a head containing current %s and master`,
-      (base) => {
-        const f = fixture();
-        const result = f.run(event, base);
+      async (base) => {
+        const f = await fixture();
+        const result = await f.run(event, base);
         expect(result.status).toBe(0);
         expect(result.statuses.map((s) => s.state)).toEqual(["success"]);
       },
     );
 
-    test(`${event} accepts a head identical to master`, () => {
-      const f = fixture();
-      expect(f.run(event, "master", f.root).statuses.map((s) => s.state)).toEqual(["success"]);
+    test.concurrent(`${event} accepts a head identical to master`, async () => {
+      const f = await fixture();
+      expect((await f.run(event, "master", f.root)).statuses.map((s) => s.state)).toEqual([
+        "success",
+      ]);
     });
 
-    test(`${event} rejects parent and child that both miss current master`, () => {
-      const f = fixture();
-      f.git("update-ref", "refs/heads/master", f.movedMaster);
-      const result = f.run(event);
+    test.concurrent(`${event} rejects parent and child that both miss current master`, async () => {
+      const f = await fixture();
+      await f.git("update-ref", "refs/heads/master", f.movedMaster);
+      const result = await f.run(event);
       expect(result.status === 0).toBe(event === "push");
       expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
     });
 
-    test(`${event} rejects a child that contains master but misses its latest parent`, () => {
-      const f = fixture();
-      f.git("update-ref", "refs/heads/parent", f.movedParent);
-      const result = f.run(event);
+    test.concurrent(`${event} rejects a child that contains master but misses its latest parent`, async () => {
+      const f = await fixture();
+      await f.git("update-ref", "refs/heads/parent", f.movedParent);
+      const result = await f.run(event);
       expect(result.status === 0).toBe(event === "push");
       expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
     });
 
-    test.each(["branches/master", "branches/parent", "compare/"])(
+    test.concurrent.each(["branches/master", "branches/parent", "compare/"])(
       `${event} replaces old success with error when %s fails`,
-      (fail) => {
-        const f = fixture();
-        const result = f.run(event, "parent", f.child, { fail });
+      async (fail) => {
+        const f = await fixture();
+        const result = await f.run(event, "parent", f.child, { fail });
         expect(result.status).not.toBe(0);
         expect(result.statuses.map((s) => s.state)).toEqual(["error"]);
       },
     );
 
-    test.each(["moveMaster", "moveParent"] as const)(
+    test.concurrent.each(["moveMaster", "moveParent"] as const)(
       `${event} rejects tips that move during comparison: %s`,
-      (tip) => {
-        const f = fixture();
-        const result = f.run(event, "parent", f.child, {
+      async (tip) => {
+        const f = await fixture();
+        const result = await f.run(event, "parent", f.child, {
           [tip]: tip === "moveMaster" ? f.movedMaster : f.movedParent,
         });
         expect(result.status === 0).toBe(event === "push");
@@ -200,21 +210,21 @@ describeUnix("branch-freshness workflow shell", () => {
       },
     );
 
-    test(`${event} does not hide a failed status write`, () => {
-      const f = fixture();
-      expect(f.run(event, "parent", f.child, { postFails: true }).status).not.toBe(0);
+    test.concurrent(`${event} does not hide a failed status write`, async () => {
+      const f = await fixture();
+      expect((await f.run(event, "parent", f.child, { postFails: true })).status).not.toBe(0);
     });
 
-    test(`${event} replaces old success with error if tip revalidation fails`, () => {
-      const f = fixture();
+    test.concurrent(`${event} replaces old success with error if tip revalidation fails`, async () => {
+      const f = await fixture();
       expect(
-        f.run(event, "parent", f.child, { failRecheck: true }).statuses.map((s) => s.state),
+        (await f.run(event, "parent", f.child, { failRecheck: true })).statuses.map((s) => s.state),
       ).toEqual(["error"]);
     });
   }
 
-  test("master push checks PR 101 and skips forks", () => {
-    const f = fixture();
+  test.concurrent("master push checks PR 101 and skips forks", async () => {
+    const f = await fixture();
     const prs = Array.from({ length: 99 }, () => ({
       baseRefName: "master",
       headRefOid: f.child,
@@ -223,27 +233,30 @@ describeUnix("branch-freshness workflow shell", () => {
     prs.push({ baseRefName: "master", headRefOid: f.child, isCrossRepository: false });
     prs.push({ baseRefName: "parent", headRefOid: f.root, isCrossRepository: false });
     prs.push({ baseRefName: "master", headRefOid: f.root, isCrossRepository: true });
-    const result = f.run("push", "master", f.child, {}, prs);
+    const result = await f.run("push", "master", f.child, {}, prs);
     expect(result.status).toBe(0);
     expect(result.statuses).toHaveLength(2);
     expect(result.statuses.at(-1)?.state).toBe("failure");
   }, 60_000);
 
-  test.each(["list", "cap"])("master push fails explicitly at the scan boundary: %s", (failure) => {
-    const f = fixture();
-    const prs = Array.from({ length: 1000 }, () => ({
-      baseRefName: "master",
-      headRefOid: f.child,
-      isCrossRepository: false,
-    }));
-    const result = f.run(
-      "push",
-      "master",
-      f.child,
-      { fail: failure === "list" ? "list" : undefined },
-      prs,
-    );
-    expect(result.status).not.toBe(0);
-    expect(result.statuses).toEqual([]);
-  });
+  test.concurrent.each(["list", "cap"])(
+    "master push fails explicitly at the scan boundary: %s",
+    async (failure) => {
+      const f = await fixture();
+      const prs = Array.from({ length: 1000 }, () => ({
+        baseRefName: "master",
+        headRefOid: f.child,
+        isCrossRepository: false,
+      }));
+      const result = await f.run(
+        "push",
+        "master",
+        f.child,
+        { fail: failure === "list" ? "list" : undefined },
+        prs,
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.statuses).toEqual([]);
+    },
+  );
 });
