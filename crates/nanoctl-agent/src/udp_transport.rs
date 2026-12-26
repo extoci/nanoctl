@@ -4583,6 +4583,56 @@ mod tests {
     }
 
     #[test]
+    fn an_early_viewer_report_ends_packet_spreading_after_a_pause() {
+        // Read for five seconds, then scroll for one second at 60 fps on a clean
+        // link with a 6 ms round trip. Compare the regular report, up to a
+        // second later, with one that follows the first frame.
+        // At 40 Mbps a frame exceeds the 48 KB burst, so part of it stays spread.
+        let frame = Duration::from_micros(16_667);
+        for (mbps, saves_ms) in [(8, 5), (20, 5), (40, 3)] {
+            let kbps = mbps * 1_000;
+            let mut results = Vec::new();
+            for early in [false, true] {
+                let mut now = Instant::now();
+                let mut pacer = UdpPacer::new(now);
+                let mut spread = Vec::new();
+                for part in 0..2 {
+                    now += Duration::from_secs(5);
+                    let start = now;
+                    let report = if early {
+                        // One round trip and the viewer's 10 ms maintenance tick.
+                        start + Duration::from_millis(16)
+                    } else {
+                        start + Duration::from_secs(1)
+                    };
+                    let mut reported = false;
+                    spread.clear();
+                    for index in 0..60_u32 {
+                        now = now.max(start + frame * index);
+                        if !reported && now >= report {
+                            reported = true;
+                            pacer.note_link_stats(index.max(1), 0, 6, now);
+                        }
+                        // Scrolled text varies around the average frame size.
+                        let average = mbps as usize * 1_000_000 / 8 / 60;
+                        let bytes = average * (80 + (index as usize * 37) % 41) / 100;
+                        spread.push(simulate_frame(&mut pacer, bytes, kbps, false, &mut now));
+                    }
+                    assert_eq!(spread.len(), 60, "pause {part}");
+                }
+                spread.sort();
+                results.push((spread[30], spread[57]));
+            }
+            println!(
+                "simulated scroll after a pause at {mbps} Mbps: median/p95 send time {:?} -> {:?}",
+                results[0], results[1]
+            );
+            assert!(results[1].0 + Duration::from_millis(saves_ms) <= results[0].0);
+            assert!(results[1].1 <= results[0].1);
+        }
+    }
+
+    #[test]
     fn short_tail_wait_rechecks_credit_after_a_competing_repair() {
         let now = Instant::now();
         let mut pacer = UdpPacer::new(now);

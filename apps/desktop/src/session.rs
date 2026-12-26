@@ -2474,12 +2474,15 @@ async fn apply_video_action(
     }
 }
 
-// The startup report is sent once per session. Keep its counters until the
-// regular tick so the UI includes the full second, then subtract them from
-// the host report so each frame is reported to the host only once.
+// The first frames of a session are reported at once. So are the first clean
+// frames after a second without video: the host spreads packets out after a
+// pause until a report proves that the link still delivers them. Keep the
+// counters until the regular tick so the UI includes the full second, then
+// subtract them from the host report so each frame is reported only once.
 #[derive(Default)]
 struct SessionLinkStats {
     startup_reported: bool,
+    resuming: bool,
     startup_counts: (u32, u32),
 }
 
@@ -2487,6 +2490,11 @@ impl SessionLinkStats {
     fn startup_report(&mut self, video: &VideoReassembler) -> Option<(u32, u32)> {
         let counts = video.peek_link_stats();
         if self.startup_reported || counts.0 == 0 {
+            return None;
+        }
+        // One lost frame out of two looks like heavy loss. The regular report
+        // has the full second of evidence.
+        if self.resuming && counts.1 > 0 {
             return None;
         }
         self.startup_reported = true;
@@ -2497,7 +2505,12 @@ impl SessionLinkStats {
     fn regular_report(&mut self, video: &mut VideoReassembler) -> ((u32, u32), (u32, u32)) {
         let counts = video.take_link_stats();
         // A regular report can win the select before the maintenance tick.
-        self.startup_reported |= counts.0 > 0;
+        if counts.0 > 0 {
+            self.startup_reported = true;
+        } else if self.startup_reported {
+            self.startup_reported = false;
+            self.resuming = true;
+        }
         let sent = std::mem::take(&mut self.startup_counts);
         let report = (
             counts.0.saturating_sub(sent.0),
@@ -6947,6 +6960,32 @@ mod tests {
         }
         assert_eq!(host_total, (152, 4));
         assert_eq!(ui_total, host_total);
+    }
+
+    #[test]
+    fn video_after_a_pause_is_reported_at_once_unless_frames_were_lost() {
+        let t0 = Instant::now();
+        let mut video = VideoReassembler::new(false);
+        let mut stats = SessionLinkStats::default();
+        video.receive(&video_packet(1, true, b"key"), t0);
+        assert_eq!(stats.startup_report(&video), Some((1, 0)));
+        assert_eq!(stats.regular_report(&mut video), ((1, 0), (0, 0)));
+
+        for (first, lost) in [(2, false), (4, false), (7, true)] {
+            // Reading a page: a second without any video frame.
+            assert_eq!(stats.regular_report(&mut video), ((0, 0), (0, 0)));
+            assert_eq!(stats.startup_report(&video), None);
+            video.receive(&video_packet(first, true, b"scroll"), t0);
+            let early = stats.startup_report(&video);
+            assert_eq!(early, (!lost).then_some((1, 0)));
+            video.receive(&video_packet(first + 1, true, b"scroll"), t0);
+            assert_eq!(stats.startup_report(&video), None, "one early report");
+            // The regular report adds the rest, and loses nothing.
+            let (ui, host) = stats.regular_report(&mut video);
+            assert_eq!(ui, (2, u32::from(lost)));
+            let early = early.unwrap_or_default();
+            assert_eq!((host.0 + early.0, host.1 + early.1), ui);
+        }
     }
 
     #[test]
