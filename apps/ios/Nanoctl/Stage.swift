@@ -396,6 +396,7 @@ final class Stage: UIView {
             }
         }
         gestures.onCursor = { [weak self] _ in self?.placeCursor() }
+        gestures.takesFineScroll = { [weak self] in self?.desktop?.session.takesFineScroll == true }
         gestures.onContact = { [weak self] contacting in self?.setCursorContact(contacting) }
         gestures.onZoom = { [weak self] zoom in
             self?.video.transform = CGAffineTransform(translationX: zoom.offsetX, y: zoom.offsetY)

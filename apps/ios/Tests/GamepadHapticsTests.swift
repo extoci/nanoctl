@@ -399,7 +399,7 @@ final class DirectGamepadBridgeTests: XCTestCase {
         defer { udp.stop() }
         let slot = DirectUdpTransportSlot()
         slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
-        let bridge = DirectGamepadBridge(udpSlot: slot)
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { _, _ in })
         let controller = GCController.withExtendedGamepad()
         let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
         button.setValue(1)
@@ -425,8 +425,177 @@ final class DirectGamepadBridgeTests: XCTestCase {
             slot: 2, sensor: .gyro, timestampUs: 1_000_000, x: 1, y: 2, z: 3
         )))
         XCTAssertTrue(payloads.contains(motion))
-        XCTAssertEqual(bridge.handlePadChanged(now: 2), .fallbackToMain)
+        XCTAssertEqual(bridge.handlePadChanged(now: 2), .ignored)
         XCTAssertEqual(bridge.reserveMainSend(now: 2).send?.sparse, false)
+    }
+
+    @MainActor
+    func testRepeatReachesUdpWhileMainThreadIsBlocked() throws {
+        let packets = OSAllocatedUnfairLock(initialState: [Data]())
+        let received = DispatchSemaphore(value: 0)
+        let udp = try connectedTransport { data in
+            packets.withLock { $0.append(data) }
+            received.signal()
+        }
+        defer { udp.stop() }
+        let slot = DirectUdpTransportSlot()
+        slot.set(udp, gamepadAllowed: true)
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        bridge.setControllers([GCController.withExtendedGamepad(), nil, nil, nil])
+        bridge.setActive(true)
+        defer { bridge.setActive(false) }
+        // The baseline is only reserved, so the first packet must be the repeat.
+        let baseline = try XCTUnwrap(bridge.reserveMainSend().send)
+        XCTAssertEqual(received.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(packets.withLock { $0.first }, Data([12, baseline.sequence &+ 1, 1, 0]))
+    }
+
+    func testChangeAfterBaselineExpiresStaysOnUdpAndBaselineRefreshIsBounded() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true)
+        let controller = GCController.withExtendedGamepad()
+        let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { _, _ in })
+        bridge.setControllers([controller, nil, nil, nil])
+        bridge.setActive(true)
+        XCTAssertEqual(bridge.reserveMainSend(now: 0).send?.sparse, false)
+
+        // The main thread has not refreshed the baseline for ten seconds.
+        button.setValue(1)
+        XCTAssertEqual(bridge.handlePadChanged(now: 10), .directSentNeedsMainSync)
+        XCTAssertEqual(bridge.reserveMainSend(now: 10, force: true).send?.sparse, false)
+
+        // The main tick sees a change first. It goes over UDP, then the baseline follows.
+        button.setValue(0)
+        XCTAssertEqual(bridge.reserveMainSend(now: 12.1, force: true).send?.sparse, true)
+        XCTAssertEqual(bridge.reserveMainSend(now: 12.15, force: true).send?.sparse, false)
+
+        // Changes on every tick cannot postpone the baseline forever.
+        button.setValue(1)
+        XCTAssertEqual(bridge.reserveMainSend(now: 14.2, force: true).send?.sparse, true)
+        button.setValue(0)
+        XCTAssertEqual(bridge.reserveMainSend(now: 14.45, force: true).send?.sparse, false)
+
+        // A new host stream still needs a full report first.
+        bridge.resetAll()
+        button.setValue(1)
+        XCTAssertEqual(bridge.handlePadChanged(now: 14.5), .fallbackToMain)
+    }
+
+    func testRepeatsRunOffMainWithOneWakeAndStopWhenInactive() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true)
+        let controller = GCController.withExtendedGamepad()
+        let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
+        let delays = OSAllocatedUnfairLock(initialState: [TimeInterval]())
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { delay, _ in
+            delays.withLock { $0.append(delay) }
+        })
+        func sequencesUsed(_ body: () -> Void) -> Int {
+            let before = slot.reserveGamepadSequence()
+            body()
+            return Int(slot.reserveGamepadSequence() &- before) - 1
+        }
+        bridge.setControllers([controller, nil, nil, nil])
+        bridge.setActive(true)
+        _ = bridge.reserveMainSend(now: 100)
+        XCTAssertEqual(delays.withLock { $0.count }, 1)
+
+        // A later change moves the pending repeat instead of adding a wake.
+        button.setValue(1)
+        _ = bridge.handlePadChanged(now: 100.004)
+        XCTAssertEqual(delays.withLock { $0.count }, 1)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 1, now: 100.005) }, 0)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.004, accuracy: 0.000001)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 2, now: 100.0091) }, 1)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.0129, accuracy: 0.000001)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 3, now: 100.0221) }, 1)
+        XCTAssertEqual(delays.withLock { $0.count }, 3)
+
+        // A wake left over from an inactive or replaced session sends nothing
+        // and does not start a second chain.
+        button.setValue(0)
+        _ = bridge.handlePadChanged(now: 101)
+        bridge.setActive(false)
+        bridge.setActive(true)
+        _ = bridge.reserveMainSend(now: 101.001)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+        bridge.setActive(false)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 4, now: 101.02) }, 0)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+    }
+
+    func testAChangeBetweenRepeatsStillGetsItsFastRepeat() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true)
+        let controller = GCController.withExtendedGamepad()
+        let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
+        let delays = OSAllocatedUnfairLock(initialState: [TimeInterval]())
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { delay, _ in
+            delays.withLock { $0.append(delay) }
+        })
+        func sequencesUsed(_ body: () -> Void) -> Int {
+            let before = slot.reserveGamepadSequence()
+            body()
+            return Int(slot.reserveGamepadSequence() &- before) - 1
+        }
+        bridge.setControllers([controller, nil, nil, nil])
+        bridge.setActive(true)
+        _ = bridge.reserveMainSend(now: 100)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 1, now: 100.005) }, 1)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.013, accuracy: 0.000001)
+
+        // A second change lands while the 18 ms repeat of the first is scheduled.
+        button.setValue(1)
+        _ = bridge.handlePadChanged(now: 100.0051)
+        XCTAssertEqual(delays.withLock { $0.count }, 3)
+        XCTAssertEqual(try XCTUnwrap(delays.withLock { $0.last }), 0.005, accuracy: 0.000001)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 3, now: 100.0102) }, 1)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+        // The replaced wake neither sends nor starts a second chain.
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 2, now: 100.018) }, 0)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+        XCTAssertEqual(sequencesUsed { bridge.repeatWake(id: 4, now: 100.0232) }, 1)
+        XCTAssertEqual(delays.withLock { $0.count }, 4)
+    }
+
+    func testMotionPacerKeepsJitteredSamplesWithinTheRequestedRate() {
+        func sent(callbackHz: Double, jitter: Double, rateHz: UInt16 = 100) -> [Double] {
+            var pacer = MotionPacer()
+            pacer.setRate(rateHz)
+            return (0..<Int(callbackHz * 10)).compactMap { i in
+                let now = 50 + Double(i) / callbackHz + (i.isMultiple(of: 2) ? jitter : -jitter)
+                guard pacer.isDue(at: now) else { return nil }
+                pacer.sent(at: now)
+                return now
+            }
+        }
+        // Timing from the last send kept only half of the first two streams.
+        for (hz, jitter) in [(100.0, 0.0002), (101.0, 0.0), (250.0, 0.0003), (500.0, 0.0)] {
+            let times = sent(callbackHz: hz, jitter: jitter)
+            XCTAssertGreaterThanOrEqual(times.count, 985, "\(hz) Hz")
+            XCTAssertLessThanOrEqual(times.count, 1002, "\(hz) Hz")
+        }
+
+        // A stall earns one catch-up sample, not a burst.
+        var pacer = MotionPacer()
+        XCTAssertFalse(pacer.isDue(at: 0))
+        pacer.setRate(100)
+        pacer.sent(at: 0)
+        pacer.sent(at: 5)
+        XCTAssertTrue(pacer.isDue(at: 5.001))
+        pacer.sent(at: 5.001)
+        XCTAssertFalse(pacer.isDue(at: 5.002))
+        pacer.setRate(100)
+        XCTAssertFalse(pacer.isDue(at: 5.002))
+        pacer.setRate(0)
+        XCTAssertFalse(pacer.isDue(at: 9))
     }
 
     func testReplacedControllerWaitsForNewMotionRequest() throws {
@@ -512,7 +681,8 @@ final class DirectGamepadBridgeTests: XCTestCase {
 
         let controller = GCController.withExtendedGamepad()
         let pad = try XCTUnwrap(controller.extendedGamepad)
-        let bridge = DirectGamepadBridge(udpSlot: slot)
+        // A timed repeat would take a sequence between the sends checked below.
+        let bridge = DirectGamepadBridge(udpSlot: slot, scheduleRepeat: { _, _ in })
         bridge.setControllers([controller, nil, nil, nil])
         bridge.setActive(true)
 
@@ -529,13 +699,13 @@ final class DirectGamepadBridgeTests: XCTestCase {
             let directOutcome = bridge.queue.sync { bridge.handlePadChanged(now: t + 0.05) }
             XCTAssertTrue(directOutcome == .directSentNeedsMainSync || directOutcome == .directSentAlreadyPending)
 
-            let keepalive = bridge.reserveMainSend(now: t + 0.05, repeatAnchor: true)
+            let keepalive = bridge.reserveMainSend(now: t + 0.05, force: true)
             let keepSend = try XCTUnwrap(keepalive.send)
             // Keepalive must sample the released state (0), never the stale pressed state (0x1000),
             // and receive the strictly newer sequence number.
             XCTAssertEqual(keepSend.message.pads.first?[1], 0)
             XCTAssertEqual(keepSend.sequence, baseSend.sequence &+ 2)
-            XCTAssertEqual(bridge.drainMainNotification().lastSent?.pads.first?[1], 0)
+            XCTAssertEqual(bridge.drainMainNotification()?.pads.first?[1], 0)
         }
     }
 }

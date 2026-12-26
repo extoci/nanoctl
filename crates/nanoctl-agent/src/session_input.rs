@@ -211,7 +211,10 @@ impl PointerState {
         Some(report)
     }
 
-    #[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test)))]
+    #[cfg(all(
+        feature = "media",
+        any(target_os = "windows", target_os = "macos", test)
+    ))]
     fn is_empty(&self) -> bool {
         let Ok(pending) = self.pending.try_lock() else {
             return false;
@@ -954,6 +957,9 @@ fn spawn_gamepad_lane(
             let _runtime = runtime.enter();
             let mut timings = GamepadTimings::default();
             let (lock, condvar) = &*worker_shared;
+            // Set while the driver has refused a report. New input still goes
+            // straight through, because each slot keeps its own order.
+            let mut retry_at: Option<Instant> = None;
             loop {
                 let item = {
                     let mut mailbox = match lock.lock() {
@@ -966,18 +972,35 @@ fn spawn_gamepad_lane(
                             timings.flush(worker_gamepads.take_activity());
                             return;
                         }
-                        if let Some(next) = mailbox.pop_next() {
-                            break next;
+                        let wait = retry_at.map(|at| at.saturating_duration_since(Instant::now()));
+                        if wait.is_some_and(|wait| wait.is_zero()) {
+                            break None;
                         }
-                        mailbox = match condvar.wait(mailbox) {
-                            Ok(guard) => guard,
-                            Err(error) => error.into_inner(),
+                        if let Some(next) = mailbox.pop_next() {
+                            break Some(next);
+                        }
+                        mailbox = match wait {
+                            Some(wait) => match condvar.wait_timeout(mailbox, wait) {
+                                Ok((guard, _)) => guard,
+                                Err(error) => error.into_inner().0,
+                            },
+                            None => match condvar.wait(mailbox) {
+                                Ok(guard) => guard,
+                                Err(error) => error.into_inner(),
+                            },
                         };
                     }
                 };
                 if worker_revoked.load(Ordering::Acquire) {
+                    retry_at = None;
                     continue;
                 }
+                let next_retry = || Instant::now() + crate::gamepad::RETRY_INTERVAL;
+                let Some(item) = item else {
+                    worker_gamepads.retry_refused();
+                    retry_at = worker_gamepads.has_refused().then(next_retry);
+                    continue;
+                };
                 let started = Instant::now();
                 let byte_len = item.packet.as_slice().len();
                 let result = if let Some(snapshot) = item.snapshot {
@@ -991,6 +1014,10 @@ fn spawn_gamepad_lane(
                 if let Err(error) = result {
                     tracing::warn!(error = %error, "gamepad message rejected");
                 }
+                // Steady input must not keep moving the retry back.
+                retry_at = worker_gamepads
+                    .has_refused()
+                    .then(|| retry_at.unwrap_or_else(next_retry));
             }
         });
     let Ok(handle) = thread else {
@@ -3266,6 +3293,58 @@ mod tests {
 
     #[cfg(feature = "media")]
     #[tokio::test]
+    async fn gamepad_lane_retries_a_refused_press_without_another_report() {
+        let mut press = [0u8; 16];
+        press[0] = 2;
+        press[2] = 1;
+        press[4] = 0x10;
+        // A press expires after 5 ms by design. Streaming keeps timers fast
+        // enough, but a busy test machine can wake the worker later than that.
+        let mut retried = None;
+        for _ in 0..50 {
+            let pads = crate::gamepad::SharedGamepads::default();
+            let refuse = Arc::new(AtomicBool::new(true));
+            let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+            pads.install_test_driver(
+                0,
+                Arc::new(move |buttons| {
+                    let took = !refuse.swap(false, Ordering::AcqRel);
+                    if took {
+                        let _ = tx.send(buttons);
+                    }
+                    took
+                }),
+            );
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (sender, watcher) =
+                spawn_gamepad_lane(pads.clone(), shutdown_rx, Arc::new(AtomicBool::new(false)))
+                    .unwrap();
+            assert!(sender.push(&press, true).await);
+            let wait = std::time::Duration::from_millis(100);
+            if let Ok(delivered) = tokio::time::timeout(wait, reports.recv()).await {
+                assert_eq!(delivered, Some(0x1000));
+                retried = Some((pads, sender, shutdown_tx, watcher));
+                break;
+            }
+            let _ = shutdown_tx.send(true);
+            watcher.await.unwrap();
+        }
+        let (pads, sender, shutdown_tx, watcher) =
+            retried.expect("the refused press waited for another report");
+
+        // A pad that nobody reads must not block shutdown.
+        pads.install_test_driver(0, Arc::new(|_| false));
+        press[1] = 1;
+        assert!(sender.push(&press, true).await);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("a refused report blocked shutdown")
+            .unwrap();
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
     async fn gamepad_mailbox_preserves_sequence_progress_across_wrap() {
         let sender = GamepadSender::new();
         assert!(sender.push(&[2, 249, 0], true).await);
@@ -3557,8 +3636,7 @@ mod tests {
 
     #[cfg(feature = "media")]
     #[test]
-    fn fast_pointer_motion_dispatches_inline_and_respects_pending_motion_reliable_and_revocation()
-     {
+    fn fast_pointer_motion_dispatches_inline_and_respects_pending_motion_reliable_and_revocation() {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = events.clone();
         let input = Arc::new(std::sync::Mutex::new(

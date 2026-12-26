@@ -1864,6 +1864,7 @@ async fn connect_once_with_direct_udp(
                     // move packets FIRST before acquiring the shared WebSocket
                     // writer lock for reliable extended metadata or full-snapshot sync.
                     let mut send_full_ws = false;
+                    let mut sent_change = false;
                     if has_report {
                         let changed =
                             last_snapshot.is_empty() || last_snapshot[2..] != report_buf[2..];
@@ -1872,10 +1873,14 @@ async fn connect_once_with_direct_udp(
                             gamepad_sequence.store(sequence, Ordering::Relaxed);
                             let prev =
                                 (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
+                            let full_due = now >= schedule.next_full;
+                            // A state change that lands on the periodic full
+                            // refresh still goes out over UDP first. The full
+                            // report reuses its sequence as the new baseline.
                             let sparse = crate::gamepad::sparse_snapshot_for_update_into(
                                 prev,
                                 &report_buf,
-                                now >= schedule.next_full,
+                                full_due && !changed,
                                 &mut sparse_buf,
                             );
                             let sent = if sparse {
@@ -1891,7 +1896,8 @@ async fn connect_once_with_direct_udp(
                             } else {
                                 false
                             };
-                            if sent {
+                            sent_change = sent && changed;
+                            if sent && !full_due {
                                 schedule.record_sparse_sent(now, changed);
                                 std::mem::swap(&mut last_snapshot, &mut report_buf);
                             } else {
@@ -1934,6 +1940,10 @@ async fn connect_once_with_direct_udp(
                             break;
                         }
                         schedule.record_full_sent(now);
+                        if sent_change {
+                            // Its UDP copy can be lost while the WebSocket is stalled.
+                            schedule.record_sparse_sent(now, true);
+                        }
                         std::mem::swap(&mut last_snapshot, &mut report_buf);
                     } else if !has_report && !last_snapshot.is_empty() {
                         sequence = next_seq;

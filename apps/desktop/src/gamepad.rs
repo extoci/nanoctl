@@ -30,10 +30,45 @@ struct SlotRuntime {
     arrival: Option<ArrivalSignature>,
     touches: [Option<(u16, u16)>; 2],
     battery: Option<(u8, u8)>,
-    gyro_rate_hz: u16,
-    accel_rate_hz: u16,
-    last_gyro_sent: Option<Instant>,
-    last_accel_sent: Option<Instant>,
+    gyro: MotionPacer,
+    accel: MotionPacer,
+}
+
+/// Paces motion samples to the rate the host asked for, like the iOS client.
+///
+/// Due times advance by the interval instead of restarting at each send.
+/// Controller reports rarely land exactly on a deadline, so counting from the
+/// last send would turn a 100 Hz request into 83 Hz with 4 ms reports.
+#[derive(Default)]
+struct MotionPacer {
+    rate_hz: u16,
+    next_due: Option<Instant>,
+}
+
+impl MotionPacer {
+    /// A new rate starts at the next sample. Repeating the current rate, which
+    /// the host may do, keeps the schedule.
+    fn set_rate(&mut self, rate_hz: u16) {
+        if rate_hz != self.rate_hz {
+            self.next_due = None;
+        }
+        self.rate_hz = rate_hz;
+    }
+
+    /// Returns whether a sample is due at `now` and schedules the next one.
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.rate_hz == 0 {
+            return false;
+        }
+        let due = self.next_due.unwrap_or(now);
+        if now < due {
+            return false;
+        }
+        let interval = Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(self.rate_hz)));
+        // Never schedule in the past, so a gap is not followed by a burst.
+        self.next_due = Some((due + interval).max(now));
+        true
+    }
 }
 
 fn axis(v: f32) -> i16 {
@@ -80,13 +115,26 @@ impl SessionGamepads {
         motion_buf.clear();
         touch_move_buf.clear();
         reliable_buf.clear();
-        self.hub.with_controllers(|controllers| {
-            sync_slots(slots, runtimes, controllers);
+        let (slots_changed, has_report) = self.hub.with_controllers(|controllers| {
+            let slots_changed = sync_slots(slots, runtimes, controllers);
             let matched = match_slots(slots, controllers);
             drain_extended_reliable_into(&matched, runtimes, touch_move_buf, reliable_buf);
             drain_extended_motion_into(&matched, runtimes, now, timestamp_us, motion_buf);
-            encode_full_snapshot_into(&matched, sequence, report_buf)
-        })
+            let has_report = encode_full_snapshot_into(&matched, sequence, report_buf);
+            (slots_changed, has_report)
+        });
+        if slots_changed {
+            self.update_motion_wanted();
+        }
+        has_report
+    }
+
+    fn update_motion_wanted(&self) {
+        self.hub.set_motion_wanted(
+            self.runtimes
+                .iter()
+                .any(|runtime| runtime.gyro.rate_hz > 0 || runtime.accel.rate_hz > 0),
+        );
     }
 
     pub fn input_events(&self) -> async_channel::Receiver<()> {
@@ -102,21 +150,12 @@ impl SessionGamepads {
         {
             if let Some(runtime) = self.runtimes.get_mut(usize::from(*slot)) {
                 match *sensor {
-                    0 => {
-                        runtime.gyro_rate_hz = *rate_hz;
-                        if *rate_hz == 0 {
-                            runtime.last_gyro_sent = None;
-                        }
-                    }
-                    1 => {
-                        runtime.accel_rate_hz = *rate_hz;
-                        if *rate_hz == 0 {
-                            runtime.last_accel_sent = None;
-                        }
-                    }
+                    0 => runtime.gyro.set_rate(*rate_hz),
+                    1 => runtime.accel.set_rate(*rate_hz),
                     _ => {}
                 }
             }
+            self.update_motion_wanted();
             return;
         }
         let slot = match &feedback {
@@ -343,18 +382,8 @@ fn drain_extended_motion_into(
         }
         let slot_u8 = slot as u8;
         let runtime = &mut runtimes[slot];
-        let due = |rate_hz: u16, last: Option<Instant>| -> bool {
-            rate_hz > 0
-                && last.is_none_or(|prev| {
-                    now.duration_since(prev)
-                        >= Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate_hz)))
-                })
-        };
         let ts = timestamp_us.to_le_bytes();
-        if due(runtime.gyro_rate_hz, runtime.last_gyro_sent)
-            && pad.imu.gyro.iter().all(|v| v.is_finite())
-        {
-            runtime.last_gyro_sent = Some(now);
+        if pad.imu.gyro.iter().all(|v| v.is_finite()) && runtime.gyro.take_due(now) {
             let mut msg = [0u8; 19];
             msg[0] = GAMEPAD_MOTION_KIND;
             msg[1] = slot_u8;
@@ -365,10 +394,7 @@ fn drain_extended_motion_into(
             msg[15..19].copy_from_slice(&pad.imu.gyro[2].to_le_bytes());
             out.push(msg);
         }
-        if due(runtime.accel_rate_hz, runtime.last_accel_sent)
-            && pad.imu.accel.iter().all(|v| v.is_finite())
-        {
-            runtime.last_accel_sent = Some(now);
+        if pad.imu.accel.iter().all(|v| v.is_finite()) && runtime.accel.take_due(now) {
             let mut msg = [0u8; 19];
             msg[0] = GAMEPAD_MOTION_KIND;
             msg[1] = slot_u8;
@@ -383,17 +409,19 @@ fn drain_extended_motion_into(
 }
 
 /// Clears per-slot extended state whenever a slot's controller changes.
+/// Returns whether any slot changed.
 fn sync_slots(
     slots: &mut [Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
     controllers: &[ControllerState],
-) {
+) -> bool {
     let changed = update_slots(slots, controllers);
     for (slot, runtime) in runtimes.iter_mut().enumerate() {
         if changed & (1 << slot) != 0 {
             *runtime = SlotRuntime::default();
         }
     }
+    changed != 0
 }
 
 /// Returns a bitmask of slots whose controller changed.
@@ -864,6 +892,53 @@ mod tests {
     }
 
     #[test]
+    fn motion_samples_hold_the_requested_rate_between_report_boundaries() {
+        let sent_times = |report_ms: u64, total_ms: u64| {
+            let start = Instant::now();
+            let mut pacer = MotionPacer::default();
+            pacer.set_rate(100);
+            (0..total_ms)
+                .step_by(report_ms as usize)
+                .filter(|ms| pacer.take_due(start + Duration::from_millis(*ms)))
+                .collect::<Vec<_>>()
+        };
+        // 250 Hz reports cannot hit every 10 ms deadline, but the average holds.
+        assert_eq!(sent_times(4, 41), vec![0, 12, 20, 32, 40]);
+        assert_eq!(sent_times(4, 10_000).len(), 1_000);
+        assert_eq!(sent_times(1, 10_000).len(), 1_000);
+    }
+
+    #[test]
+    fn motion_pacer_restarts_on_rate_changes_and_does_not_burst_after_a_gap() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pacer = MotionPacer::default();
+        assert!(!pacer.take_due(at(0)));
+
+        // A faster rate must not wait out the old one-second deadline.
+        pacer.set_rate(1);
+        assert!(pacer.take_due(at(0)));
+        assert!(!pacer.take_due(at(5)));
+        pacer.set_rate(100);
+        assert!(pacer.take_due(at(5)));
+
+        // The host repeating its request keeps the schedule.
+        pacer.set_rate(100);
+        assert!(!pacer.take_due(at(9)));
+        assert!(pacer.take_due(at(15)));
+
+        // 40 samples were missed. At most one is made up.
+        let sent = (415..435).filter(|ms| pacer.take_due(at(*ms))).count();
+        assert_eq!(sent, 3);
+
+        // Stopping and restarting samples immediately.
+        pacer.set_rate(0);
+        assert!(!pacer.take_due(at(500)));
+        pacer.set_rate(100);
+        assert!(pacer.take_due(at(501)));
+    }
+
+    #[test]
     fn dualsense_sets_playstation_flags_and_emits_extended_arrival_touch_battery_and_motion() {
         let mut pad = preview_dualsense_state(
             0.0,
@@ -960,8 +1035,8 @@ mod tests {
             )
             .is_empty()
         );
-        runtimes[0].gyro_rate_hz = 100;
-        runtimes[0].accel_rate_hz = 100;
+        runtimes[0].gyro.set_rate(100);
+        runtimes[0].accel.set_rate(100);
         let motion = drain_extended_motion_for_slots(
             &slots,
             &mut runtimes,
@@ -1005,8 +1080,8 @@ mod tests {
             sync_slots(&mut slots, &mut runtimes, &controllers);
             // Warm up arrival/battery so steady-state mirrors 1000Hz gameplay with 1000Hz IMU.
             let _ = drain_extended_reliable_for_slots(&slots, &mut runtimes, &controllers);
-            runtimes[0].gyro_rate_hz = 1000;
-            runtimes[0].accel_rate_hz = 1000;
+            runtimes[0].gyro.set_rate(1000);
+            runtimes[0].accel.set_rate(1000);
 
             let mut report_buf = Vec::with_capacity(64);
             let mut sparse_buf = Vec::with_capacity(64);
