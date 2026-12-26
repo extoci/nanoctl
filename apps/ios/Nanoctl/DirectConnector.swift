@@ -3,11 +3,9 @@ import Foundation
 private let directLog = AppLogger(subsystem: "ai.nanoctl.viewer", category: "direct")
 
 /// Decides when to look for a direct path, and moves the session onto it only
-/// when it is faster than Tailscale. Runs only when the host has the
-/// `direct-connection` Lab on.
+/// when it is faster than Tailscale. Runs only when the host offers it.
 @MainActor
 final class DirectConnector {
-    static let lab = "direct-connection"
     /// Tailscale often starts on a relay and finds its own path within seconds.
     private static let firstDelay = 4.0
     private static let answerTimeout = 8.0

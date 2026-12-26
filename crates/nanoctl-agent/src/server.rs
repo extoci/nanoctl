@@ -445,6 +445,8 @@ impl ServerState {
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
         capabilities["route"] = json!(cfg!(feature = "udp"));
+        capabilities["directConnection"] =
+            json!(cfg!(feature = "udp") && self.config.features.direct_connection);
         // Lets a phone log say which experiments were on.
         capabilities["labs"] = json!(crate::labs::active());
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
@@ -1391,7 +1393,7 @@ async fn session(
                 #[cfg(feature = "udp")]
                 if message["type"] == "direct-start" {
                     if let Some(udp) = &mut udp_session
-                        && crate::labs::active().contains(crate::labs::DIRECT_CONNECTION)
+                        && state.config.features.direct_connection
                     {
                         let tailnet = state.tailnet.clone();
                         let viewer = udp.viewer_ip();
@@ -2629,6 +2631,7 @@ mod tests {
         assert_eq!(recording["type"], "recording");
         assert_eq!(recording["enabled"], false);
         assert_eq!(hello["host"]["capabilities"]["route"], true);
+        assert_eq!(hello["host"]["capabilities"]["directConnection"], true);
         for (body, status, reply) in [
             ("", "200", "epochMs"),
             ("{\"recording\":1,\"offset_ms\":-5}\n", "400", "not open"),

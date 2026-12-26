@@ -71,20 +71,9 @@ pub(crate) const CAPPED_FPS: &str = "capped-fps";
 #[cfg(feature = "media")]
 pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 
-#[cfg(feature = "udp")]
-pub(crate) const DIRECT_CONNECTION: &str = "direct-connection";
-
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
-    #[cfg(feature = "udp")]
-    Element {
-        id: DIRECT_CONNECTION,
-        title: "Connect directly when Tailscale uses a relay",
-        description: "Look for an encrypted direct path to the iPhone app, and return to Tailscale if it drops.",
-        tradeoff: "Asks Cloudflare, or Google as a fallback, for each device's public address. They see that address, never your screen or keys.",
-        conflicts: &[],
-    },
     #[cfg(all(windows, feature = "media"))]
     Element {
         id: GAMEPAD_FEEDBACK,
