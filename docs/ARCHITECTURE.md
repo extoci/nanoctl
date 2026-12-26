@@ -20,7 +20,7 @@ UDP inside Tailscale. Reliable controls use the WebSocket.
   evidence and measured egress, including retransmissions. Clean feedback lets
   the stream recover toward the configured ceiling.
 
-The optional [web viewer](PROTOCOL.md#web-viewer-prototype) uses WebTransport
+The optional [web viewer](PROTOCOL.md#web-viewer) uses WebTransport
 to reach the same UDP session. The host does not create WebRTC peers. Input remains gated
 by host configuration, platform capability, and the authenticated viewer's
 control permission. Teardown releases held input and disconnects virtual pads.

@@ -35,7 +35,7 @@ const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLengt
 
 function start(offers) {
   const events = new AbortController();
-  let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, feedback;
+  let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
   let host, repairs;
   let stopped = false,
     control = false,
@@ -159,7 +159,7 @@ function start(offers) {
             rtt = Math.round(lastPong - view(data).getFloat64(10));
           }
           if (data[0] === 0x50) video(data.subarray(10));
-          if (data[0] === 0x63) feedback?.(data.subarray(10));
+          if (data[0] === 0x63) pads?.feedback(data.subarray(10));
         }
       }
     } catch (error) {
@@ -362,9 +362,10 @@ function start(offers) {
     const reliable = (data) => {
       if (control && socket.readyState === WebSocket.OPEN) socket.send(data);
     };
-    if (host.capabilities.gamepad && navigator.getGamepads) {
-      feedback = enableControllers(
+    if (host.capabilities.gamepad && (navigator.getGamepads || navigator.hid)) {
+      pads = enableControllers(
         $("#controllers"),
+        $("#dualsense"),
         canvas,
         reliable,
         (data) => packet(0x20, data),
@@ -476,6 +477,8 @@ function start(offers) {
       } catch {
         decoderFailed();
       }
+    } else if (message.type === "udp-feedback" && pads) {
+      pads.configure(Uint8Array.from(atob(message.base64), (c) => c.charCodeAt(0)));
     } else if (message.type === "web-path") {
       openPath(message).catch(() => {
         if (!message.direct) stop("Could not start WebTransport.");

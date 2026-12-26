@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) struct Viewer {
+    pub bind_ip: IpAddr,
     pub peer: IpAddr,
     pub origin: HeaderValue,
 }
@@ -32,7 +33,7 @@ impl Viewer {
         tailnet: Arc<dyn Tailnet>,
         outgoing: mpsc::Sender<Value>,
     ) -> Result<()> {
-        let socket = UdpSocket::bind((target.ip(), 0))?;
+        let socket = UdpSocket::bind((self.bind_ip, 0))?;
         let local = socket.local_addr()?;
         let baseline = self.connect(socket, local, false, &outgoing).await?;
         // Never delay the first frame for route discovery. The baseline stays
@@ -93,7 +94,7 @@ impl Viewer {
         // Leave room for QUIC around a complete 1187-byte video datagram
         // inside Tailscale's 1280-byte MTU. Bound stale video under loss.
         transport
-            .initial_mtu(1250)
+            .initial_mtu(if address.is_ipv6() { 1232 } else { 1250 })
             .datagram_send_buffer_size(128 * 1024)
             .datagram_receive_buffer_size(Some(64 * 1024))
             .max_concurrent_bidi_streams(1u8.into())
@@ -193,6 +194,7 @@ mod tests {
         let address = socket.local_addr()?;
         let origin = HeaderValue::from_static("https://pc.example:7337");
         let viewer = Viewer {
+            bind_ip: address.ip(),
             peer: address.ip(),
             origin: origin.clone(),
         };

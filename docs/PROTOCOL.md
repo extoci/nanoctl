@@ -5,10 +5,10 @@ Every request and WebSocket upgrade is authorized through Tailscale whois.
 Types and validators live in `packages/protocol`. SDP and ICE signaling are not
 accepted. There is no RTP fallback.
 
-## Web viewer prototype
+## Web viewer
 
-Build the host with `cargo build --release --features media,web-viewer --manifest-path crates/nanoctl-agent/Cargo.toml`.
-Start it as usual. On another device on the tailnet, open the host's HTTPS
+Enable the [web viewer Lab](OPERATIONS.md#web-viewer) on the host.
+On another device on the tailnet, open the host's HTTPS
 address with `/viewer` appended. Select **Connect** to replace any active
 viewer. Use a browser with WebTransport certificate pinning and WebCodecs.
 
@@ -23,7 +23,16 @@ With control permission, you can use the keyboard, mouse and scroll wheel.
 If the host and browser support gamepads, select **Controllers** and press
 a button on each controller. The viewer forwards up to four standard-mapped
 controllers and plays rumble effects where supported. Switching away from
-the tab disconnects the virtual controllers until you return. Audio,
+the tab disconnects the virtual controllers until you return.
+
+Select **DualSense** for direct USB or Bluetooth access through WebHID.
+Choose a DualSense or DualSense Edge in the browser permission dialog.
+This mode replaces standard gamepad forwarding to avoid duplicate inputs.
+It adds touch, motion and battery reports. The viewer can apply lightbar
+and adaptive trigger feedback from the host. The current Windows driver
+emulates a DualShock 4 and does not generate adaptive trigger effects.
+
+Audio,
 clipboard and video forward error correction (FEC) are unavailable.
 
 The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=0&maxFps=60` on

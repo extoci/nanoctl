@@ -43,7 +43,7 @@ media = [
   "dep:winapi",
   "dep:x11rb",
   "dep:xkeysym",
-  "udp",
+  "web-viewer",
 ]
 udp = []
 web-viewer = ["udp", "dep:quinn", "dep:rcgen", "dep:time", "dep:web-transport-quinn"]

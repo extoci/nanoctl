@@ -74,9 +74,20 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 #[cfg(feature = "udp")]
 pub(crate) const DIRECT_CONNECTION: &str = "direct-connection";
 
+#[cfg(feature = "web-viewer")]
+pub(crate) const WEB_VIEWER: &str = "web-viewer";
+
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "web-viewer")]
+    Element {
+        id: WEB_VIEWER,
+        title: "Open the desktop in a browser",
+        description: "Open /viewer at the host HTTPS address on your tailnet. Use a browser with WebTransport and WebCodecs.",
+        tradeoff: "Connecting replaces the current session. No audio or clipboard. Direct connections require the separate direct-connection Lab.",
+        conflicts: &[],
+    },
     #[cfg(feature = "udp")]
     Element {
         id: DIRECT_CONNECTION,

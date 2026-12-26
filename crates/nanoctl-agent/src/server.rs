@@ -294,6 +294,8 @@ impl PeerCache {
 }
 
 pub struct ServerState {
+    #[cfg(feature = "web-viewer")]
+    web_viewer: bool,
     hosts: Mutex<PeerCache>,
     hosts_refresh: Mutex<()>,
     peer_probe_slots: Arc<Semaphore>,
@@ -328,6 +330,8 @@ impl ServerState {
         #[cfg(feature = "udp")]
         crate::codec::set_host_preference(config.quality.codec);
         Arc::new(Self {
+            #[cfg(feature = "web-viewer")]
+            web_viewer: crate::labs::active().contains(crate::labs::WEB_VIEWER),
             hosts: Mutex::new(PeerCache::default()),
             hosts_refresh: Mutex::new(()),
             peer_probe_slots: Arc::new(Semaphore::new(MAX_IP_PROBES)),
@@ -586,10 +590,15 @@ pub fn valid_origin(headers: &HeaderMap, tls: bool, serve: bool) -> bool {
 pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
     let router = Router::new();
     #[cfg(feature = "web-viewer")]
-    let router = router
-        .route("/viewer", get(viewer))
-        .route("/viewer.js", get(viewer))
-        .route("/controllers.js", get(viewer));
+    let router = if state.web_viewer && (tls || dev_user().is_some()) {
+        router
+            .route("/viewer", get(viewer))
+            .route("/viewer.js", get(viewer))
+            .route("/controllers.js", get(viewer))
+            .route("/dualsense.js", get(viewer))
+    } else {
+        router
+    };
     router
         .route("/v1/info", get(info))
         .route("/v1/debug", get(debug_report))
@@ -619,6 +628,7 @@ async fn viewer(
     }
     let script = match uri.path() {
         "/viewer.js" => Some(include_str!("web_viewer/viewer.js")),
+        "/dualsense.js" => Some(include_str!("web_viewer/dualsense.js")),
         "/controllers.js" => Some(include_str!("web_viewer/controllers.js")),
         _ => None,
     };
@@ -853,22 +863,43 @@ async fn connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let web = uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "web=1"));
+    #[cfg(feature = "web-viewer")]
+    let web_enabled = state.web_viewer;
+    #[cfg(not(feature = "web-viewer"))]
+    let web_enabled = false;
+    if web && !web_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let (identity, control) = match state.authenticate(peer, &headers, true, tls).await {
         Ok(result) => result,
         Err(error) => return forbidden(error),
     };
     #[cfg(feature = "web-viewer")]
-    let browser = if uri
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair == "web=1"))
-    {
+    let browser = if web {
         if !(tls || (peer.ip().is_loopback() && dev_user().is_some())) {
             return forbidden(anyhow::anyhow!("The web viewer requires HTTPS"));
         }
         let Some(origin) = headers.get(header::ORIGIN).cloned() else {
             return StatusCode::FORBIDDEN.into_response();
         };
+        // The native UDP session is IPv4. A browser may have reached the
+        // HTTPS listener over IPv6, so offer QUIC on the same address family.
+        let bind_ip = state
+            .node
+            .read()
+            .await
+            .ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4() == peer.is_ipv4() && tailnet::is_tailnet_ip(*ip));
+        let Some(bind_ip) = bind_ip.or_else(|| peer.ip().is_loopback().then_some(peer.ip())) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         Some(crate::web_viewer::Viewer {
+            bind_ip,
             peer: peer.ip(),
             origin,
         })
@@ -2539,6 +2570,59 @@ mod tests {
         let cached = state.hosts.lock().await;
         assert_eq!(cached.peers.as_ref().unwrap().1.len(), 1);
         assert_eq!(cached.peers.as_ref().unwrap().1[0].host_name, "peer-a");
+    }
+
+    #[cfg(feature = "web-viewer")]
+    #[tokio::test]
+    async fn viewer_lab_gates_assets_and_upgrade_before_starting_a_session() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for enabled in [false, true] {
+            let mut config = AgentConfig::default();
+            config.tailnet.serve_loopback = true;
+            let mut state = ServerState::new(
+                config,
+                Arc::new(crate::tailnet::FakeTailnet {
+                    node: Node::default(),
+                    identity: Identity::default(),
+                }),
+            );
+            assert!(!state.web_viewer);
+            Arc::get_mut(&mut state).unwrap().web_viewer = enabled;
+            state.node.write().await.owner = "owner@example.com".into();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = router(state.clone(), true);
+            let task = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            for (path, expected) in [
+                ("/viewer", 200),
+                ("/viewer.js", 200),
+                ("/controllers.js", 200),
+                ("/dualsense.js", 200),
+                ("/v1/connect?web=1", 400),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let request = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://{addr}\r\nTailscale-User-Login: owner@example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut status = String::new();
+                BufReader::new(stream).read_line(&mut status).await.unwrap();
+                let code = if enabled { expected } else { 404 };
+                assert!(
+                    status.starts_with(&format!("HTTP/1.1 {code} ")),
+                    "{path}: {status}"
+                );
+            }
+            assert!(state.active.lock().await.is_none());
+            task.abort();
+        }
     }
 
     #[cfg(feature = "udp")]

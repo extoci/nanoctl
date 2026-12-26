@@ -3,7 +3,7 @@
 Native remote desktop over Tailscale. Windows and macOS hosts stream video,
 audio, and input directly to native clients over UDP with AV1, HEVC, and H.264.
 No nanoctl account or relay service is required. The experimental
-[web viewer](docs/PROTOCOL.md#web-viewer-prototype) is available in custom builds.
+[web viewer](docs/OPERATIONS.md#web-viewer) is available in Labs and is off by default.
 
 If Tailscale can only reach your PC through its relay, the experimental
 `direct-connection` [Lab](docs/OPERATIONS.md#direct-connection) looks for a faster path.

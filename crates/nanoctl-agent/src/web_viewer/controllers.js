@@ -1,3 +1,5 @@
+import { DualSense, chooseDualSense } from "./dualsense.js";
+
 // Browser standard mapping to XInput. Triggers 6 and 7 have separate analog fields.
 const buttons = [
   0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8, 0x400,
@@ -96,16 +98,20 @@ export function controllers(reliable, datagram, extended, showCount) {
         i = slots.indexOf(null);
         if (i < 0) continue;
         const type = kind(pad.id);
-        const motor = pad.vibrationActuator;
+        const hid = pad instanceof DualSense ? pad : null;
+        const motor = hid ?? pad.vibrationActuator;
         const effects = motor?.effects ?? ["dual-rumble"];
-        const caps = motor?.playEffect
-          ? Number(effects.includes("dual-rumble")) | (effects.includes("trigger-rumble") ? 2 : 0)
-          : 0;
+        const caps = hid
+          ? 0xfd
+          : motor?.playEffect
+            ? Number(effects.includes("dual-rumble")) | (effects.includes("trigger-rumble") ? 2 : 0)
+            : 0;
         slots[i] = {
           index: pad.index,
           id: pad.id,
           playstation: type === 2 || type === 3,
           state: new Int32Array(8),
+          hid,
           motor,
           caps,
           feedback: [],
@@ -114,7 +120,8 @@ export function controllers(reliable, datagram, extended, showCount) {
         membership = true;
       }
       const slot = slots[i];
-      read(pad, fields, slot.playstation);
+      if (slot.hid) fields.set(slot.hid.fields);
+      else read(pad, fields, slot.playstation);
       for (let j = 0; j < fields.length; j++) {
         if (fields[j] !== slot.state[j]) {
           changed = true;
@@ -123,6 +130,7 @@ export function controllers(reliable, datagram, extended, showCount) {
         }
       }
     }
+    slots[0]?.hid?.extended(now, reliable, datagram);
     if (membership) showCount(slots.filter(Boolean).length);
     if (!membership && !slots.some(Boolean)) return false;
     if (changed || membership) {
@@ -166,6 +174,7 @@ export function controllers(reliable, datagram, extended, showCount) {
     const left = bytes.getUint16(8, true) / 65535;
     const right = bytes.getUint16(10, true) / 65535;
     const duration = left || right ? (tag === 1 && bytes.getUint16(12, true)) || 750 : 0;
+    if (slot.hid) return slot.hid.rumble(left, right, duration);
     const effect = tag === 1 ? "dual-rumble" : "trigger-rumble";
     const strength =
       tag === 1
@@ -174,21 +183,27 @@ export function controllers(reliable, datagram, extended, showCount) {
     vibrate(slot.motor, effect, { duration, ...strength });
   }
 
-  return { poll, detach, feedback };
+  function configure(data) {
+    if (data.length < 4 || data[0] !== 19 || data.length !== 4 + data[3]) return;
+    slots[data[2]]?.hid?.configure(data[1], data.subarray(4));
+  }
+  return { poll, detach, feedback, configure };
 }
 
 // No polling while disabled or out of focus. Browsers expose a newly attached
 // controller only after the user presses a button or moves a stick.
-export function enableControllers(button, canvas, reliable, datagram, extended, signal) {
+export function enableControllers(button, sony, canvas, reliable, datagram, extended, signal) {
   let timer,
-    enabled = false;
+    hid,
+    standard = false;
   const showCount = (count) => {
-    button.textContent = !enabled
+    button.textContent = !standard
       ? "Controllers"
       : count
         ? "Controllers · " + count
         : "Press a pad button";
-    button.setAttribute("aria-pressed", String(enabled));
+    button.setAttribute("aria-pressed", String(standard));
+    sony.setAttribute("aria-pressed", String(!!hid));
   };
   const pads = controllers(reliable, datagram, extended, showCount);
   function pause() {
@@ -197,36 +212,60 @@ export function enableControllers(button, canvas, reliable, datagram, extended, 
   }
   function update() {
     clearTimeout(timer);
-    if (!enabled || document.hidden || !document.hasFocus()) return pause();
+    if ((!standard && !hid) || document.hidden || !document.hasFocus()) return pause();
     let devices;
     try {
-      devices = navigator.getGamepads();
+      devices = hid ? [hid] : navigator.getGamepads();
     } catch {
       pause();
+      standard = false;
+      showCount(0);
       button.textContent = "Controllers blocked";
       button.disabled = true;
-      enabled = false;
-      button.setAttribute("aria-pressed", "false");
       return;
     }
     const active = pads.poll(devices, performance.now());
-    if (!active) {
+    if (standard && !active) {
       button.textContent = devices.some((pad) => pad?.connected)
         ? "Unsupported controller"
         : "Press a pad button";
     }
-    timer = setTimeout(update, active ? 4 : 250);
+    timer = setTimeout(update, active || hid ? 4 : 250);
   }
-  button.hidden = false;
-  button.disabled = false;
-  showCount(0);
-  button.addEventListener(
-    "click",
-    () => {
-      enabled = !enabled;
-      showCount(0);
+  // The same physical device can appear through both APIs. Use one at a time.
+  function select(generic, device) {
+    pause();
+    if (hid) hid.close();
+    hid = device;
+    standard = generic;
+    showCount(0);
+    if (!signal.aborted) {
       canvas.focus();
       update();
+    }
+  }
+  button.hidden = !navigator.getGamepads;
+  sony.hidden = !extended || !navigator.hid;
+  button.disabled = sony.disabled = false;
+  sony.textContent = "DualSense";
+  showCount(0);
+  button.addEventListener("click", () => select(!standard), { signal });
+  sony.addEventListener(
+    "click",
+    async () => {
+      if (hid) return select(false);
+      sony.disabled = true;
+      sony.textContent = "DualSense";
+      try {
+        const device = await chooseDualSense(signal, (pad) => {
+          if (hid === pad) select(false);
+        });
+        if (device && !signal.aborted) select(false, device);
+      } catch {
+        if (!signal.aborted) sony.textContent = "Retry DualSense";
+      } finally {
+        if (!signal.aborted) sony.disabled = false;
+      }
     },
     { signal },
   );
@@ -238,10 +277,10 @@ export function enableControllers(button, canvas, reliable, datagram, extended, 
   signal.addEventListener(
     "abort",
     () => {
-      pause();
-      button.hidden = true;
+      select(false);
+      button.hidden = sony.hidden = true;
     },
     { once: true },
   );
-  return pads.feedback;
+  return pads;
 }

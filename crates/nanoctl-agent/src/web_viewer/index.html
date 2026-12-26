@@ -109,7 +109,7 @@
       main:fullscreen {
         background: black;
       }
-      @media (max-width: 650px) {
+      @media (max-width: 800px) {
         header {
           gap: 8px;
           padding: 8px;
@@ -136,6 +136,9 @@
       <nav>
         <button id="controllers" aria-pressed="false" aria-label="Forward controllers" hidden>
           Controllers
+        </button>
+        <button id="dualsense" aria-pressed="false" title="Use a DualSense via WebHID" hidden>
+          DualSense
         </button>
         <button id="fullscreen" hidden>Full screen</button>
         <button id="disconnect" hidden>Disconnect</button>
