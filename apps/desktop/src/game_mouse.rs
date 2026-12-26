@@ -35,7 +35,8 @@ impl GameMouseSink for SessionSink {
         let Some(session) = &self.session else {
             return;
         };
-        // Without direct UDP, motion waits for the relay. Send it before the click.
+        // Without direct UDP, motion waits for the relay. Send what it has not
+        // taken yet before the click.
         let (dx, dy) = self.deltas.drain();
         for (dx, dy) in split_i16_deltas(dx, dy) {
             if let Some(bytes) = encode_pointer_relative_array(dx, dy) {
@@ -143,6 +144,23 @@ impl<S: GameMouseSink> GameMouse<S> {
                 after,
             });
         }
+    }
+
+    /// Buttons that may be down on the host once the input thread has stopped.
+    /// A waiting release was never sent, so its button still counts.
+    pub(crate) fn down_on_host(&self) -> [bool; 3] {
+        let state = self.state();
+        let mut down = state.held;
+        for next in &state.pending {
+            if let Event::Button {
+                button,
+                down: false,
+            } = next.event
+            {
+                down[usize::from(button)] = true;
+            }
+        }
+        down
     }
 
     /// UI thread: handled input up to `time`. `drained` means that no key or
@@ -329,6 +347,19 @@ mod tests {
         mouse.button(0, false, false);
         mouse.button(0, false, false);
         assert_eq!(log.take(), [button(0, true), button(0, false)]);
+    }
+
+    #[test]
+    fn unlocking_reports_buttons_the_host_still_has_down() {
+        let (mouse, _) = setup();
+        mouse.button(0, true, true);
+        mouse.button(1, true, true);
+        mouse.button(1, false, true);
+        mouse.button(2, true, true);
+        // This release waits for a key, so the host has not seen it.
+        mouse.ui_event_queued(100);
+        mouse.button(2, false, true);
+        assert_eq!(mouse.down_on_host(), [true, false, true]);
     }
 
     fn session(capacity: usize) -> (SessionHandle, async_channel::Receiver<Command>) {

@@ -142,7 +142,10 @@ impl Render for AppView {
         while let Ok(snapshot) = self.update_events.try_recv() {
             self.updates = snapshot;
         }
-        self.pointer_lock.ui_frame();
+        if self.pointer_lock.is_active() {
+            // GPUI may render before it hands over a key, so wait until after.
+            cx.on_next_frame(window, |this, _, _| this.pointer_lock.ui_frame());
+        }
         let active = window.is_window_active();
         if active && self.session.is_some() && self.pointer_lock.is_active() {
             self.flush_relative_mouse();
@@ -2842,7 +2845,10 @@ impl AppView {
             self.relative_mouse_relay = None;
         }
         if self.pointer_lock.is_active() {
-            self.pointer_lock.unlock();
+            // A reconnect keeps the host's buttons down, so their releases must
+            // still be sent from the UI.
+            let down = self.pointer_lock.unlock();
+            self.mouse_buttons.adopt(down);
             if self.session.is_some() {
                 self.status = "Connected".into();
             }
@@ -3847,6 +3853,12 @@ impl RemoteMouseButtons {
             .then(|| encode_pointer_button_relative_array(false, button))
     }
 
+    fn adopt(&mut self, down: [bool; 3]) {
+        for (held, down) in self.0.iter_mut().zip(down) {
+            *held |= down;
+        }
+    }
+
     fn clear(&mut self) {
         self.0 = [false; 3];
     }
@@ -4257,6 +4269,15 @@ mod input_tests {
         for button in 0..3 {
             assert_eq!(buttons.release_relative(button), None);
         }
+    }
+
+    #[test]
+    fn a_game_mouse_button_held_across_a_reconnect_is_still_released() {
+        let mut buttons = RemoteMouseButtons::default();
+        buttons.adopt([true, false, false]);
+        assert!(buttons.release(0, 0.5, 0.5).is_some());
+        assert_eq!(buttons.release(0, 0.5, 0.5), None);
+        assert_eq!(buttons.release(1, 0.5, 0.5), None);
     }
 
     #[test]

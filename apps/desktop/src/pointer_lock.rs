@@ -55,12 +55,19 @@ impl PointerLock {
         }
     }
 
-    pub fn unlock(&mut self) {
+    /// Returns the buttons that the capture left down on the host. The UI must
+    /// release those.
+    pub fn unlock(&mut self) -> [bool; 3] {
         self.active = false;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
+        if let Some(capture) = self.capture.take() {
+            return capture.finish();
+        }
+        #[cfg(target_os = "macos")]
         {
             self.capture = None;
         }
+        [false; 3]
     }
 
     /// Whether the capture sends mouse buttons itself. GPUI's copies must then
@@ -498,6 +505,12 @@ mod windows {
 
         pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
             self.deltas.clone()
+        }
+
+        /// Stops the input thread, then reports the buttons still down.
+        pub fn finish(mut self) -> [bool; 3] {
+            self.input.stop();
+            self.mouse.down_on_host()
         }
 
         pub fn ui_reached_click(&self, button: u8, down: bool) {
