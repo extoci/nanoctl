@@ -32,6 +32,10 @@ pub(crate) struct Refusals<T> {
     queued: VecDeque<T>,
     /// First refusal since the driver last took a report.
     since: Option<Instant>,
+    /// Neutral state for a pad whose viewer went quiet. No viewer repeat will
+    /// correct held buttons then, so this has no retry deadline. Any newer
+    /// state removes it.
+    neutral: Option<T>,
 }
 
 impl<T> Default for Refusals<T> {
@@ -39,6 +43,7 @@ impl<T> Default for Refusals<T> {
         Self {
             queued: VecDeque::new(),
             since: None,
+            neutral: None,
         }
     }
 }
@@ -53,6 +58,7 @@ impl<T: Copy> Refusals<T> {
         same_edges: impl FnOnce(&T, &T) -> bool,
         send: impl FnMut(T) -> Result<Delivery, E>,
     ) -> Result<(), E> {
+        self.neutral = None;
         self.expire(now);
         let full = self.queued.len() >= MAX_QUEUED;
         match self.queued.back_mut() {
@@ -103,12 +109,36 @@ impl<T: Copy> Refusals<T> {
         Ok(())
     }
 
+    /// Replace everything still waiting with the neutral state.
+    pub(crate) fn set_neutral(&mut self, neutral: T) {
+        self.clear();
+        self.neutral = Some(neutral);
+    }
+
+    pub(crate) fn retry_neutral<E>(
+        &mut self,
+        send: impl FnOnce(T) -> Result<Delivery, E>,
+    ) -> Result<(), E> {
+        if let Some(neutral) = self.neutral.take()
+            && send(neutral)? == Delivery::Refused
+        {
+            self.neutral = Some(neutral);
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
 
+    /// Whether nothing needs a fast retry. A neutral state does not.
     pub(crate) fn is_empty(&self) -> bool {
         self.queued.is_empty()
+    }
+
+    /// Whether any state still waits for a read, including a neutral one.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.queued.is_empty() || self.neutral.is_some()
     }
 
     /// Old states must not arrive late. The viewer's repeats take over.
@@ -254,6 +284,31 @@ mod tests {
         submit(&mut refusals, &mut driver, (1, 0), later);
         assert!(refusals.is_empty());
         assert_eq!(driver.taken, [(0, 0)]);
+    }
+
+    #[test]
+    fn neutral_waits_without_a_deadline_until_newer_input() {
+        let start = Instant::now();
+        let mut refusals = Refusals::default();
+        let mut driver = Driver::default();
+        submit(&mut refusals, &mut driver, (1, 0), start);
+        refusals.set_neutral((0, 0));
+        assert!(refusals.is_empty() && refusals.is_waiting());
+        for _ in 0..100 {
+            refusals.retry_neutral(|state| driver.send(state)).unwrap();
+        }
+        assert!(refusals.is_waiting());
+        driver.reads = 1;
+        refusals.retry_neutral(|state| driver.send(state)).unwrap();
+        assert_eq!(driver.taken, [(0, 0)]);
+        assert!(!refusals.is_waiting());
+
+        refusals.set_neutral((0, 0));
+        submit(&mut refusals, &mut driver, (2, 0), start);
+        driver.reads = 9;
+        refusals.retry(start, |state| driver.send(state)).unwrap();
+        refusals.retry_neutral(|state| driver.send(state)).unwrap();
+        assert_eq!(driver.taken, [(0, 0), (2, 0)]);
     }
 
     #[test]
