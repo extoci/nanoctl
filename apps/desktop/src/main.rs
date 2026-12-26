@@ -7,6 +7,7 @@
 
 mod audio;
 mod audio_startup;
+mod control_writer;
 mod controller_hub;
 mod controllers_view;
 #[cfg(target_os = "macos")]
