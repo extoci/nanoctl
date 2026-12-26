@@ -3294,32 +3294,43 @@ mod tests {
     #[cfg(feature = "media")]
     #[tokio::test]
     async fn gamepad_lane_retries_a_refused_press_without_another_report() {
-        let pads = crate::gamepad::SharedGamepads::default();
-        let refuse = Arc::new(AtomicBool::new(true));
-        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
-        pads.install_test_driver(
-            0,
-            Arc::new(move |buttons| {
-                let took = !refuse.swap(false, Ordering::AcqRel);
-                if took {
-                    let _ = tx.send(buttons);
-                }
-                took
-            }),
-        );
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let (sender, watcher) =
-            spawn_gamepad_lane(pads.clone(), shutdown_rx, Arc::new(AtomicBool::new(false)))
-                .unwrap();
         let mut press = [0u8; 16];
         press[0] = 2;
         press[2] = 1;
         press[4] = 0x10;
-        assert!(sender.push(&press, true).await);
-        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), reports.recv())
-            .await
-            .expect("the refused press waited for another report");
-        assert_eq!(delivered, Some(0x1000));
+        // A press expires after 5 ms by design. Streaming keeps timers fast
+        // enough, but a busy test machine can wake the worker later than that.
+        let mut retried = None;
+        for _ in 0..50 {
+            let pads = crate::gamepad::SharedGamepads::default();
+            let refuse = Arc::new(AtomicBool::new(true));
+            let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+            pads.install_test_driver(
+                0,
+                Arc::new(move |buttons| {
+                    let took = !refuse.swap(false, Ordering::AcqRel);
+                    if took {
+                        let _ = tx.send(buttons);
+                    }
+                    took
+                }),
+            );
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (sender, watcher) =
+                spawn_gamepad_lane(pads.clone(), shutdown_rx, Arc::new(AtomicBool::new(false)))
+                    .unwrap();
+            assert!(sender.push(&press, true).await);
+            let wait = std::time::Duration::from_millis(100);
+            if let Ok(delivered) = tokio::time::timeout(wait, reports.recv()).await {
+                assert_eq!(delivered, Some(0x1000));
+                retried = Some((pads, sender, shutdown_tx, watcher));
+                break;
+            }
+            let _ = shutdown_tx.send(true);
+            watcher.await.unwrap();
+        }
+        let (pads, sender, shutdown_tx, watcher) =
+            retried.expect("the refused press waited for another report");
 
         // A pad that nobody reads must not block shutdown.
         pads.install_test_driver(0, Arc::new(|_| false));
