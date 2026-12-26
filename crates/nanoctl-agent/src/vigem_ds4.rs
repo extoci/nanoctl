@@ -419,7 +419,9 @@ impl Ds4ExTarget {
         }
     }
 
-    pub(crate) fn maintain_reports(&mut self) {
+    /// Returns whether the driver took a report.
+    pub(crate) fn maintain_reports(&mut self) -> bool {
+        let mut taken = false;
         let motion_active = self.extended.gyro.is_some() || self.extended.accel.is_some();
         if motion_active
             && !self.extended_retry
@@ -430,6 +432,7 @@ impl Ds4ExTarget {
                 .is_none_or(|last| last.elapsed() >= std::time::Duration::from_millis(4));
             if due && self.update_ex(report).is_ok() {
                 self.last_motion_emit_at = Some(std::time::Instant::now());
+                taken = true;
             }
         }
         if self.extended_retry
@@ -437,7 +440,9 @@ impl Ds4ExTarget {
             && self.update_ex(report).is_ok()
         {
             self.extended_retry = false;
+            taken = true;
         }
+        taken
     }
 
     pub(crate) fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {

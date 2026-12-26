@@ -14,6 +14,8 @@ use crate::gamepad_wire::{
 #[path = "gamepad_refusals.rs"]
 mod refusals;
 #[cfg(feature = "media")]
+use refusals::Delivery;
+#[cfg(feature = "media")]
 pub(crate) use refusals::RETRY_INTERVAL;
 
 const MAX_PADS: usize = 4;
@@ -279,10 +281,16 @@ enum UpdateStatus {
 #[cfg(feature = "media")]
 trait GamepadBackend: Send {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus>;
-    fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<()> {
-        Ok(())
+    /// Returns whether the driver took a report for it.
+    fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<bool> {
+        Ok(false)
     }
-    fn maintain(&mut self) {}
+    /// Keep extended state for the next report without sending one now.
+    fn store_extended(&mut self, _state: &ExtendedPadState) {}
+    /// Returns whether the driver took a repeated report.
+    fn maintain(&mut self) -> bool {
+        false
+    }
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
         Vec::new()
     }
@@ -502,8 +510,7 @@ impl Gamepads {
                     &self.extended[slot],
                     self.feedback_ready.as_ref(),
                     &mut self.activity,
-                )?;
-                Ok(took(current, report))
+                )
             };
             let result: Result<()> =
                 self.refusals[slot].submit(report, now, PadReport::same_edges, send);
@@ -520,6 +527,46 @@ impl Gamepads {
     fn retry_refused(&mut self, now: Instant) {
         for slot in 0..MAX_PADS {
             self.retry_refused_slot(slot, now);
+        }
+    }
+
+    /// Targets repeat their last accepted buttons here. A slot that still has
+    /// a refused report skips that, so old buttons cannot take its read.
+    /// Neutral reports have no retry deadline, so they wait for this tick.
+    fn maintain(&mut self, now: Instant) {
+        self.retry_refused(now);
+        for slot in 0..MAX_PADS {
+            self.retry_neutral_slot(slot);
+        }
+        for (pad, refusals) in self.pads.iter_mut().zip(&mut self.refusals) {
+            if let Some(pad) = pad
+                && !refusals.is_waiting()
+                && pad.target.maintain()
+            {
+                refusals.note_read();
+            }
+        }
+    }
+
+    fn retry_neutral_slot(&mut self, slot: usize) {
+        let Some(pad) = &mut self.pads[slot] else {
+            return;
+        };
+        let result: Result<()> = self.refusals[slot].retry_neutral(|neutral| {
+            if pad.last == Some(neutral) {
+                return Ok(Delivery::Unchanged);
+            }
+            Ok(match pad.target.update(neutral)? {
+                UpdateStatus::Applied => {
+                    pad.last = Some(neutral);
+                    Delivery::Taken
+                }
+                UpdateStatus::Retry => Delivery::Refused,
+            })
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, slot, "gamepad neutral report failed");
+            self.pads[slot] = None;
         }
     }
 
@@ -544,8 +591,7 @@ impl Gamepads {
                 &self.extended[slot],
                 self.feedback_ready.as_ref(),
                 &mut self.activity,
-            )?;
-            Ok(took(current, report))
+            )
         });
         self.activity.unread = unread;
         if let Err(error) = result {
@@ -669,8 +715,14 @@ impl Gamepads {
         // Extended state repeats the last accepted buttons in its own driver
         // report. Refused buttons go first so it cannot take their read.
         self.retry_refused_slot(slot, Instant::now());
+        self.retry_neutral_slot(slot);
         if let Some(pad) = &mut self.pads[slot] {
-            pad.target.update_extended(&self.extended[slot])?;
+            if self.refusals[slot].is_waiting() {
+                // The refused report carries it.
+                pad.target.store_extended(&self.extended[slot]);
+            } else if pad.target.update_extended(&self.extended[slot])? {
+                self.refusals[slot].note_read();
+            }
         }
         Ok(())
     }
@@ -749,10 +801,10 @@ impl Gamepads {
     pub fn neutralize(&mut self) {
         self.last_snapshot = None;
         self.feedback_renewals = Default::default();
-        for (slot, current) in self.pads.iter_mut().enumerate() {
+        for slot in 0..MAX_PADS {
             // A refused press must not arrive after the neutral state.
             self.refusals[slot].clear();
-            if let Some(pad) = current {
+            if let Some(pad) = &mut self.pads[slot] {
                 self.pending_feedback.extend([
                     FeedbackMessage::Rumble {
                         slot: slot as u8,
@@ -769,13 +821,11 @@ impl Gamepads {
                 self.extended[slot].touches = [None, None];
                 self.extended[slot].gyro = None;
                 self.extended[slot].accel = None;
-                let _ = pad.target.update_extended(&self.extended[slot]);
-                let neutral = PadReport::neutral(pad.kind);
-                match pad.target.update(neutral) {
-                    Ok(UpdateStatus::Applied) => pad.last = Some(neutral),
-                    Ok(UpdateStatus::Retry) => {}
-                    Err(_) => *current = None,
-                }
+                // One report carries both. A separate one would repeat the old
+                // buttons and take the read that the neutral state needs.
+                pad.target.store_extended(&self.extended[slot]);
+                self.refusals[slot].set_neutral(PadReport::neutral(pad.kind));
+                self.retry_neutral_slot(slot);
             }
         }
     }
@@ -981,9 +1031,7 @@ impl SharedGamepads {
                 state.gamepads.neutralize_if_idle(timeout);
             }
             // A feedback wake must never submit extra controller reports.
-            for pad in state.gamepads.pads.iter_mut().flatten() {
-                pad.target.maintain();
-            }
+            state.gamepads.maintain(Instant::now());
         }
         state.gamepads.take_feedback()
     }
@@ -1037,12 +1085,6 @@ impl SharedGamepads {
     }
 }
 
-/// Whether the driver has `report` after `apply`.
-#[cfg(feature = "media")]
-fn took(pad: &Option<Pad>, report: PadReport) -> bool {
-    pad.as_ref().and_then(|pad| pad.last) == Some(report)
-}
-
 #[cfg(feature = "media")]
 fn apply(
     current: &mut Option<Pad>,
@@ -1052,7 +1094,7 @@ fn apply(
     extended: &ExtendedPadState,
     feedback_ready: Option<&std::sync::Arc<tokio::sync::Notify>>,
     activity: &mut PadActivity,
-) -> Result<()> {
+) -> Result<Delivery> {
     if current.is_none() {
         *current = Some(Pad {
             kind,
@@ -1069,12 +1111,16 @@ fn apply(
                 UpdateStatus::Applied => {
                     activity.changed += 1;
                     pad.last = Some(report);
+                    return Ok(Delivery::Taken);
                 }
-                UpdateStatus::Retry => activity.unread += 1,
+                UpdateStatus::Retry => {
+                    activity.unread += 1;
+                    return Ok(Delivery::Refused);
+                }
             }
         }
     }
-    Ok(())
+    Ok(Delivery::Unchanged)
 }
 
 #[cfg(feature = "media")]
@@ -1319,12 +1365,15 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
         }
     }
 
-    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<bool> {
         if self.set_extended(state)
             && let Some(report) = self.last_report()
         {
             match self.update_ex(report) {
-                Ok(()) => self.mark_extended_retry(false),
+                Ok(()) => {
+                    self.mark_extended_retry(false);
+                    return Ok(true);
+                }
                 Err(ERROR_NO_MORE_ITEMS) => self.mark_extended_retry(true),
                 Err(error) => {
                     return Err(anyhow::anyhow!(
@@ -1333,11 +1382,19 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
-    fn maintain(&mut self) {
-        self.maintain_reports();
+    fn store_extended(&mut self, state: &ExtendedPadState) {
+        if self.set_extended(state) {
+            // The next accepted report clears this. Otherwise maintenance
+            // sends the change.
+            self.mark_extended_retry(true);
+        }
+    }
+
+    fn maintain(&mut self) -> bool {
+        self.maintain_reports()
     }
 
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -1396,10 +1453,14 @@ impl GamepadBackend for MockPad {
         Ok(UpdateStatus::Applied)
     }
 
-    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<bool> {
         use std::io::Write;
         writeln!(self.out, "{} extended {:?}", self.slot, state)?;
-        Ok(())
+        Ok(true)
+    }
+
+    fn store_extended(&mut self, state: &ExtendedPadState) {
+        let _ = self.update_extended(state);
     }
 
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -1694,8 +1755,9 @@ mod tests {
                     panic!("unexpected driver update")
                 }
 
-                fn maintain(&mut self) {
+                fn maintain(&mut self) -> bool {
                     *self.ticks.lock().unwrap() += 1;
+                    false
                 }
 
                 fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -2363,11 +2425,14 @@ mod tests {
                 Ok(UpdateStatus::Applied)
             }
 
-            fn update_extended(&mut self, _: &ExtendedPadState) -> Result<()> {
-                if let Some(last) = self.last {
-                    self.update(last)?;
-                }
-                Ok(())
+            fn update_extended(&mut self, _: &ExtendedPadState) -> Result<bool> {
+                Ok(self.maintain())
+            }
+
+            // Active motion makes the DualShock target repeat its last report.
+            fn maintain(&mut self) -> bool {
+                self.last
+                    .is_some_and(|last| self.update(last).unwrap() == UpdateStatus::Applied)
             }
         }
 
@@ -2486,6 +2551,161 @@ mod tests {
                 *reads.lock().unwrap() = [9; MAX_PADS];
                 shared.retry_refused();
                 assert!(taken.lock().unwrap().is_empty());
+            }
+        }
+
+        #[test]
+        fn unchanged_report_does_not_restart_retries_for_an_unread_pad() {
+            let (shared, reads, _) = read_limited_pads();
+            let now = Instant::now();
+            baseline(&shared, &reads, now);
+            // Nothing reads the pad. The press expires, and its release equals
+            // the last report the driver took, so it needs no driver call.
+            shared.update_at(sparse(1, 0, 0x1000), now).unwrap();
+            assert!(shared.has_refused());
+            let later = now + Duration::from_millis(20);
+            shared.update_at(sparse(2, 0, 0), later).unwrap();
+            assert!(!shared.has_refused());
+            shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
+            assert!(!shared.has_refused(), "the unread pad retried again");
+        }
+
+        #[test]
+        fn accepted_motion_restores_fast_retries() {
+            for maintenance in [false, true] {
+                let (shared, reads, _) = read_limited_pads();
+                let start = Instant::now();
+                baseline(&shared, &reads, start);
+                shared
+                    .update_extended(InputMessage::Arrival {
+                        slot: 0,
+                        controller_kind: ControllerKind::DualShock4,
+                        emulation: EmulationMode::Auto,
+                        capabilities: CAPABILITY_GYRO,
+                    })
+                    .unwrap();
+                // A press expires unread, and its release needs no driver call.
+                shared.update_at(sparse(1, 0, 0x1000), start).unwrap();
+                let later = start + Duration::from_millis(20);
+                shared.update_at(sparse(2, 0, 0), later).unwrap();
+                // Then the game reads the pad again, but motion takes the read.
+                reads.lock().unwrap()[0] = 1;
+                if maintenance {
+                    shared.try_feedback(TICK);
+                } else {
+                    shared
+                        .update_extended(InputMessage::Motion {
+                            slot: 0,
+                            sensor: crate::gamepad_wire::SensorKind::Gyro,
+                            timestamp_us: 1,
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        })
+                        .unwrap();
+                }
+                assert_eq!(reads.lock().unwrap()[0], 0);
+                shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
+                assert!(shared.has_refused(), "maintenance={maintenance}");
+            }
+        }
+
+        const TICK: Option<Duration> = Some(Duration::from_millis(750));
+
+        #[test]
+        fn maintenance_leaves_the_next_read_to_a_refused_press() {
+            let (shared, reads, taken) = read_limited_pads();
+            // Test delays cannot end the retries.
+            let now = Instant::now() + Duration::from_secs(60);
+            baseline(&shared, &reads, now);
+            taken.lock().unwrap().clear();
+            shared.update_at(sparse(1, 0, 0x1000), now).unwrap();
+            reads.lock().unwrap()[0] = 1;
+            shared.try_feedback(TICK);
+            assert_eq!(*taken.lock().unwrap(), [(0, 0x1000)]);
+            assert!(!shared.has_refused());
+            // With nothing refused, the target can repeat its report again.
+            reads.lock().unwrap()[0] = 1;
+            shared.try_feedback(TICK);
+            assert_eq!(*taken.lock().unwrap(), [(0, 0x1000), (0, 0x1000)]);
+        }
+
+        fn held_press() -> ReadLimited {
+            let (shared, reads, taken) = read_limited_pads();
+            let now = Instant::now();
+            baseline(&shared, &reads, now);
+            reads.lock().unwrap()[0] = 1;
+            shared.update_at(sparse(1, 0, 0x1000), now).unwrap();
+            assert_eq!(taken.lock().unwrap().last(), Some(&(0, 0x1000)));
+            taken.lock().unwrap().clear();
+            (shared, reads, taken)
+        }
+
+        #[test]
+        fn neutralize_does_not_spend_a_read_on_the_old_buttons() {
+            let (shared, reads, taken) = held_press();
+            reads.lock().unwrap()[0] = 1;
+            shared.state.lock().unwrap().gamepads.neutralize();
+            assert_eq!(*taken.lock().unwrap(), [(0, 0)]);
+        }
+
+        #[test]
+        fn refused_neutral_is_sent_when_the_pad_is_read_again() {
+            let (shared, reads, taken) = held_press();
+            shared.state.lock().unwrap().gamepads.neutralize();
+            shared.try_feedback(TICK);
+            // Longer than the retry window of a refused press.
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(taken.lock().unwrap().is_empty());
+            reads.lock().unwrap()[0] = 1;
+            shared.try_feedback(TICK);
+            assert_eq!(*taken.lock().unwrap(), [(0, 0)]);
+        }
+
+        #[test]
+        fn refused_neutral_precedes_extended_state() {
+            let (shared, reads, taken) = held_press();
+            shared
+                .update_extended(InputMessage::Arrival {
+                    slot: 0,
+                    controller_kind: ControllerKind::DualShock4,
+                    emulation: EmulationMode::Auto,
+                    capabilities: CAPABILITY_GYRO,
+                })
+                .unwrap();
+            shared.state.lock().unwrap().gamepads.neutralize();
+            reads.lock().unwrap()[0] = 1;
+            shared
+                .update_extended(InputMessage::Motion {
+                    slot: 0,
+                    sensor: crate::gamepad_wire::SensorKind::Gyro,
+                    timestamp_us: 1,
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                })
+                .unwrap();
+            assert_eq!(*taken.lock().unwrap(), [(0, 0)]);
+        }
+
+        #[test]
+        fn refused_neutral_never_replaces_newer_input() {
+            // The newer state is either new to the driver or what it already has.
+            for buttons in [0x2000, 0x1000] {
+                for accepted in [true, false] {
+                    let (shared, reads, taken) = held_press();
+                    shared.state.lock().unwrap().gamepads.neutralize();
+                    reads.lock().unwrap()[0] = usize::from(accepted);
+                    shared
+                        .update_at(sparse(2, 0, buttons), Instant::now())
+                        .unwrap();
+                    reads.lock().unwrap()[0] = 9;
+                    std::thread::sleep(Duration::from_millis(10));
+                    for _ in 0..3 {
+                        shared.try_feedback(TICK);
+                    }
+                    assert!(taken.lock().unwrap().iter().all(|(_, taken)| *taken != 0));
+                }
             }
         }
 
