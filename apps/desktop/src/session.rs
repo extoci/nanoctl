@@ -1,5 +1,6 @@
 use crate::audio::AudioPlayer;
 use crate::audio_startup::AudioStartup;
+use crate::control_writer::ControlWriter;
 #[cfg(all(test, target_os = "macos"))]
 use crate::decoder::ParameterSets;
 use crate::decoder::{Codec, Decoder, SendFrame};
@@ -20,7 +21,7 @@ use std::{
 };
 use tokio::{
     net::{TcpStream, UdpSocket},
-    sync::{Mutex, watch},
+    sync::watch,
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
@@ -831,6 +832,11 @@ fn is_sequenced_critical_input(bytes: &[u8], sequenced_wheel_input: bool) -> boo
         && !is_repeat_key_input(bytes)
 }
 
+/// Hosts reject WebSocket messages and clipboard text of this size or more.
+const HOST_MESSAGE_LIMIT: usize = 64 * 1024;
+
+/// How long a disconnect waits for the host to confirm an unread paste.
+const PASTE_CLOSE_TIMEOUT: Duration = Duration::from_millis(150);
 const GAMEPAD_REPEAT_RETRY: Duration = Duration::from_millis(5);
 const GAMEPAD_FINAL_RETRY: Duration = Duration::from_millis(16);
 const GAMEPAD_ACTIVE_REFRESH: Duration = Duration::from_millis(50);
@@ -867,6 +873,12 @@ impl GamepadRecoverySchedule {
                 .filter(|at| *at > now)
                 .unwrap_or(now + GAMEPAD_ACTIVE_REFRESH);
         }
+    }
+
+    /// A paste is in the way of the full report. Try again soon.
+    fn defer_full(&mut self, now: Instant) {
+        self.next_full = now + GAMEPAD_ACTIVE_REFRESH;
+        self.next_state = self.next_state.max(now + GAMEPAD_REPEAT_RETRY);
     }
 
     fn record_full_sent(&mut self, now: Instant) {
@@ -1479,8 +1491,7 @@ async fn connect_once_with_direct_udp(
     )
     .await?;
     trace.mark("websocket_connected");
-    let (write, mut read) = ws.split();
-    let write = Arc::new(Mutex::new(write));
+    let (mut write, mut read) = ws.split();
 
     // A resumed control socket already owns a media session. Older agents
     // close it on a second udp-start, so wait for their reply before fallback.
@@ -1488,8 +1499,6 @@ async fn connect_once_with_direct_udp(
         let start_msg =
             encode_udp_start_json(&offered, true, settings.max_fps, settings.max_bitrate_kbps);
         write
-            .lock()
-            .await
             .send(Message::Text(start_msg.into()))
             .await
             .context("Failed to start UDP session")?;
@@ -1588,8 +1597,6 @@ async fn connect_once_with_direct_udp(
             settings.max_bitrate_kbps,
         );
         write
-            .lock()
-            .await
             .send(Message::Text(start_msg.into()))
             .await
             .context("Failed to start UDP session")?;
@@ -1679,8 +1686,6 @@ async fn connect_once_with_direct_udp(
         let mut marker = vec![21];
         marker.extend_from_slice(&seq.to_le_bytes());
         write
-            .lock()
-            .await
             .send(encode_websocket_control(marker, binary_ws_input))
             .await
             .context("Failed to recover input after control resume")?;
@@ -1742,10 +1747,9 @@ async fn connect_once_with_direct_udp(
             }
             cmd = commands.recv() => {
                 if matches!(cmd, Ok(Command::Disconnect) | Err(_)) {
-                    let mut writer = write.lock().await;
-                    let _ = writer.send(Message::Text(encode_end_json().into())).await;
-                    let _ = writer.send(Message::Close(None)).await;
-                    let _ = writer.close().await;
+                    let _ = write.send(Message::Text(encode_end_json().into())).await;
+                    let _ = write.send(Message::Close(None)).await;
+                    let _ = write.close().await;
                     return Ok("Disconnected".into());
                 }
             }
@@ -1811,10 +1815,15 @@ async fn connect_once_with_direct_udp(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (feedback_tx, feedback_rx) = async_channel::unbounded();
+    // The handshake is done, so one task writes from here on. Nothing else waits
+    // for the socket. Dropping the task with this function closes the connection.
+    let mut socket_writer = SessionTask(None);
+    let (control, writer_task, mut writer_failure) = ControlWriter::new(write);
+    socket_writer.0 = Some(tokio::spawn(writer_task));
     // Gamepad polling: full snapshots ride reliable WS `udp-control`, heartbeats ride UDP `Input`.
     *gamepad_task = {
         let socket_gp = socket.clone();
-        let write_gp = write.clone();
+        let control_gp = control.clone();
         let binary_ws_input_gp = binary_ws_input;
         let mut stop_gp = shutdown_rx.clone();
         let gamepad_sequence = resume.gamepad_sequence.clone();
@@ -1826,6 +1835,7 @@ async fn connect_once_with_direct_udp(
             let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
             let mut motion_buf: Vec<[u8; 19]> = Vec::with_capacity(8);
             let mut touch_move_buf: Vec<[u8; 8]> = Vec::with_capacity(4);
+            let mut late_touches = crate::gamepad::LateTouches::default();
             let mut reliable_buf: Vec<Vec<u8>> = Vec::with_capacity(8);
             let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
@@ -1861,19 +1871,19 @@ async fn connect_once_with_direct_udp(
                         &mut reliable_buf,
                     );
                     // Send latency-critical UDP gamepad, IMU motion, and touchpad
-                    // move packets FIRST before acquiring the shared WebSocket
-                    // writer lock for reliable extended metadata or full-snapshot sync.
+                    // move packets FIRST, before reliable extended metadata or
+                    // full-snapshot sync.
                     let mut send_full_ws = false;
-                    let mut sent_change = false;
+                    let mut sparse_sent = false;
+                    let mut changed = false;
+                    let pasting = control_gp.paste_in_flight(now);
                     if has_report {
-                        let changed =
-                            last_snapshot.is_empty() || last_snapshot[2..] != report_buf[2..];
+                        changed = last_snapshot.is_empty() || last_snapshot[2..] != report_buf[2..];
                         if changed || now >= schedule.next_deadline() {
-                            sequence = next_seq;
-                            gamepad_sequence.store(sequence, Ordering::Relaxed);
                             let prev =
                                 (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
-                            let full_due = now >= schedule.next_full;
+                            // During a paste, refreshes stay on UDP.
+                            let full_due = now >= schedule.next_full && !pasting;
                             // A state change that lands on the periodic full
                             // refresh still goes out over UDP first. The full
                             // report reuses its sequence as the new baseline.
@@ -1883,7 +1893,9 @@ async fn connect_once_with_direct_udp(
                                 full_due && !changed,
                                 &mut sparse_buf,
                             );
-                            let sent = if sparse {
+                            if sparse {
+                                sequence = next_seq;
+                                gamepad_sequence.store(sequence, Ordering::Relaxed);
                                 let mut pkt = [0u8; 80];
                                 let len = encode_udp_packet_into_slice(
                                     UdpPacketKind::Input,
@@ -1892,17 +1904,9 @@ async fn connect_once_with_direct_udp(
                                     &sparse_buf,
                                     &mut pkt,
                                 );
-                                send_udp_fast(&socket_gp, &pkt[..len]).await.is_ok()
-                            } else {
-                                false
-                            };
-                            sent_change = sent && changed;
-                            if sent && !full_due {
-                                schedule.record_sparse_sent(now, changed);
-                                std::mem::swap(&mut last_snapshot, &mut report_buf);
-                            } else {
-                                send_full_ws = true;
+                                sparse_sent = send_udp_fast(&socket_gp, &pkt[..len]).await.is_ok();
                             }
+                            send_full_ws = !sparse_sent || full_due;
                         }
                     }
                     for motion in &motion_buf {
@@ -1916,7 +1920,13 @@ async fn connect_once_with_direct_udp(
                         );
                         let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
                     }
+                    if !pasting {
+                        late_touches.clear();
+                    }
                     for touch_move in &touch_move_buf {
+                        if late_touches.skips_move(touch_move) {
+                            continue;
+                        }
                         let mut pkt = [0u8; 32];
                         let len = encode_udp_packet_into_slice(
                             UdpPacketKind::Input,
@@ -1928,33 +1938,49 @@ async fn connect_once_with_direct_udp(
                         let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
                     }
                     for extended in reliable_buf.drain(..) {
+                        late_touches.queued(&extended, pasting);
                         let message = encode_websocket_control(extended, binary_ws_input_gp);
-                        if write_gp.lock().await.send(message).await.is_err() {
-                            break;
-                        }
+                        control_gp.send(message).await;
                     }
+                    let mut full_sent = false;
                     if send_full_ws {
                         let message =
                             encode_websocket_control(report_buf.clone(), binary_ws_input_gp);
-                        if write_gp.lock().await.send(message).await.is_err() {
-                            break;
+                        if let Some(written) = control_gp.try_send_report(message, now) {
+                            sequence = next_seq;
+                            gamepad_sequence.store(sequence, Ordering::Relaxed);
+                            // Newer reports must not run ahead of this one.
+                            if written.await.is_err() {
+                                break;
+                            }
+                            full_sent = true;
                         }
+                    }
+                    if full_sent {
                         schedule.record_full_sent(now);
-                        if sent_change {
+                        if sparse_sent && changed {
                             // Its UDP copy can be lost while the WebSocket is stalled.
                             schedule.record_sparse_sent(now, true);
                         }
                         std::mem::swap(&mut last_snapshot, &mut report_buf);
+                    } else if sparse_sent {
+                        schedule.record_sparse_sent(now, changed);
+                        std::mem::swap(&mut last_snapshot, &mut report_buf);
                     } else if !has_report && !last_snapshot.is_empty() {
-                        sequence = next_seq;
-                        gamepad_sequence.store(sequence, Ordering::Relaxed);
-                        last_snapshot.clear();
-                        schedule = GamepadRecoverySchedule::new(now);
-                        let detach = [2u8, sequence, 0];
-                        let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
-                        if write_gp.lock().await.send(message).await.is_err() {
-                            break;
+                        let message =
+                            encode_websocket_control(vec![2, next_seq, 0], binary_ws_input_gp);
+                        if let Some(written) = control_gp.try_send_report(message, now) {
+                            sequence = next_seq;
+                            gamepad_sequence.store(sequence, Ordering::Relaxed);
+                            last_snapshot.clear();
+                            schedule = GamepadRecoverySchedule::new(now);
+                            if written.await.is_err() {
+                                break;
+                            }
                         }
+                    }
+                    if !full_sent && now >= schedule.next_deadline() && !last_snapshot.is_empty() {
+                        schedule.defer_full(now);
                     }
                 }
             }
@@ -2141,10 +2167,12 @@ async fn connect_once_with_direct_udp(
                     Some(Ok(Message::Close(_))) | None => {
                         break Err(anyhow!("Signaling socket closed"));
                     }
+                    Some(Ok(Message::Pong(payload))) => control.pong(&payload),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => break Err(e.into()),
                 }
             }
+            Ok(error) = &mut writer_failure => break Err(error.into()),
             cmd = commands.recv() => {
                 match cmd {
                     Ok(Command::Input(b)) => {
@@ -2194,7 +2222,9 @@ async fn connect_once_with_direct_udp(
                                     let _ = socket.try_send(pkt);
                                 }
                                 let message = encode_websocket_control(payload, binary_ws_input);
-                                let reliable = write.lock().await.send(message).await;
+                                if let Err(stalled) = control.try_send(message) {
+                                    break Err(stalled.into());
+                                }
                                 if let Some(pkt) = udp_copy {
                                     // Preserve the second copy and bounded retry waves.
                                     let _ = send_udp_fast(&socket, &pkt).await;
@@ -2202,9 +2232,6 @@ async fn connect_once_with_direct_udp(
                                         let waves = if video.lost > 0 { 4 } else { 1 };
                                         critical_input_retries.push_back((pkt, waves));
                                     }
-                                }
-                                if let Err(error) = reliable {
-                                    break Err(error.into());
                                 }
                             }
                         }
@@ -2246,7 +2273,9 @@ async fn connect_once_with_direct_udp(
                         // backup. Keep the asynchronous fallback on backpressure.
                         let sent = udp_copy.as_ref().is_some_and(|pkt| socket.try_send(pkt).is_ok());
                         let message = encode_websocket_control(payload, binary_ws_input);
-                        let reliable = write.lock().await.send(message).await;
+                        if let Err(stalled) = control.try_send(message) {
+                            break Err(stalled.into());
+                        }
                         if let Some(pkt) = udp_copy {
                             if !sent {
                                 let _ = send_udp_fast(&socket, &pkt).await;
@@ -2255,9 +2284,6 @@ async fn connect_once_with_direct_udp(
                                 let waves = if video.lost > 0 { 4 } else { 1 };
                                 critical_input_retries.push_back((pkt, waves));
                             }
-                        }
-                        if let Err(error) = reliable {
-                            break Err(error.into());
                         }
                     }
                     #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -2277,22 +2303,41 @@ async fn connect_once_with_direct_udp(
                     }
                     Ok(Command::ControlJson(s)) => {
                         let message = encode_websocket_control(s.into_bytes(), binary_ws_input);
-                        let _ = write.lock().await.send(message).await;
+                        if let Err(stalled) = control.try_send(message) {
+                            break Err(stalled.into());
+                        }
                     }
                     Ok(Command::ClipboardText(t)) => {
                         let msg = encode_clipboard_json(&t);
-                        let _ = write.lock().await.send(Message::Text(msg.into())).await;
+                        if msg.len() < HOST_MESSAGE_LIMIT {
+                            if let Err(stalled) = control.try_send_paste(Message::Text(msg.into())) {
+                                break Err(stalled.into());
+                            }
+                        } else {
+                            // The host closes the connection on a larger message.
+                            let _ = events.try_send(Event::Log(
+                                "Clipboard text is too large to send".into(),
+                            ));
+                        }
                     }
                     Ok(Command::AudioOutput(id)) => {
                         let msg = encode_select_audio_output_json(Some(&id));
-                        let _ = write.lock().await.send(Message::Text(msg.into())).await;
+                        if let Err(stalled) = control.try_send(Message::Text(msg.into())) {
+                            break Err(stalled.into());
+                        }
                     }
                     Ok(Command::Disconnect) | Err(_) => {
                         gamepad_task.stop().await;
-                        let mut writer = write.lock().await;
-                        let _ = writer.send(Message::Text(encode_end_json().into())).await;
-                        let _ = writer.send(Message::Close(None)).await;
-                        let _ = writer.close().await;
+                        let unread_pong = control.paste_in_flight(Instant::now());
+                        control.close(Message::Text(encode_end_json().into())).await;
+                        if unread_pong {
+                            // Closing a socket with unread data resets it, and the
+                            // host could then miss the end message.
+                            let _ = tokio::time::timeout(PASTE_CLOSE_TIMEOUT, async {
+                                while let Some(Ok(_)) = read.next().await {}
+                            })
+                            .await;
+                        }
                         break Ok("Disconnected".into());
                     }
                 }
@@ -5672,7 +5717,7 @@ mod tests {
         let started = Instant::now();
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let (write, mut read) = ws.split();
-        let write = Arc::new(Mutex::new(write));
+        let write = Arc::new(tokio::sync::Mutex::new(write));
         let start = Message::Text(encode_udp_start_json(&["h264"], false, None, None).into());
         if pipelined {
             write.lock().await.send(start.clone()).await.unwrap();
@@ -6662,6 +6707,119 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn oversized_paste_is_refused_and_a_large_one_keeps_later_input() {
+        const TOKEN: u64 = 0x5150;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                if decode_udp_packet(&buf[..len])
+                    .is_some_and(|(header, _)| header.kind == UdpPacketKind::Hello)
+                {
+                    let ack = encode_udp_packet(UdpPacketKind::HelloAck, 0, TOKEN, &[]);
+                    let _ = udp.send_to(&ack, peer).await;
+                }
+            }
+        });
+        let host = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // The limits every host uses.
+            let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(HOST_MESSAGE_LIMIT))
+                .max_frame_size(Some(HOST_MESSAGE_LIMIT));
+            let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(limits))
+                .await
+                .unwrap();
+            ws.send(Message::Text(test_host_hello(&["h264"]).into()))
+                .await
+                .unwrap();
+            let ready = serde_json::json!({"type":"udp-ready", "address":"127.0.0.1",
+                "port":udp_port, "token":format!("{TOKEN:016x}"), "codec":"h264", "audio":false});
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            let mut seen = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = value["type"].as_str().unwrap().to_owned();
+                        seen.push((kind, value["text"].as_str().map_or(0, str::len)));
+                    }
+                    Message::Binary(bytes) => seen.push(("binary".into(), bytes.len())),
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let (commands, commands_rx) = async_channel::bounded(16);
+        let refused = tokio::spawn(async move {
+            let mut refused = false;
+            while let Ok(AppEvent::Session { event, .. }) = events_rx.recv().await {
+                match event {
+                    Event::InputReady => {
+                        for command in [
+                            Command::ClipboardText("x".repeat(HOST_MESSAGE_LIMIT)),
+                            Command::ClipboardText("y".repeat(60_000)),
+                            Command::ControlJson("{}".into()),
+                            Command::Disconnect,
+                        ] {
+                            commands.send(command).await.unwrap();
+                        }
+                    }
+                    Event::Log(text) => refused |= text.contains("too large"),
+                    _ => {}
+                }
+            }
+            refused
+        });
+        let mut gamepad_task = SessionTask(None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_once(
+                &endpoint,
+                &events,
+                &HostSettings {
+                    codec: None,
+                    max_fps: None,
+                    max_bitrate_kbps: None,
+                    clipboard: None,
+                },
+                &commands_rx,
+                &mut gamepad_task,
+                &mut FailedCodecs::default(),
+                &mut ResumeState::default(),
+                1,
+                SIGNALING_STAGE_TIMEOUT,
+                UDP_HANDSHAKE_TIMEOUT,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "Disconnected");
+        drop(events);
+        assert!(refused.await.unwrap());
+        let mut seen = host.await.unwrap();
+        // The controller task may add its own messages on a machine with a pad.
+        seen.retain(|(kind, _)| kind != "udp-start");
+        let clipboard: Vec<_> = seen.iter().filter(|(kind, _)| kind == "clipboard").collect();
+        assert_eq!(clipboard, [&("clipboard".to_string(), 60_000)]);
+        assert!(seen.contains(&("binary".into(), 2)));
+        assert_eq!(seen.last().unwrap().0, "end");
+    }
+
     #[test]
     fn pointer_motion_uses_udp_but_button_transitions_use_reliable_control() {
         assert!(is_udp_input_kind(encode_pointer_move(0.5, 0.5)[0]));
@@ -6841,7 +6999,7 @@ mod tests {
         let (client, _unread_peer) = tokio::io::duplex(1);
         let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let (writer, _) = ws.split();
-        let writer = Arc::new(Mutex::new(writer));
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let task_writer = writer.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let stopped = Arc::new(AtomicBool::new(false));
