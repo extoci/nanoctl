@@ -54,6 +54,12 @@ x264 = ["media", "dep:pkg-config"]
 name = "nanoctl"
 path = "src/main.rs"
 
+# Without media this test is empty, but Cargo would still build and link a second copy of the agent
+# for it. Skipping the target makes `cargo test --features udp` compile the agent once.
+[[test]]
+name = "media_bench"
+required-features = ["media"]
+
 [dependencies]
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false, optional = true }
