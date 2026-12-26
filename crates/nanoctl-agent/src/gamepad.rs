@@ -281,12 +281,16 @@ enum UpdateStatus {
 #[cfg(feature = "media")]
 trait GamepadBackend: Send {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus>;
-    fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<()> {
-        Ok(())
+    /// Returns whether the driver took a report for it.
+    fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<bool> {
+        Ok(false)
     }
     /// Keep extended state for the next report without sending one now.
     fn store_extended(&mut self, _state: &ExtendedPadState) {}
-    fn maintain(&mut self) {}
+    /// Returns whether the driver took a repeated report.
+    fn maintain(&mut self) -> bool {
+        false
+    }
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
         Vec::new()
     }
@@ -534,11 +538,12 @@ impl Gamepads {
         for slot in 0..MAX_PADS {
             self.retry_neutral_slot(slot);
         }
-        for (pad, refusals) in self.pads.iter_mut().zip(&self.refusals) {
+        for (pad, refusals) in self.pads.iter_mut().zip(&mut self.refusals) {
             if let Some(pad) = pad
                 && !refusals.is_waiting()
+                && pad.target.maintain()
             {
-                pad.target.maintain();
+                refusals.note_read();
             }
         }
     }
@@ -715,8 +720,8 @@ impl Gamepads {
             if self.refusals[slot].is_waiting() {
                 // The refused report carries it.
                 pad.target.store_extended(&self.extended[slot]);
-            } else {
-                pad.target.update_extended(&self.extended[slot])?;
+            } else if pad.target.update_extended(&self.extended[slot])? {
+                self.refusals[slot].note_read();
             }
         }
         Ok(())
@@ -1360,12 +1365,15 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
         }
     }
 
-    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<bool> {
         if self.set_extended(state)
             && let Some(report) = self.last_report()
         {
             match self.update_ex(report) {
-                Ok(()) => self.mark_extended_retry(false),
+                Ok(()) => {
+                    self.mark_extended_retry(false);
+                    return Ok(true);
+                }
                 Err(ERROR_NO_MORE_ITEMS) => self.mark_extended_retry(true),
                 Err(error) => {
                     return Err(anyhow::anyhow!(
@@ -1374,7 +1382,7 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn store_extended(&mut self, state: &ExtendedPadState) {
@@ -1385,8 +1393,8 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
         }
     }
 
-    fn maintain(&mut self) {
-        self.maintain_reports();
+    fn maintain(&mut self) -> bool {
+        self.maintain_reports()
     }
 
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -1445,10 +1453,10 @@ impl GamepadBackend for MockPad {
         Ok(UpdateStatus::Applied)
     }
 
-    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<bool> {
         use std::io::Write;
         writeln!(self.out, "{} extended {:?}", self.slot, state)?;
-        Ok(())
+        Ok(true)
     }
 
     fn store_extended(&mut self, state: &ExtendedPadState) {
@@ -1747,8 +1755,9 @@ mod tests {
                     panic!("unexpected driver update")
                 }
 
-                fn maintain(&mut self) {
+                fn maintain(&mut self) -> bool {
                     *self.ticks.lock().unwrap() += 1;
+                    false
                 }
 
                 fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -2416,18 +2425,14 @@ mod tests {
                 Ok(UpdateStatus::Applied)
             }
 
-            fn update_extended(&mut self, _: &ExtendedPadState) -> Result<()> {
-                if let Some(last) = self.last {
-                    self.update(last)?;
-                }
-                Ok(())
+            fn update_extended(&mut self, _: &ExtendedPadState) -> Result<bool> {
+                Ok(self.maintain())
             }
 
             // Active motion makes the DualShock target repeat its last report.
-            fn maintain(&mut self) {
-                if let Some(last) = self.last {
-                    let _ = self.update(last);
-                }
+            fn maintain(&mut self) -> bool {
+                self.last
+                    .is_some_and(|last| self.update(last).unwrap() == UpdateStatus::Applied)
             }
         }
 
@@ -2563,6 +2568,46 @@ mod tests {
             assert!(!shared.has_refused());
             shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
             assert!(!shared.has_refused(), "the unread pad retried again");
+        }
+
+        #[test]
+        fn accepted_motion_restores_fast_retries() {
+            for maintenance in [false, true] {
+                let (shared, reads, _) = read_limited_pads();
+                let start = Instant::now();
+                baseline(&shared, &reads, start);
+                shared
+                    .update_extended(InputMessage::Arrival {
+                        slot: 0,
+                        controller_kind: ControllerKind::DualShock4,
+                        emulation: EmulationMode::Auto,
+                        capabilities: CAPABILITY_GYRO,
+                    })
+                    .unwrap();
+                // A press expires unread, and its release needs no driver call.
+                shared.update_at(sparse(1, 0, 0x1000), start).unwrap();
+                let later = start + Duration::from_millis(20);
+                shared.update_at(sparse(2, 0, 0), later).unwrap();
+                // Then the game reads the pad again, but motion takes the read.
+                reads.lock().unwrap()[0] = 1;
+                if maintenance {
+                    shared.try_feedback(TICK);
+                } else {
+                    shared
+                        .update_extended(InputMessage::Motion {
+                            slot: 0,
+                            sensor: crate::gamepad_wire::SensorKind::Gyro,
+                            timestamp_us: 1,
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        })
+                        .unwrap();
+                }
+                assert_eq!(reads.lock().unwrap()[0], 0);
+                shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
+                assert!(shared.has_refused(), "maintenance={maintenance}");
+            }
         }
 
         const TICK: Option<Duration> = Some(Duration::from_millis(750));

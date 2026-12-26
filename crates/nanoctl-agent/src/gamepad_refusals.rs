@@ -127,6 +127,12 @@ impl<T: Copy> Refusals<T> {
         Ok(())
     }
 
+    /// The driver took a report that did not go through this queue, such as
+    /// motion. Someone reads the pad, so the next refusal is worth retrying.
+    pub(crate) fn note_read(&mut self) {
+        self.since = None;
+    }
+
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
