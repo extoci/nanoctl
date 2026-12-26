@@ -588,7 +588,8 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
     #[cfg(feature = "web-viewer")]
     let router = router
         .route("/viewer", get(viewer))
-        .route("/viewer.js", get(viewer));
+        .route("/viewer.js", get(viewer))
+        .route("/controllers.js", get(viewer));
     router
         .route("/v1/info", get(info))
         .route("/v1/debug", get(debug_report))
@@ -616,12 +617,13 @@ async fn viewer(
     if let Err(error) = state.authenticate(peer, &headers, false, tls).await {
         return forbidden(error);
     }
-    if uri.path() == "/viewer.js" {
-        return (
-            [(header::CONTENT_TYPE, "text/javascript")],
-            include_str!("web_viewer/viewer.js"),
-        )
-            .into_response();
+    let script = match uri.path() {
+        "/viewer.js" => Some(include_str!("web_viewer/viewer.js")),
+        "/controllers.js" => Some(include_str!("web_viewer/controllers.js")),
+        _ => None,
+    };
+    if let Some(script) = script {
+        return ([(header::CONTENT_TYPE, "text/javascript")], script).into_response();
     }
     // QUIC uses a different, ephemeral port for each authenticated path.
     let mut page = axum::response::Html(include_str!("web_viewer/index.html")).into_response();

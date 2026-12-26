@@ -10,12 +10,25 @@ accepted. There is no RTP fallback.
 Build the host with `cargo build --release --features media,web-viewer --manifest-path crates/nanoctl-agent/Cargo.toml`.
 Start it as usual. On another device on the tailnet, open the host's HTTPS
 address with `/viewer` appended. Select **Connect** to replace any active
-viewer. Use a browser with WebTransport certificate pinning and H.264 WebCodecs
-support. This prototype supports video, pointer, wheel and keyboard input.
-Audio, clipboard, controllers and video FEC are unavailable.
+viewer. Use a browser with WebTransport certificate pinning and WebCodecs.
 
-The page requests `web=1&udp=1&codecs=h264&audio=0&maxFps=60` on the existing
-WebSocket. After `hello.udp`, each `web-path` message supplies a one-use URL,
+**Auto** offers the codecs that both the host and browser support. The
+viewer prefers configurations that accept the hardware acceleration hint,
+then AV1, HEVC and H.264 in that order. The host can select its preferred
+codec from the offer. If decoding fails or the first frame takes more than
+10 seconds, Auto reconnects without that codec. Select a specific codec
+before connecting to disable fallback.
+
+With control permission, you can use the keyboard, mouse and scroll wheel.
+If the host and browser support gamepads, select **Controllers** and press
+a button on each controller. The viewer forwards up to four standard-mapped
+controllers and plays rumble effects where supported. Switching away from
+the tab disconnects the virtual controllers until you return. Audio,
+clipboard and video forward error correction (FEC) are unavailable.
+
+The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=0&maxFps=60` on
+the existing WebSocket, with the codec list adjusted as described above.
+After `hello.udp`, each `web-path` message supplies a one-use URL,
 the SHA-256 certificate hash as an array of bytes and a `direct` boolean.
 The host checks the page origin and the URL. The first path also requires
 the same source IP as the WebSocket. Use the host's own HTTPS listener.
