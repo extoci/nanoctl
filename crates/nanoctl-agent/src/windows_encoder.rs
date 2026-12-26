@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
-use crate::windows_encode_state::SurfacePool;
+use crate::windows_encode_state::{
+    EncoderEvent, OutputEvent, OutputPatience, SurfacePool, wait_for_encoder_output,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{E_NOTIMPL, S_OK, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Texture2D};
@@ -291,7 +293,9 @@ struct ActiveEncoder {
     height: u32,
     output_buffer_size: u32,
     provides_output_samples: bool,
-    needs_input: bool,
+    /// Frames the transform has asked for and not received yet.
+    input_requests: u32,
+    patience: OutputPatience,
     buffered_inputs: u8,
     pending_outputs: VecDeque<Vec<u8>>,
     input_samples: Vec<PooledMfSample>,
@@ -592,6 +596,28 @@ impl FrameEncoder for WindowsEncoder {
         })
     }
 
+    fn finish_buffered(&mut self) -> Result<Option<EncodedFrame>> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(None);
+        };
+        if active.buffered_inputs == 0 && active.pending_outputs.is_empty() {
+            return Ok(None);
+        }
+        let until = active.patience.resume(Instant::now());
+        let bytes = wait_for_output(active, until, until)?.filter(|bytes| !bytes.is_empty());
+        active
+            .patience
+            .received(bytes.is_some(), active.buffered_inputs > 0);
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        Ok(Some(EncodedFrame {
+            bytes: repair_output(active, bytes, self.codec)?,
+            width: active.width,
+            height: active.height,
+        }))
+    }
+
     fn last_frame_is_keyframe(&self) -> Option<bool> {
         self.active
             .as_ref()
@@ -629,6 +655,7 @@ impl WindowsEncoder {
             }
             self.force_keyframe = false;
         }
+        let started = Instant::now();
         let pixels = (width as usize)
             .checked_mul(height as usize)
             .context("NV12 frame dimensions overflow")?;
@@ -668,7 +695,7 @@ impl WindowsEncoder {
                 }
             },
         )?;
-        let bytes = submit_and_receive(active, &sample, self.codec)?;
+        let bytes = submit_and_receive(active, &sample, self.codec, started, self.max_fps)?;
         self.timestamp = self.timestamp.saturating_add(duration);
         Ok(EncodedFrame {
             bytes,
@@ -803,6 +830,7 @@ impl WindowsEncoder {
             self.force_keyframe = false;
         }
 
+        let started = Instant::now();
         let state = self
             .gpu
             .as_mut()
@@ -830,8 +858,10 @@ impl WindowsEncoder {
             // Drain output without submitting a CPU frame. Returning Some, even
             // for empty output, keeps the caller from replacing this transform.
             let active = self.active.as_mut().context("GPU encoder is unavailable")?;
+            let now = Instant::now();
+            let yield_at = active.patience.resume(now);
             let bytes =
-                receive_encoded_output(active, Instant::now() + MFT_FRAME_BUDGET, self.codec)?;
+                receive_encoded_output(active, yield_at, now + MFT_FRAME_BUDGET, self.codec)?;
             return Ok(Some(EncodedFrame {
                 bytes,
                 width,
@@ -853,7 +883,7 @@ impl WindowsEncoder {
             .active
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
-        let bytes = submit_and_receive(active, &sample, self.codec)?;
+        let bytes = submit_and_receive(active, &sample, self.codec, started, self.max_fps)?;
         Ok(Some(EncodedFrame {
             bytes,
             width,
@@ -1142,7 +1172,8 @@ impl WindowsEncoder {
             height,
             output_buffer_size,
             provides_output_samples,
-            needs_input: false,
+            input_requests: 0,
+            patience: OutputPatience::default(),
             buffered_inputs: 0,
             pending_outputs: VecDeque::new(),
             input_samples: Vec::with_capacity(MAX_POOLED_INPUT_SAMPLES),
@@ -1419,7 +1450,10 @@ fn submit_and_receive(
     active: &mut ActiveEncoder,
     sample: &IMFSample,
     codec: VideoCodec,
+    started: Instant,
+    max_fps: u16,
 ) -> Result<Vec<u8>> {
+    let interval = Duration::from_secs(1) / u32::from(max_fps.max(1));
     let deadline = Instant::now() + MFT_FRAME_BUDGET;
     wait_until_input_needed(active, deadline)?;
 
@@ -1431,18 +1465,33 @@ fn submit_and_receive(
             .ProcessInput(0, sample, 0)
             .context("Media Foundation rejected an NV12 frame")?;
     }
-    active.needs_input = false;
+    active.input_requests -= 1;
     active.buffered_inputs = active.buffered_inputs.saturating_add(1);
-    receive_encoded_output(active, deadline, codec)
+    let yield_at = active.patience.submitted(started, interval, Instant::now());
+    let bytes = receive_encoded_output(active, yield_at, deadline, codec)?;
+    active
+        .patience
+        .received(!bytes.is_empty(), active.buffered_inputs > 0);
+    Ok(bytes)
 }
 
 fn receive_encoded_output(
     active: &mut ActiveEncoder,
+    yield_at: Instant,
     deadline: Instant,
     codec: VideoCodec,
 ) -> Result<Vec<u8>> {
+    let bytes = wait_for_output(active, yield_at, deadline)?
+        .context("hardware MFT produced no output before the watchdog deadline")?;
+    repair_output(active, bytes, codec)
+}
+
+fn repair_output(
+    active: &mut ActiveEncoder,
+    mut bytes: Vec<u8>,
+    codec: VideoCodec,
+) -> Result<Vec<u8>> {
     active.last_frame_is_keyframe = None;
-    let mut bytes = wait_for_output(active, deadline)?;
     if bytes.is_empty() {
         return Ok(bytes);
     }
@@ -1544,13 +1593,13 @@ fn create_input_sample(
 }
 
 fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Result<()> {
-    if active.needs_input {
+    if active.input_requests > 0 {
         return Ok(());
     }
     while Instant::now() < deadline {
         match next_transform_event(active, deadline)? {
             Some(event_type) if event_type == METransformNeedInput.0 as u32 => {
-                active.needs_input = true;
+                active.input_requests += 1;
                 return Ok(());
             }
             Some(event_type) if event_type == METransformHaveOutput.0 as u32 => {
@@ -1564,30 +1613,47 @@ fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Res
     bail!("hardware MFT did not request input before the watchdog deadline")
 }
 
-fn wait_for_output(active: &mut ActiveEncoder, deadline: Instant) -> Result<Vec<u8>> {
+/// Returns the oldest finished frame, or an empty one when the transform can
+/// take more input and nothing finished by `yield_at`. `None` means that the
+/// transform did neither before `deadline`.
+fn wait_for_output(
+    active: &mut ActiveEncoder,
+    yield_at: Instant,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>> {
     if let Some(bytes) = active.pending_outputs.pop_front() {
-        return Ok(bytes);
+        return Ok(Some(bytes));
     }
-    while Instant::now() < deadline {
-        match next_transform_event(active, deadline)? {
-            Some(event_type) if event_type == METransformHaveOutput.0 as u32 => {
-                return pull_output(active);
+    let may_yield = active.buffered_inputs < MAX_BUFFERED_MFT_INPUTS;
+    let events = &active.events;
+    let waiter = &mut active.event_waiter;
+    let event = wait_for_encoder_output(
+        &mut active.input_requests,
+        may_yield,
+        yield_at,
+        deadline,
+        |until| -> Result<Option<EncoderEvent>> {
+            // A queued event can be returned even after the wait expires.
+            // Keep the watchdog effective if the driver keeps posting events.
+            if Instant::now() >= deadline {
+                return Ok(None);
             }
-            Some(event_type) if event_type == METransformNeedInput.0 as u32 => {
-                active.needs_input = true;
-                // Some vendor MFTs buffer a bounded number of input frames before
-                // emitting output even when low-latency mode is requested. Yield an
-                // empty frame so the caller can feed the next input instead of
-                // starving until the watchdog deadline.
-                if active.buffered_inputs < MAX_BUFFERED_MFT_INPUTS {
-                    return Ok(Vec::new());
+            Ok(waiter.next_event(events, until)?.map(|event| {
+                if event == METransformHaveOutput.0 as u32 {
+                    EncoderEvent::HaveOutput
+                } else if event == METransformNeedInput.0 as u32 {
+                    EncoderEvent::NeedInput
+                } else {
+                    EncoderEvent::Other
                 }
-            }
-            Some(_) => {}
-            None => break,
-        }
+            }))
+        },
+    )?;
+    match event {
+        OutputEvent::Ready => pull_output(active).map(Some),
+        OutputEvent::NotYet => Ok(Some(Vec::new())),
+        OutputEvent::TimedOut => Ok(None),
     }
-    bail!("hardware MFT produced no output before the watchdog deadline")
 }
 
 fn next_transform_event(active: &mut ActiveEncoder, deadline: Instant) -> Result<Option<u32>> {
