@@ -82,9 +82,10 @@ Enable the viewer on the host.
 ```sh
 nanoctl labs enable web-viewer
 nanoctl labs apply
+nanoctl url --wait
 ```
 
-Open `https://<host>.<tailnet>.ts.net:7337/viewer` in a browser with
+Open the printed HTTPS address in a browser with
 WebTransport and WebCodecs. Use the host’s own HTTPS listener. Select
 **Connect** to replace the current session. The usual tailnet permissions
 apply. The [viewer](PROTOCOL.md#web-viewer) supports video and input.

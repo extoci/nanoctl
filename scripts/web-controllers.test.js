@@ -1,3 +1,4 @@
+import vectors from "../packages/protocol/test/gamepad-extended-vectors.json";
 import { expect, test } from "bun:test";
 import { controllers } from "../crates/nanoctl-agent/src/web_viewer/controllers.js";
 import { DualSense } from "../crates/nanoctl-agent/src/web_viewer/dualsense.js";
@@ -99,5 +100,23 @@ test("WebHID relays raw DualSense inputs and resets both adaptive triggers on de
     if (bluetooth) expect(new DataView(reports[0][1].buffer).getUint32(73, true)).toBe(0xc1e0c100);
     expect(reports[1][1][start]).toBe(5);
     expect(reports[1][1][start + 11]).toBe(5);
+    input();
+    expect(poll([pad], 30)).toBe(false);
+    pad.resume();
+    expect(poll([pad], 40)).toBe(false);
+    input();
+    poll([pad], 50);
+    expect(reliable.slice(-4, -1)).toEqual(reliable.slice(0, 3));
+    configure(Uint8Array.of(19, 4, 0, 3, 1, 100, 0));
+    input();
+    poll([pad], 62);
+    expect(udp.at(-2).slice(0, 3)).toEqual([17, 0, 1]);
+    // Use the shared right-only fixture on our single WebHID slot.
+    const right = Buffer.from(vectors.feedback.adaptiveTriggers.hex, "hex");
+    right[2] = 0;
+    configure(right);
+    await pad.writing;
+    expect(reports.at(-1)[1][start - 10] & 12).toBe(4);
+    expect(Array.from(reports.at(-1)[1].subarray(start, start + 4))).toEqual([1, 16, 32, 48]);
   }
 });

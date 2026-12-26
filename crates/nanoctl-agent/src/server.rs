@@ -592,6 +592,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
     #[cfg(feature = "web-viewer")]
     let router = if state.web_viewer && (tls || dev_user().is_some()) {
         router
+            .route("/", get(viewer))
             .route("/viewer", get(viewer))
             .route("/viewer.js", get(viewer))
             .route("/controllers.js", get(viewer))
@@ -887,15 +888,19 @@ async fn connect(
         };
         // The native UDP session is IPv4. A browser may have reached the
         // HTTPS listener over IPv6, so offer QUIC on the same address family.
-        let bind_ip = state
-            .node
-            .read()
-            .await
-            .ips
-            .iter()
-            .copied()
-            .find(|ip| ip.is_ipv4() == peer.is_ipv4() && tailnet::is_tailnet_ip(*ip));
-        let Some(bind_ip) = bind_ip.or_else(|| peer.ip().is_loopback().then_some(peer.ip())) else {
+        let bind_ip = if peer.ip().is_loopback() {
+            Some(peer.ip())
+        } else {
+            state
+                .node
+                .read()
+                .await
+                .ips
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv4() == peer.is_ipv4() && tailnet::is_tailnet_ip(*ip))
+        };
+        let Some(bind_ip) = bind_ip else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         Some(crate::web_viewer::Viewer {
@@ -1156,7 +1161,10 @@ async fn session(
         prestart_connection = None;
     }
     #[cfg(feature = "web-viewer")]
-    let mut web_paths = tokio::task::JoinSet::new();
+    let browser_session = browser.is_some();
+    #[cfg(not(feature = "web-viewer"))]
+    let browser_session = false;
+    let mut web_paths = tokio::task::JoinSet::<()>::new();
     #[cfg(feature = "web-viewer")]
     if let Some(viewer) = browser {
         let Some(udp) = &udp_session else { return };
@@ -1164,21 +1172,21 @@ async fn session(
         let tailnet = state.tailnet.clone();
         let outgoing = outgoing.clone();
         web_paths.spawn(async move {
-            if let Err(error) = viewer.run(address, tailnet, outgoing.clone()).await {
+            if let Err(error) = viewer.run(address, tailnet, outgoing).await {
                 tracing::warn!(%error, "Browser transport stopped");
             }
-            let _ = outgoing.send(json!({"type":"web-closed"})).await;
         });
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let reason = loop {
-        #[cfg(feature = "web-viewer")]
-        if !web_paths.is_empty() && socket.is_none() {
-            break "disconnected".into();
-        }
         tokio::select! {
             _ = stop.changed() => { break stop.borrow().clone(); }
+            _ = web_paths.join_next(), if browser_session => { break "web-closed".into(); }
             Some(req) = resume_rx.recv() => {
+                if browser_session {
+                    let _ = req.reply.send(Err(req.socket));
+                    continue;
+                }
                 #[cfg(feature = "udp")]
                 let mut req = req;
                 #[cfg(feature = "udp")]
@@ -1350,6 +1358,7 @@ async fn session(
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                     _ => {
+                        if browser_session { break "disconnected".into(); }
                         #[cfg(feature = "udp")]
                         if udp_session.as_ref().is_some_and(|udp| !udp.connection_failed()) {
                             socket = None;
@@ -2601,6 +2610,7 @@ mod tests {
                 .unwrap();
             });
             for (path, expected) in [
+                ("/", 200),
                 ("/viewer", 200),
                 ("/viewer.js", 200),
                 ("/controllers.js", 200),

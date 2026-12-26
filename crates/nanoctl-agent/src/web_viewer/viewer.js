@@ -9,6 +9,19 @@ const fullscreen = $("#fullscreen");
 const disconnect = $("#disconnect");
 const stats = $("#stats");
 const codecChoice = $("#codec");
+// UDP v1 wire tags, including the version bits. See udp_transport::PacketKind.
+const wire = {
+  hello: 0x41,
+  helloAck: 0x42,
+  ping: 0x43,
+  pong: 0x44,
+  video: 0x50,
+  input: 0x60,
+  keyframe: 0x61,
+  stats: 0x62,
+  feedback: 0x63,
+  repair: 0x64,
+};
 const formats = {
   av1: ["av01.0.08M.08"],
   hevc: ["hev1.1.6.L123.B0", "hvc1.1.6.L123.B0"],
@@ -45,6 +58,7 @@ function start(offers) {
   let rtt = 0,
     lastPong = 0,
     lastFrame = 0,
+    lastReset = 0,
     acknowledged = false;
   const paths = new Set();
 
@@ -87,7 +101,7 @@ function start(offers) {
 
   function packet(kind, payload = new Uint8Array()) {
     const data = new Uint8Array(10 + payload.length);
-    data[0] = 0x40 | kind;
+    data[0] = kind;
     view(data).setBigUint64(2, token, true);
     data.set(payload, 10);
     send(active, data);
@@ -96,8 +110,9 @@ function start(offers) {
   function activate(path) {
     active = path;
     acknowledged = false;
-    lastPong = performance.now();
-    packet(1);
+    lastPong = lastFrame = performance.now();
+    packet(wire.hello);
+    if (!canvas.hidden) resetDecoder();
   }
 
   function failed(path) {
@@ -138,7 +153,6 @@ function start(offers) {
       } else {
         baseline = path;
         activate(path);
-        lastFrame = lastPong;
         timer = setInterval(tick, 250);
         repairs = setInterval(repair, 15);
       }
@@ -153,13 +167,13 @@ function start(offers) {
           data.length >= 10 &&
           view(data).getBigUint64(2, true) === token
         ) {
-          if (data[0] === 0x42) acknowledged = true;
-          if (data[0] === 0x44 && data.length === 18) {
+          if (data[0] === wire.helloAck) acknowledged = true;
+          if (data[0] === wire.pong && data.length === 18) {
             lastPong = performance.now();
             rtt = Math.round(lastPong - view(data).getFloat64(10));
           }
-          if (data[0] === 0x50) video(data.subarray(10));
-          if (data[0] === 0x63) pads?.feedback(data.subarray(10));
+          if (data[0] === wire.video) video(data.subarray(10));
+          if (data[0] === wire.feedback) pads?.feedback(data.subarray(10));
         }
       }
     } catch (error) {
@@ -188,17 +202,21 @@ function start(offers) {
       if (now - lastPong > 1250) failed(active);
       else if (ticks % 8 === 0) send(baseline, stamp);
     } else if (now - lastPong > 6000) return stop("The host stopped responding.");
-    if (!acknowledged) packet(1);
-    packet(3, stamp.subarray(1));
-    if (canvas.hidden && now - lastFrame > 10000)
-      return stop("The host did not send a picture.", true);
+    if (!acknowledged) packet(wire.hello);
+    packet(wire.ping, stamp.subarray(1));
+    // A responsive ping does not guarantee that video fits this path.
+    // Ask for a fresh reference first, including on an idle desktop.
+    const stalled = now - lastFrame;
+    if (stalled > 10000) return stop("Video stopped. Try another codec.", true);
+    if (!canvas.hidden && stalled > 4000 && active.direct) failed(active);
+    else if (!canvas.hidden && stalled > 2000 && lastReset <= lastFrame) resetDecoder();
     if (++ticks % 4 !== 0) return;
-    if (needKey && !pending.size) packet(0x21);
+    if (needKey && !pending.size) packet(wire.keyframe);
     const report = new Uint8Array(10);
     view(report).setUint32(0, received, true);
     view(report).setUint32(4, lost, true);
     view(report).setUint16(8, rtt, true);
-    packet(0x22, report);
+    packet(wire.stats, report);
     stats.textContent = [
       labels[selected],
       active.direct ? "Direct" : "Tailscale",
@@ -222,9 +240,20 @@ function start(offers) {
     next = null;
     needKey = true;
     if (performance.now() - lastRequest > 350) {
-      packet(0x21);
+      packet(wire.keyframe);
       lastRequest = performance.now();
     }
+  }
+
+  function resetDecoder() {
+    lastReset = performance.now();
+    try {
+      decoder.reset();
+      decoder.configure(videoConfig);
+    } catch {
+      return decoderFailed();
+    }
+    recover();
   }
 
   function repair() {
@@ -248,7 +277,7 @@ function start(offers) {
         length += 2;
       }
     }
-    packet(0x24, request.subarray(0, length));
+    packet(wire.repair, request.subarray(0, length));
     frame.requested = now;
   }
 
@@ -306,14 +335,10 @@ function start(offers) {
       if (decoder.decodeQueueSize > 6 && videoConfig.optimizeForLatency) {
         // Some software decoders need frame parallelism to sustain 60 fps.
         videoConfig.optimizeForLatency = false;
-        try {
-          decoder.configure(videoConfig);
-        } catch {
-          return decoderFailed();
-        }
-        return recover();
+        return resetDecoder();
       }
-      if (decoder.decodeQueueSize > 12 || (needKey && !ready.key)) return recover();
+      if (decoder.decodeQueueSize > 12) return resetDecoder();
+      if (needKey && !ready.key) return recover();
       const bytes = new Uint8Array(ready.size);
       let at = 0;
       for (const chunk of ready.parts) {
@@ -368,7 +393,7 @@ function start(offers) {
         $("#dualsense"),
         canvas,
         reliable,
-        (data) => packet(0x20, data),
+        (data) => packet(wire.input, data),
         host.capabilities.gamepadExtended,
         events.signal,
       );
@@ -383,7 +408,7 @@ function start(offers) {
     const options = { signal: events.signal };
     canvas.addEventListener(
       "pointermove",
-      (event) => packet(0x20, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1)),
+      (event) => packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1)),
       options,
     );
     canvas.addEventListener("contextmenu", (event) => event.preventDefault(), options);
@@ -483,7 +508,7 @@ function start(offers) {
       openPath(message).catch(() => {
         if (!message.direct) stop("Could not start WebTransport.");
       });
-    } else if (message.type === "web-closed" || message.type === "end") {
+    } else if (message.type === "end") {
       stop("The host ended the connection.");
     }
   };

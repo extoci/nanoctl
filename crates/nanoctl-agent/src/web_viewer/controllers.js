@@ -1,5 +1,7 @@
 import { DualSense, chooseDualSense } from "./dualsense.js";
 
+const wire = { full: 2, sparse: 12, arrival: 15, feedback: 19 };
+
 // Browser standard mapping to XInput. Triggers 6 and 7 have separate analog fields.
 const buttons = [
   0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8, 0x400,
@@ -32,7 +34,7 @@ function read(pad, fields, playstation) {
 // even if an earlier release went missing. See docs/PROTOCOL.md, Gamepads.
 function snapshot(slots, sequence, full) {
   const data = new Uint8Array(3 + 4 * 15);
-  data[0] = full ? 2 : 12;
+  data[0] = full ? wire.full : wire.sparse;
   data[1] = sequence;
   let offset = 3;
   for (let i = 0; i < slots.length; i++) {
@@ -72,6 +74,8 @@ async function vibrate(motor, effect, params) {
 export function controllers(reliable, datagram, extended, showCount) {
   const slots = Array(4).fill(null);
   const fields = new Int32Array(8);
+  // Sequence numbers belong to the host session, even across a focus change.
+  const sequences = Array.from({ length: 4 }, () => []);
   let sequence = 0,
     lastFull = 0,
     lastSend = 0,
@@ -114,9 +118,8 @@ export function controllers(reliable, datagram, extended, showCount) {
           hid,
           motor,
           caps,
-          feedback: [],
         };
-        if (extended) reliable(new Uint8Array([15, i, type, 0, caps, 0]));
+        if (extended) reliable(new Uint8Array([wire.arrival, i, type, 0, caps, 0]));
         membership = true;
       }
       const slot = slots[i];
@@ -152,7 +155,10 @@ export function controllers(reliable, datagram, extended, showCount) {
 
   function detach() {
     if (!slots.some(Boolean)) return;
-    for (const slot of slots) if (slot) vibrate(slot.motor);
+    for (const slot of slots) {
+      if (slot?.hid) slot.hid.pause();
+      else if (slot) vibrate(slot.motor);
+    }
     slots.fill(null);
     reliable(snapshot(slots, sequence++, true));
     showCount(0);
@@ -161,16 +167,18 @@ export function controllers(reliable, datagram, extended, showCount) {
   function feedback(data) {
     // Each motor pair has its own wrapping u32 sequence. A delayed packet
     // must not restart a motor after the game has stopped it.
-    if (data.length < 12 || data[4] !== 19) return;
+    if (data.length < 12 || data[4] !== wire.feedback) return;
     const tag = data[5];
     const slot = slots[data[6]];
-    if (!slot || !(slot.caps & tag) || (tag !== 1 && tag !== 2)) return;
+    const lane = sequences[data[6]];
+    if (!lane || (tag !== 1 && tag !== 2)) return;
     if (data[7] !== (tag === 1 ? 6 : 4) || data.length !== 8 + data[7]) return;
     const bytes = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const seq = bytes.getUint32(0, true);
-    const prev = slot.feedback[tag];
+    const prev = lane[tag];
     if (prev !== undefined && ((seq - prev) | 0) <= 0) return;
-    slot.feedback[tag] = seq;
+    lane[tag] = seq;
+    if (!slot || !(slot.caps & tag)) return;
     const left = bytes.getUint16(8, true) / 65535;
     const right = bytes.getUint16(10, true) / 65535;
     const duration = left || right ? (tag === 1 && bytes.getUint16(12, true)) || 750 : 0;
@@ -184,7 +192,7 @@ export function controllers(reliable, datagram, extended, showCount) {
   }
 
   function configure(data) {
-    if (data.length < 4 || data[0] !== 19 || data.length !== 4 + data[3]) return;
+    if (data.length < 4 || data[0] !== wire.feedback || data.length !== 4 + data[3]) return;
     slots[data[2]]?.hid?.configure(data[1], data.subarray(4));
   }
   return { poll, detach, feedback, configure };
@@ -209,10 +217,12 @@ export function enableControllers(button, sony, canvas, reliable, datagram, exte
   function pause() {
     clearTimeout(timer);
     pads.detach();
+    if (hid && !hid.paused) hid.pause();
   }
   function update() {
     clearTimeout(timer);
     if ((!standard && !hid) || document.hidden || !document.hasFocus()) return pause();
+    hid?.resume();
     let devices;
     try {
       devices = hid ? [hid] : navigator.getGamepads();

@@ -8,16 +8,16 @@ accepted. There is no RTP fallback.
 ## Web viewer
 
 Enable the [web viewer Lab](OPERATIONS.md#web-viewer) on the host.
-On another device on the tailnet, open the host's HTTPS
-address with `/viewer` appended. Select **Connect** to replace any active
-viewer. Use a browser with WebTransport certificate pinning and WebCodecs.
+On another device on the tailnet, open the HTTPS address from `nanoctl url`.
+Select **Connect** to replace any active viewer. Use a browser with
+WebTransport certificate pinning and WebCodecs.
 
 **Auto** offers the codecs that both the host and browser support. The
 viewer prefers configurations that accept the hardware acceleration hint,
 then AV1, HEVC and H.264 in that order. The host can select its preferred
-codec from the offer. If decoding fails or the first frame takes more than
-10 seconds, Auto reconnects without that codec. Select a specific codec
-before connecting to disable fallback.
+codec from the offer. If decoding fails or no frame appears for 10 seconds,
+Auto reconnects without that codec. Select a specific codec before
+connecting to disable fallback.
 
 With control permission, you can use the keyboard, mouse and scroll wheel.
 If the host and browser support gamepads, select **Controllers** and press
@@ -32,8 +32,7 @@ It adds touch, motion and battery reports. The viewer can apply lightbar
 and adaptive trigger feedback from the host. The current Windows driver
 emulates a DualShock 4 and does not generate adaptive trigger effects.
 
-Audio,
-clipboard and video forward error correction (FEC) are unavailable.
+Audio, clipboard and video forward error correction (FEC) are unavailable.
 
 The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=0&maxFps=60` on
 the existing WebSocket, with the codec list adjusted as described above.
@@ -55,8 +54,8 @@ The browser compares five round trips on each path. The bridge echoes a
 zero byte followed by an eight-byte timestamp without touching the UDP
 session. If the direct median is over 10% lower, a normal UDP Hello moves
 the session. Video is sent on one path at a time. If the direct connection
-closes or stops returning Pongs for 1.25 seconds, the viewer sends Hello
-on the original path.
+closes, stops returning Pongs for 1.25 seconds or stalls video for four
+seconds, the viewer sends Hello on the original path.
 
 ## HTTP
 

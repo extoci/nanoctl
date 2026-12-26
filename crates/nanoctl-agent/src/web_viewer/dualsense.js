@@ -67,7 +67,17 @@ export class DualSense {
     this.state[10] = this.state[21] = 5; // Trigger off
   }
 
+  pause() {
+    this.paused = true;
+    return this.reset();
+  }
+
+  resume() {
+    this.paused = false;
+  }
+
   input(id, data) {
+    if (this.paused) return;
     const compact = id === 1 && (data.byteLength === 9 || data.byteLength === 77);
     const o = id === 0x31 ? 1 : 0;
     if ((id !== 1 && id !== 0x31) || (!compact && data.byteLength < o + 54)) return;
@@ -158,7 +168,10 @@ export class DualSense {
       this.state[1] |= 4;
       this.state.set(bytes, 44);
     } else if (tag === 5 && bytes.length >= 1 && bytes.length <= 22) {
-      this.state[0] |= 12;
+      // A partial update targets only the right trigger. Preserve a pending
+      // left update if the previous write has not reached the device yet.
+      if (!this.dirty) this.state[0] &= ~8;
+      this.state[0] |= bytes.length > 11 ? 12 : 4;
       this.state.fill(0, 10, bytes.length > 11 ? 32 : 21);
       this.state.set(bytes, 10);
     } else return;
@@ -207,6 +220,7 @@ export class DualSense {
     this.battery = undefined;
     this.sample = null;
     if (!this.state[0] && !this.state[1]) return;
+    this.state[0] |= 12;
     this.state.fill(0, 2);
     this.state[10] = this.state[21] = 5;
     return this.write();
@@ -214,7 +228,7 @@ export class DualSense {
 
   async close() {
     this.events.abort();
-    await this.reset();
+    await (this.paused ? this.writing : this.pause());
     await this.device.close().catch(() => {});
   }
 }
