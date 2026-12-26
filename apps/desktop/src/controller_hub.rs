@@ -2,7 +2,8 @@
 #![allow(dead_code)]
 
 //! Background controller hub combining direct Sony HID (DualSense, DualSense Edge,
-//! DualShock 4) with `gilrs` for all other connected gamepads.
+//! DualShock 4) with `gilrs` for all other connected gamepads. On Windows, Xbox
+//! pads found by `gilrs` get their input from XInput.
 
 use crate::dualsense::{
     ButtonState, DualSenseColorway, DualSenseOutput, ImuState, LightbarBrightness,
@@ -796,6 +797,8 @@ fn run_worker(
     let mut hid_error = None;
     let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
     let mut gilrs = Gilrs::new().ok();
+    #[cfg(target_os = "windows")]
+    let mut xinput = crate::xinput_pads::XInputPads::new();
     let mut effects: HashMap<String, Effect> = HashMap::new();
     let mut last_scan: Option<Instant> = None;
     let mut last_input_signature: Vec<InputSignatureEntry> = Vec::new();
@@ -894,8 +897,14 @@ fn run_worker(
 
         // 3. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
         if let Some(g) = gilrs.as_mut() {
+            let mut gilrs_changed = false;
             while g.next_event().is_some() {
-                state_dirty = true;
+                gilrs_changed = true;
+            }
+            state_dirty |= gilrs_changed;
+            #[cfg(target_os = "windows")]
+            {
+                state_dirty |= xinput.poll(g, gilrs_changed, now);
             }
         }
 
@@ -923,6 +932,16 @@ fn run_worker(
                         pad.product_id(),
                         pad.name(),
                     ) {
+                        continue;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(state) = xinput.state(gid, &pad, now) {
+                        if count < controllers.len() {
+                            controllers[count].copy_from(state);
+                        } else {
+                            controllers.push(state.clone());
+                        }
+                        count += 1;
                         continue;
                     }
                     if count < controllers.len() {
@@ -1290,10 +1309,32 @@ fn trigger_value(button: Option<f32>, z_axis: Option<f32>, pressed: bool) -> u8 
     if pressed { 255 } else { 0 }
 }
 
+/// Every button except the triggers, whose press also depends on their analog value.
+pub(crate) fn gilrs_buttons(pad: &Gamepad<'_>) -> ButtonState {
+    ButtonState {
+        cross: pad.is_pressed(Button::South),
+        circle: pad.is_pressed(Button::East),
+        square: pad.is_pressed(Button::West),
+        triangle: pad.is_pressed(Button::North),
+        dpad_up: pad.is_pressed(Button::DPadUp),
+        dpad_down: pad.is_pressed(Button::DPadDown),
+        dpad_left: pad.is_pressed(Button::DPadLeft),
+        dpad_right: pad.is_pressed(Button::DPadRight),
+        l1: pad.is_pressed(Button::LeftTrigger),
+        r1: pad.is_pressed(Button::RightTrigger),
+        l3: pad.is_pressed(Button::LeftThumb),
+        r3: pad.is_pressed(Button::RightThumb),
+        create: pad.is_pressed(Button::Select),
+        options: pad.is_pressed(Button::Start),
+        ps: pad.is_pressed(Button::Mode),
+        ..Default::default()
+    }
+}
+
 /// Updates an existing `ControllerState` in-place from a `gilrs::Gamepad`,
 /// reusing its `id` and `name` heap buffers so 1000Hz Xbox/generic controller
 /// polling performs zero steady-state heap allocations.
-fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mut ControllerState) {
+pub(crate) fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mut ControllerState) {
     use std::fmt::Write as _;
 
     let kind = match pad.product_id() {
@@ -1325,25 +1366,9 @@ fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mut Controlle
     dst.has_touchpad = false;
     dst.has_imu = false;
     dst.buttons = ButtonState {
-        cross: pad.is_pressed(Button::South),
-        circle: pad.is_pressed(Button::East),
-        square: pad.is_pressed(Button::West),
-        triangle: pad.is_pressed(Button::North),
-        dpad_up: pad.is_pressed(Button::DPadUp),
-        dpad_down: pad.is_pressed(Button::DPadDown),
-        dpad_left: pad.is_pressed(Button::DPadLeft),
-        dpad_right: pad.is_pressed(Button::DPadRight),
-        l1: pad.is_pressed(Button::LeftTrigger),
-        r1: pad.is_pressed(Button::RightTrigger),
         l2: pad.is_pressed(Button::LeftTrigger2) || l2_analog > 20,
         r2: pad.is_pressed(Button::RightTrigger2) || r2_analog > 20,
-        l3: pad.is_pressed(Button::LeftThumb),
-        r3: pad.is_pressed(Button::RightThumb),
-        create: pad.is_pressed(Button::Select),
-        options: pad.is_pressed(Button::Start),
-        ps: pad.is_pressed(Button::Mode),
-        touchpad: false,
-        mute: false,
+        ..gilrs_buttons(pad)
     };
     dst.left_stick = [
         pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
@@ -1374,7 +1399,7 @@ fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mut Controlle
     dst.last_error = None;
 }
 
-fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
+pub(crate) fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
     let kind = match pad.product_id() {
         Some(pid) if pad.vendor_id() == Some(SONY_VID) => SonyModel::from_product_id(pid)
             .map(ControllerKind::from_sony)
@@ -1402,25 +1427,9 @@ fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
         has_touchpad: false,
         has_imu: false,
         buttons: ButtonState {
-            cross: pad.is_pressed(Button::South),
-            circle: pad.is_pressed(Button::East),
-            square: pad.is_pressed(Button::West),
-            triangle: pad.is_pressed(Button::North),
-            dpad_up: pad.is_pressed(Button::DPadUp),
-            dpad_down: pad.is_pressed(Button::DPadDown),
-            dpad_left: pad.is_pressed(Button::DPadLeft),
-            dpad_right: pad.is_pressed(Button::DPadRight),
-            l1: pad.is_pressed(Button::LeftTrigger),
-            r1: pad.is_pressed(Button::RightTrigger),
             l2: pad.is_pressed(Button::LeftTrigger2) || l2_analog > 20,
             r2: pad.is_pressed(Button::RightTrigger2) || r2_analog > 20,
-            l3: pad.is_pressed(Button::LeftThumb),
-            r3: pad.is_pressed(Button::RightThumb),
-            create: pad.is_pressed(Button::Select),
-            options: pad.is_pressed(Button::Start),
-            ps: pad.is_pressed(Button::Mode),
-            touchpad: false,
-            mute: false,
+            ..gilrs_buttons(pad)
         },
         left_stick: [
             pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),

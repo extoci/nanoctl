@@ -56,6 +56,8 @@ use relative_mouse_relay::RelativeMouseRelay;
 mod session;
 mod theme;
 mod updater;
+#[cfg(any(target_os = "windows", test))]
+mod xinput_pads;
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
