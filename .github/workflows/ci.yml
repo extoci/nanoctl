@@ -136,17 +136,20 @@ jobs:
       - run: bun run test
       - run: bun run audit
 
-  # Skips the slow native jobs on pull requests that cannot affect them. Pushes to master still
-  # run everything. It fails open: if the file list cannot be read, or a path is not known to be
-  # irrelevant, the jobs run.
+  # Skips the slow native jobs on pull requests that cannot affect them, and the agent jobs when
+  # they already passed with identical files. It fails open: if the file list cannot be read, a
+  # path is not known to be irrelevant, or no earlier pass is found, the jobs run.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
-      agent: ${{ steps.detect.outputs.agent }}
+      agent: ${{ steps.detect.outputs.agent != 'false' && steps.reuse.outputs.reuse != 'true' }}
+      agent-artifact: ${{ steps.passed.outputs.artifact }}
+      cache-artifact: ${{ steps.cached.outputs.artifact }}
       desktop: ${{ steps.detect.outputs.desktop }}
     steps:
       - name: Detect affected apps
@@ -183,6 +186,46 @@ jobs:
             echo "agent=$agent"
             echo "desktop=$desktop"
           } >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The excluded paths are the ones the step above says cannot affect the agent.
+      - name: Look for an earlier agent pass of the same files
+        id: passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          .github/scripts/content-pass.sh agent .
+          ':(exclude)apps/ios' ':(exclude)apps/desktop' ':(exclude)docs'
+          ':(exclude).github/workflows/ios.yml'
+          ':(exclude)README.md' ':(exclude)AGENTS.md' ':(exclude)LICENSE'
+      # Only master saves the build caches that every pull request restores.
+      - name: Look for a master run that saved caches for these dependencies
+        id: cached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          .github/scripts/content-pass.sh agent-cache
+          'crates/*Cargo.toml' 'crates/*Cargo.lock' .github/workflows/ci.yml
+      - name: Decide whether to reuse the pass
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PASSED: ${{ steps.passed.outputs.passed }}
+          CACHED: ${{ steps.cached.outputs.passed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reuse="$PASSED"
+          if [ "$reuse" = true ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            # GitHub evicts old caches, so also check that all three are still there.
+            for cache in agent-macos-15-agent agent-windows-2025-agent agent-windows-2025-lint-agent; do
+              count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=v0-rust-${cache}-&ref=refs/heads/master" \
+                --jq .total_count)" || count=0
+              [ "$count" -gt 0 ] || CACHED=false
+            done
+            reuse="$CACHED"
+          fi
+          echo "reuse=$reuse"
+          echo "reuse=$reuse" >>"$GITHUB_OUTPUT"
 
   agent:
     needs: changes
@@ -273,6 +316,29 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: ./scripts/windows-upgrade.test.ps1 -BinaryPath crates/nanoctl-agent/target/debug/nanoctl.exe
+
+  # Runs only when every agent job passed, so a later run with the same files can skip them.
+  agent-passed:
+    needs: [changes, agent]
+    if: needs.changes.outputs.agent-artifact != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    # Only a missed shortcut. It must not fail checks that passed.
+    continue-on-error: true
+    steps:
+      - run: echo "$GITHUB_SHA" >tested-commit.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ needs.changes.outputs.agent-artifact }}
+          path: tested-commit.txt
+          # The jobs run again at least this often, which covers runner image updates.
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.changes.outputs.cache-artifact != ''
+        with:
+          name: ${{ needs.changes.outputs.cache-artifact }}
+          path: tested-commit.txt
+          retention-days: 14
 
   release-needed:
     # A release tag promotes the artifacts built for its own commit. Once a version is tagged,
