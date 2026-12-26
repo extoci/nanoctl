@@ -1533,7 +1533,7 @@ final class Session {
             opusPlayer?.start(enabled: self.audioEnabled)
             self.onControlOpen(current)
             self.watchRoute(current)
-            if current.host?.capabilities.labs?.contains(DirectConnector.lab) == true {
+            if current.host?.offersDirectConnection == true {
                 current.direct = DirectConnector(udp: udp) { [weak self, weak current] message in
                     guard let self, let current, self.connection === current else { return false }
                     return self.sendUdpMessage(message)
@@ -1630,7 +1630,7 @@ final class Session {
         current.dcStatsBytes = wire.bytes
         var diagnostics = StreamDiagnostics(transport: "UDP", codec: status.codec?.rawValue ?? codec,
                                             fps: fps, bitrateKbps: bitrateKbps, rttMs: udp.rttMs,
-                                            path: current.direct?.isActive == true ? "direct (Labs)"
+                                            path: current.direct?.isActive == true ? "direct, outside tailnet"
                                                 : endpoint?.usesTailnetMediaPath == true
                                                 ? current.routeLabel ?? "tailnet" : "direct",
                                             lossPercent: loss * 100, decoder: "VideoToolbox", dropped: status.dropped)

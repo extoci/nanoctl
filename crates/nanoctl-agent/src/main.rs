@@ -773,6 +773,7 @@ async fn run(cli: Cli) -> Result<()> {
                         "remoteInput": config.features.remote_input,
                         "clipboard": config.features.clipboard,
                         "systemAudio": config.features.system_audio,
+                        "directConnection": config.features.direct_connection,
                     },
                 }),
             );

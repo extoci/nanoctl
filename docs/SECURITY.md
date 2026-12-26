@@ -8,7 +8,9 @@ Direct UDP uses WireGuard
 for encryption and a session token issued over the authenticated WebSocket.
 A DERP relay does not decrypt media.
 
-The optional `direct-connection` Lab sends UDP outside Tailscale. The host makes
+When Tailscale uses a relay, the iPhone app and the host look for a direct path
+and can send UDP outside Tailscale. This is on by default. To turn it off, set
+`direct_connection = false` under `[features]` on the host. The host makes
 two random AES-256-GCM keys for each attempt, one per direction, and sends them
 over the authenticated WebSocket. Changed, repeated, and unauthenticated packets
 are dropped before they reach the session, which still checks its own token. The

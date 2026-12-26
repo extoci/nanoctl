@@ -45,6 +45,9 @@ pub struct FeatureConfig {
     pub system_audio: bool,
     pub clipboard: bool,
     pub remote_input: bool,
+    /// Look for an encrypted path outside Tailscale when Tailscale uses a relay.
+    /// Asks a public STUN server for this host's address.
+    pub direct_connection: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
@@ -150,6 +153,7 @@ impl Default for FeatureConfig {
             system_audio: true,
             clipboard: true,
             remote_input: true,
+            direct_connection: true,
         }
     }
 }
@@ -340,6 +344,18 @@ mod tests {
         assert!(AgentConfig::load(&path).unwrap().tailnet.discover_peers);
         fs::write(&path, "[tailnet]\ndiscover_peers = false\n").unwrap();
         assert!(!AgentConfig::load(&path).unwrap().tailnet.discover_peers);
+    }
+
+    #[test]
+    fn direct_connection_is_on_unless_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // A file written before the setting existed gets the default.
+        fs::write(&path, "[features]\nremote_input = true\n").unwrap();
+        assert!(AgentConfig::load(&path).unwrap().features.direct_connection);
+        fs::write(&path, "[features]\ndirect_connection = false\n").unwrap();
+        assert!(!AgentConfig::load(&path).unwrap().features.direct_connection);
+        assert!(AgentConfig::clean(&path).unwrap().is_empty());
     }
 
     #[test]

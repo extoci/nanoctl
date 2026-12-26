@@ -1,8 +1,10 @@
-# ADR 0005: Optional direct connection
+# ADR 0005: Direct connection
 
 ## Status
 
-Experimental. Amends ADR 0004 only while the `direct-connection` Lab is on.
+Accepted. On by default. `features.direct_connection = false` turns it off.
+It began as the `direct-connection` Lab. Amends ADR 0004, which used no STUN and
+left Tailscale ACLs as the only access policy for media.
 
 ## Problem
 
@@ -29,8 +31,8 @@ They keep the session on Tailscale until that path works and is faster.
 
 ## Consequences
 
-- With the Lab on, Cloudflare and possibly Google see each device's public
-  address. They do not see video, input, keys, or the other device.
+- When Tailscale uses a relay, Cloudflare and possibly Google see each device's
+  public address. They do not see video, input, keys, or the other device.
 - Tailscale is still required for identity, control, and fallback.
 - Tailscale ACLs for `udp:*` do not apply to this path. Access still requires
   an authorized WebSocket session, and ends with it.

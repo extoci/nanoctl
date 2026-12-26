@@ -4,8 +4,8 @@ Native remote desktop over Tailscale. Windows and macOS hosts stream video,
 audio, and input directly to native clients over UDP with AV1, HEVC, and H.264.
 No account, relay service, or browser viewer.
 
-If Tailscale can only reach your PC through its relay, the experimental
-`direct-connection` [Lab](docs/OPERATIONS.md#direct-connection) looks for a faster path.
+If Tailscale can only reach your PC through its relay, the iPhone app looks for a
+faster [direct connection](docs/OPERATIONS.md#direct-connection).
 
 ## Install the host
 
