@@ -524,6 +524,19 @@ impl Gamepads {
         }
     }
 
+    /// Targets repeat their last accepted buttons here. A slot that still has
+    /// a refused report skips that, so old buttons cannot take its read.
+    fn maintain(&mut self, now: Instant) {
+        self.retry_refused(now);
+        for (pad, refusals) in self.pads.iter_mut().zip(&self.refusals) {
+            if let Some(pad) = pad
+                && refusals.is_empty()
+            {
+                pad.target.maintain();
+            }
+        }
+    }
+
     fn retry_refused_slot(&mut self, slot: usize, now: Instant) {
         let current = &mut self.pads[slot];
         let refusals = &mut self.refusals[slot];
@@ -981,9 +994,7 @@ impl SharedGamepads {
                 state.gamepads.neutralize_if_idle(timeout);
             }
             // A feedback wake must never submit extra controller reports.
-            for pad in state.gamepads.pads.iter_mut().flatten() {
-                pad.target.maintain();
-            }
+            state.gamepads.maintain(Instant::now());
         }
         state.gamepads.take_feedback()
     }
@@ -2367,6 +2378,13 @@ mod tests {
                 }
                 Ok(())
             }
+
+            // Active motion makes the DualShock target repeat its last report.
+            fn maintain(&mut self) {
+                if let Some(last) = self.last {
+                    let _ = self.update(last);
+                }
+            }
         }
 
         type ReadLimited = (
@@ -2501,6 +2519,26 @@ mod tests {
             assert!(!shared.has_refused());
             shared.update_at(sparse(3, 0, 0x1000), later).unwrap();
             assert!(!shared.has_refused(), "the unread pad retried again");
+        }
+
+        const TICK: Option<Duration> = Some(Duration::from_millis(750));
+
+        #[test]
+        fn maintenance_leaves_the_next_read_to_a_refused_press() {
+            let (shared, reads, taken) = read_limited_pads();
+            // Test delays cannot end the retries.
+            let now = Instant::now() + Duration::from_secs(60);
+            baseline(&shared, &reads, now);
+            taken.lock().unwrap().clear();
+            shared.update_at(sparse(1, 0, 0x1000), now).unwrap();
+            reads.lock().unwrap()[0] = 1;
+            shared.try_feedback(TICK);
+            assert_eq!(*taken.lock().unwrap(), [(0, 0x1000)]);
+            assert!(!shared.has_refused());
+            // With nothing refused, the target can repeat its report again.
+            reads.lock().unwrap()[0] = 1;
+            shared.try_feedback(TICK);
+            assert_eq!(*taken.lock().unwrap(), [(0, 0x1000), (0, 0x1000)]);
         }
 
         #[test]
