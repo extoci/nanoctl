@@ -471,7 +471,16 @@ jobs:
       # use is unaffected; update signatures use a pinned signer key rather than attacker-chosen keys.
       - name: Audit Rust dependencies
         working-directory: crates/nanoctl-agent
-        run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0620
+        shell: bash
+        run: |
+          # Only Linux capture (xcap) uses D-Bus. Stop making this exception
+          # if zbus enters either shipped dependency tree.
+          targets="$(cargo tree --locked --all-features --prefix none --target x86_64-pc-windows-msvc --target aarch64-apple-darwin)"
+          exceptions=()
+          if ! grep -q '^zbus ' <<<"$targets"; then
+            exceptions+=(--ignore RUSTSEC-2026-0724)
+          fi
+          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0620 "${exceptions[@]}"
       # Run the official CLI directly instead of the hosted Action. The Action's license/API
       # validation can fail on organization repositories because of third-party rate limits even
       # when the scanner itself reports no findings. Scope git log to HEAD so fetch-depth: 0
