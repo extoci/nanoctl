@@ -82,26 +82,3 @@ audio, controller buttons, and recovery after a network interruption.
 
 The standalone `Benchmark/av1-video-toolbox-proof.swift` checks actual AV1
 VideoToolbox availability on Apple hardware. It does not install the app.
-
-## Lab for H.264 and HEVC frame scanning
-
-In Xcode, edit the Nanoctl scheme. Under Run > Arguments, set the environment
-variable `NANOCTL_FAST_ANNEX_B` to `1` and restart the app. Remove the variable
-to restore the default scan. AV1 does not use this setting.
-
-For a device comparison, use a Release build and the same host, codec,
-bitrate and scene in both runs. Compare CPU time in
-`VTDecoder.annexBNalRanges` with Instruments. Check dropped frames and
-decode time separately. The scan runs before VideoToolbox accepts the frame.
-
-## Lab for video repair timers
-
-In Xcode, set `NANOCTL_REUSE_REPAIR_WAKEUP` to `1` under Run > Arguments >
-Environment Variables and restart the app. Remove the variable to restore
-the default. The Lab keeps an earlier timer when the next packet moves the
-repair deadline later. It checks the current deadline before requesting repair.
-
-Compare Release builds on the same iPhone with the same full-screen game,
-frame rate and bitrate. In Instruments, compare receiver CPU time and timer
-wakeups during smooth play and packet loss. Check for late repairs, frame
-drops and changes in input-to-display latency in both runs.

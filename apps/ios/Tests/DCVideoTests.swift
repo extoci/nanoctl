@@ -388,7 +388,7 @@ final class DCVideoTests: XCTestCase {
     }
 
     func testReusedWakeupRepairsMissingTailAfterDeadlineMoves() {
-        let receiver = DCVideoReceiver(reuseRepairWakeup: true)
+        let receiver = DCVideoReceiver()
         defer { receiver.stop() }
         let repaired = expectation(description: "repair after the last in-order fragment")
         let tail = fragment(1, keyframe: false, part: 2, parts: 3, payload: [3])
