@@ -53,9 +53,6 @@ pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
-#[cfg(feature = "media")]
-pub(crate) const CAPPED_FPS: &str = "capped-fps";
-
 #[cfg(feature = "web-viewer")]
 pub(crate) const WEB_VIEWER: &str = "web-viewer";
 
@@ -108,14 +105,6 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: CAPPED_FPS,
-        title: "Recover frame rate at the bitrate cap",
-        description: "Restore the frame rate when a stable connection reaches a bitrate cap near 0.7, 2 or 5 Mbps.",
-        tradeoff: "More frames share the same bitrate. Image detail can decrease and encoder load can increase.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
