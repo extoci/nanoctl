@@ -30,12 +30,6 @@ pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 
 #[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_DENSE_COPY: &str = "dxgi-dense-copy";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
-
-#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(all(windows, feature = "media", feature = "udp"))]
@@ -72,22 +66,6 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_DENSE_COPY,
-        title: "Skip large screen update history",
-        description: "Copy the screen once when a windowed game updates at least three quarters of the display.",
-        tradeoff: "Reads more pixels from the GPU. Small updates after a large one can require a full copy.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_SPARE_FRAME,
-        title: "Keep one spare capture buffer",
-        description: "Reuse a spare screen buffer when Windows capture runs ahead of the encoder.",
-        tradeoff: "Can hold one extra frame in RAM, about 32 MiB at 4K. Helps only when frames finish in bursts.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
