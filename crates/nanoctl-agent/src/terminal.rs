@@ -2,6 +2,16 @@ use std::env;
 use std::io::{self, IsTerminal};
 use std::sync::OnceLock;
 
+pub(crate) fn help_styles() -> clap::builder::Styles {
+    use clap::builder::styling::{AnsiColor, Style, Styles};
+
+    Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(AnsiColor::Cyan.on_default())
+        .placeholder(Style::new())
+}
+
 pub(crate) fn supports_styling() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {

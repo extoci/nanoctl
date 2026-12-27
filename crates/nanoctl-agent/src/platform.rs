@@ -329,12 +329,23 @@ fn doctor_with_status(
 
 impl DoctorReport {
     pub fn print(&self) {
+        use clap::builder::styling::{AnsiColor, Style};
+
+        let styled = crate::terminal::supports_styling();
         for check in &self.checks {
+            let (label, color) = if check.ok {
+                ("ok", AnsiColor::Green)
+            } else {
+                ("fail", AnsiColor::Red)
+            };
+            let style = if styled {
+                color.on_default().bold()
+            } else {
+                Style::new()
+            };
             println!(
-                "{:>4}  {:<16} {}",
-                if check.ok { "ok" } else { "fail" },
-                check.name,
-                check.detail
+                "{style}{label:>4}{style:#}  {:<16} {}",
+                check.name, check.detail
             );
         }
         println!(
