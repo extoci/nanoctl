@@ -287,7 +287,6 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     split_copy: bool,
-    skip_replay: bool,
     dense_copy: bool,
     keep_spare: bool,
     spare: Option<Vec<u8>>,
@@ -620,7 +619,6 @@ impl Duplication {
                         dense_copy: crate::labs::active().contains(crate::labs::DXGI_DENSE_COPY),
                         keep_spare: crate::labs::active().contains(crate::labs::DXGI_SPARE_FRAME),
                         spare: None,
-                        skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
                             && (crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY)
                                 || crate::labs::active().contains(crate::labs::DXGI_SPLIT_COPY)),
@@ -824,13 +822,8 @@ impl Duplication {
                 select_recycled_buffer(returned, frame_len, self.log_base, self.emit_gen);
             let (emit, logged) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) if !dense_copy => {
-                    let skipped = replay_patch_log(
-                        self.width,
-                        buf_gen,
-                        &self.patch_log,
-                        &mut buf,
-                        if self.skip_replay { &dirty } else { &[] },
-                    );
+                    let skipped =
+                        replay_patch_log(self.width, buf_gen, &self.patch_log, &mut buf, &dirty);
                     if skipped != 0 {
                         latest
                             .stats
@@ -1240,7 +1233,6 @@ pub(super) fn start(
     // failure here takes the xcap fallback instead of a dead capture thread.
     let dup = Duplication::new(h_monitor, gpu_requested)?;
     let latest = Arc::new(LatestFrame {
-        group_damage: crate::labs::active().contains(crate::labs::DXGI_GROUP_DAMAGE),
         stats,
         ..Default::default()
     });

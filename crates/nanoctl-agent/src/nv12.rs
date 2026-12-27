@@ -86,7 +86,6 @@ struct BandState {
 
 #[derive(Default)]
 struct BandWorkers {
-    caller_assist: bool,
     state: Mutex<BandState>,
     ready: Condvar,
     ready_high: Condvar,
@@ -103,25 +102,13 @@ impl BandPool {
     fn new() -> Self {
         let threads = std::thread::available_parallelism()
             .map_or(1, |count| count.get().min(MAX_CONVERT_THREADS));
-        #[cfg(windows)]
-        let assist = crate::labs::active().contains(crate::labs::NV12_CALLER_ASSIST);
-        #[cfg(not(windows))]
-        let assist = false;
-        Self::with_assist(threads, assist)
+        Self::with_threads(threads)
     }
 
-    #[cfg(test)]
     fn with_threads(threads: usize) -> Self {
-        Self::with_assist(threads, false)
-    }
-
-    fn with_assist(threads: usize, caller_assist: bool) -> Self {
         let mut pool = Self {
             caller: Mutex::new(()),
-            shared: Arc::new(BandWorkers {
-                caller_assist,
-                ..Default::default()
-            }),
+            shared: Arc::default(),
             workers: 0,
         };
         for index in 0..threads.clamp(1, MAX_CONVERT_THREADS) - 1 {
@@ -167,6 +154,8 @@ impl BandPool {
         // Keep this guard alive through conversion and every error/unwind path.
         let mut frame = BandFrame {
             shared: &self.shared,
+            // Smaller frames have fewer bands and measured slower with assistance.
+            caller_assist: cfg!(any(windows, test)) && width * height >= HIGH_RES_PIXEL_THRESHOLD,
             _caller: self.caller.lock().unwrap_or_else(PoisonError::into_inner),
             complete: false,
         };
@@ -234,6 +223,7 @@ impl BandPool {
 
 struct BandFrame<'a> {
     shared: &'a BandWorkers,
+    caller_assist: bool,
     _caller: MutexGuard<'a, ()>,
     complete: bool,
 }
@@ -247,7 +237,7 @@ impl BandFrame<'_> {
             .unwrap_or_else(PoisonError::into_inner);
         // The encoder has finished its own band. Claim only work that a
         // sleeping worker has not taken. Running bands still finish in place.
-        if self.shared.caller_assist {
+        if self.caller_assist {
             while let Some(job) = state.jobs.iter_mut().find_map(Option::take) {
                 drop(state);
                 state = finish_band(self.shared, job);
@@ -1144,9 +1134,9 @@ mod tests {
     fn caller_finishes_unclaimed_bands_with_a_padded_pitch() {
         // Only one worker can run. Leave two other bands queued to simulate
         // workers that cannot get CPU time before the caller finishes.
-        let mut pool = super::BandPool::with_assist(2, true);
+        let mut pool = super::BandPool::with_threads(2);
         pool.workers = super::BASE_CONVERT_THREADS - 1;
-        let (width, height, pitch) = (1920, 1082, 2048);
+        let (width, height, pitch) = (2560, 1442, 2688);
         let input = noise(width * height * 4);
         let mut expected = vec![0xa5; pitch * height * 3 / 2];
         let mut output = expected.clone();
@@ -1251,6 +1241,7 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut frame = super::BandFrame {
                     shared: &pool.shared,
+                    caller_assist: false,
                     _caller: pool.caller.lock().unwrap_or_else(PoisonError::into_inner),
                     complete: false,
                 };

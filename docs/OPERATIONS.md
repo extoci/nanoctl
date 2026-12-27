@@ -250,38 +250,17 @@ says so.
 `nanoctl media-smoke --json` reports the current class as
 `gpu_scheduling_class`.
 
-### Share CPU frames with the hardware encoder
+### Check CPU capture and hardware encoding
 
-The optional `shared-cpu-frames` Element lets the hardware encoder read
-the same pixels as the capture or resize worker. It is off by default.
-If an encoder times out, it can keep that buffer until it stops reading.
-The next frame can use another buffer. Software encoding and frames
-that stay on the GPU do not use this Element.
+The hardware encoder can read the original capture or resize buffer.
+If the encoder times out, it keeps that buffer until it stops reading.
+The next frame can use another buffer.
 
-For an NVENC comparison, set `NANOCTL_GPU_CAPTURE=0` in both runs.
-Disconnect the viewer, then run
-`nanoctl media-smoke --seconds 30 --require-hardware --json`.
-Run `nanoctl labs enable shared-cpu-frames` and `nanoctl labs apply`.
-Repeat the test with the same scene, resolution and backend.
-Check that `shared_cpu_submissions` changes from zero to a positive count.
-If both counts are zero, the test did not exercise the Element.
-Compare `encode_p95_milliseconds` and `fresh_frames` across runs.
-To revert, run `nanoctl labs disable shared-cpu-frames` and `nanoctl labs apply`.
-
-### Skip redundant Windows capture copies
-
-The optional `dxgi-skip-replay` Element skips old pixel updates that the
-current frame will overwrite. It applies to DXGI capture in CPU memory.
-Full-screen motion usually leaves no old updates to replay.
-
-With GPU capture off and the viewer disconnected, scroll in a window
-and run `nanoctl media-smoke --seconds 30 --json`. Run
-`nanoctl labs enable dxgi-skip-replay` and `nanoctl labs apply`, then repeat.
-Check `dxgi_replay_bytes_skipped` for a positive count. Compare
-`capture_copy_mean_milliseconds` on the same build. This metric now includes
-replay time with the Element both off and on. Check for stale pixels when
-moving and resizing windows. To revert, run `nanoctl labs disable dxgi-skip-replay`
-and `nanoctl labs apply`.
+Disconnect the viewer, set `NANOCTL_GPU_CAPTURE=0` and scroll in a window.
+Run `nanoctl media-smoke --seconds 30 --require-hardware --json`.
+A positive `shared_cpu_submissions` count confirms that the encoder used
+shared frames. On Windows, `dxgi_replay_bytes_skipped` counts bytes that
+capture skipped because the next update replaced those pixels.
 
 ### Read Windows capture buffers directly
 
@@ -292,8 +271,7 @@ up to three textures (about 95 MiB at 4K). Capture uses a normal copy if all
 three are busy. Some drivers read mapped memory slowly or pad each row.
 Padded rows disable the experiment for that capture session.
 
-Disconnect the viewer and set `NANOCTL_GPU_CAPTURE=0`. Use the same
-`shared-cpu-frames` setting in both runs. Play a repeatable full-screen
+Disconnect the viewer and set `NANOCTL_GPU_CAPTURE=0`. Play a repeatable full-screen
 game replay and run `nanoctl media-smoke --seconds 30 --json`.
 Run `nanoctl labs enable dxgi-mapped-readback` and `nanoctl labs apply`,
 then repeat. Check that `dxgi_mapped_frames` increases from zero. Compare
