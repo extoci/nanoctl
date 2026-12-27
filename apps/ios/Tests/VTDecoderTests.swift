@@ -215,6 +215,39 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertEqual(parameters.count, 2)
     }
 
+    private func scalarNalRanges(_ au: Data) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        au.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var i = 0
+            var start: Int?
+            while i + 2 < bytes.count {
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    let head: Int
+                    if bytes[i + 2] == 1 {
+                        head = 3
+                    } else if bytes[i + 2] == 0 && i + 3 < bytes.count && bytes[i + 3] == 1 {
+                        head = 4
+                    } else {
+                        i += 1
+                        continue
+                    }
+                    if let from = start, i > from {
+                        ranges.append(from..<i)
+                    }
+                    start = i + head
+                    i += head
+                } else {
+                    i += 1
+                }
+            }
+            if let from = start, bytes.count > from {
+                ranges.append(from..<bytes.count)
+            }
+        }
+        return ranges
+    }
+
     func testFastAnnexBScanMatchesScalarAtBlockBoundaries() {
         for offset in 0...65 {
             var bytes = Data(repeating: 0x55, count: offset)
@@ -223,8 +256,8 @@ final class VTDecoderTests: XCTestCase {
             bytes.append(contentsOf: [1, 0x65, 0, 0, 1, 0, 0, 0, 1, 0x41])
             for length in 0...bytes.count {
                 let input = bytes.prefix(length)
-                XCTAssertEqual(VTDecoder.annexBNalRanges(input, fastScan: true),
-                               VTDecoder.annexBNalRanges(input, fastScan: false),
+                XCTAssertEqual(VTDecoder.annexBNalRanges(input),
+                               scalarNalRanges(input),
                                "offset \(offset), length \(length)")
             }
         }
