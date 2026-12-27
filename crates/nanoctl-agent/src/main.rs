@@ -267,12 +267,22 @@ use crate::config::AgentConfig;
 #[command(
     name = "nanoctl",
     version,
-    about = "Headless nanoctl remote desktop agent",
+    about = "Remote desktop over Tailscale",
+    help_template = "{name} {version}  ·  {about}\n\n{usage-heading} {usage}\n\n{all-args}",
+    styles = terminal::help_styles(),
+    disable_version_flag = true,
+    arg(clap::Arg::new("version")
+        .short('V')
+        .visible_short_alias('v')
+        .display_order(100)
+        .long("version")
+        .action(clap::ArgAction::Version)
+        .help("Show the version")),
     color = if terminal::supports_styling() { ColorChoice::Auto } else { ColorChoice::Never }
 )]
 struct Cli {
     /// Use this configuration file.
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "FILE", display_order = 90)]
     config: Option<PathBuf>,
 
     /// Write this marker after the service has initialized and remove it on exit.
@@ -283,8 +293,8 @@ struct Cli {
     #[arg(long, global = true, hide = true)]
     ready_token: Option<String>,
 
-    /// Append service diagnostics to this file instead of the process console.
-    #[arg(long, global = true)]
+    /// Write diagnostics to a file.
+    #[arg(long, global = true, value_name = "FILE", display_order = 91)]
     log_file: Option<PathBuf>,
 
     #[cfg(windows)]
@@ -312,7 +322,7 @@ enum Benchmark {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCommand {
-    /// Turn on start-at-sign-in and start the agent now.
+    /// Start the host now and at sign-in.
     On {
         /// Enable auto-update in the background service.
         #[arg(long, conflicts_with = "no_auto_update")]
@@ -321,9 +331,9 @@ enum ServiceCommand {
         #[arg(long)]
         no_auto_update: bool,
     },
-    /// Turn off start-at-sign-in and stop the running agent.
+    /// Stop the host and disable automatic startup.
     Off,
-    /// Show the current background service status.
+    /// Show the service status.
     Status,
     /// Apply first-install service preferences.
     #[command(hide = true)]
@@ -337,19 +347,22 @@ enum ServiceCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
-    /// Measure a live stream.
+    /// Measure stream performance.
+    #[command(display_order = 11)]
     Bench {
         #[command(subcommand)]
         command: Benchmark,
     },
-    /// Select experimental host features.
+    /// Manage experimental features.
+    #[command(display_order = 10)]
     Labs {
         #[command(subcommand)]
         command: Option<labs::Action>,
     },
-    /// Start the agent in this terminal, or show the viewer URL if it is already running.
+    /// Start the host or show its URL if already running.
+    #[command(display_order = 1)]
     Run {
-        /// Show detailed diagnostics instead of the short run status.
+        /// Show detailed diagnostics.
         #[arg(short, long)]
         verbose: bool,
         /// Record everything until Ctrl+C, then save one large file for coding agents. Also works
@@ -357,9 +370,11 @@ enum Command {
         #[arg(long, hide = true)]
         dangerously_log_everything: bool,
     },
-    /// Stop the running agent gracefully.
+    /// Stop the host.
+    #[command(display_order = 4)]
     Stop,
-    /// Install nanoctl as a PATH-registered background service (Windows).
+    /// Install nanoctl on Windows.
+    #[command(display_order = 12)]
     Install {
         /// Install without enabling automatic start at Windows sign-in.
         #[arg(long)]
@@ -377,7 +392,8 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Uninstall nanoctl and its background service.
+    /// Remove nanoctl and its background service.
+    #[command(display_order = 13)]
     Uninstall {
         /// Also remove configuration files and logs.
         #[arg(long)]
@@ -386,28 +402,32 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Manage the background service that starts when you sign in.
+    /// Manage automatic startup at sign-in.
+    #[command(display_order = 5)]
     Service {
         #[command(subcommand)]
         command: Option<ServiceCommand>,
     },
-    /// Check for and install the latest verified nanoctl release.
+    /// Install the latest verified release.
+    #[command(display_order = 6)]
     Update {
-        /// Only report whether a release is available.
+        /// Check without installing.
         #[arg(long)]
         check: bool,
-        /// Install a specific release version instead of the latest release.
+        /// Install a specific release.
         #[arg(long, value_name = "VERSION", conflicts_with_all = ["alpha", "track"])]
         version: Option<String>,
-        /// Check/install the latest alpha release without changing your saved update track.
+        /// Use alpha for this update only.
         #[arg(long, conflicts_with = "track")]
         alpha: bool,
-        /// Set and persist the update track (`stable` or `alpha`) in config.toml.
+        /// Save the update track.
         #[arg(long, alias = "channel", value_enum, value_name = "TRACK")]
         track: Option<config::UpdateChannel>,
     },
-    /// Check configuration, Tailscale, capture, and input readiness.
+    /// Check whether this host is ready to stream.
+    #[command(display_order = 7)]
     Doctor {
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -478,7 +498,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print a paste-ready debug report.
+    /// Create a diagnostic report.
+    #[command(display_order = 8)]
     Debug {
         /// Recent agent log lines to include.
         #[arg(long, default_value_t = diagnostics::REPORT_LOG_LINES)]
@@ -487,7 +508,8 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Print the effective redacted configuration.
+    /// Show the current settings with secrets hidden.
+    #[command(display_order = 9)]
     Config {
         /// Remove keys that nanoctl ignores from the file.
         #[arg(long)]
@@ -496,13 +518,15 @@ enum Command {
     /// Print the configuration path used by this invocation.
     #[command(hide = true)]
     Paths,
-    /// Print this host's preferred tailnet viewer URL.
+    /// Show the host URL for the viewer.
+    #[command(display_order = 2)]
     Url {
         /// Wait briefly for the running agent to open its tailnet listener.
         #[arg(long)]
         wait: bool,
     },
-    /// Launch the native nanoctl desktop app.
+    /// Open the desktop app.
+    #[command(display_order = 3)]
     Desktop,
     /// Verify a signed update manifest and print the artifact for this executable.
     #[command(hide = true)]
