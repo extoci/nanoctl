@@ -16,7 +16,37 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  reuse:
+    if: github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      passed: ${{ steps.lookup.outputs.passed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - name: Check for a tested desktop tree
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Only master saves Rust dependencies. Rebuild on dependency changes
+          # and when the previous push is outside the shallow checkout.
+          if git diff --quiet "$BEFORE" HEAD -- apps/desktop/Cargo.toml apps/desktop/Cargo.lock .cargo .github/workflows/desktop-macos.yml; then
+            .github/scripts/content-pass.sh desktop-macos apps/desktop .cargo .github/workflows/desktop-macos.yml .github/scripts/content-pass.sh
+          fi
+
   session-tests:
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -40,3 +70,19 @@ jobs:
           cargo test --locked --manifest-path apps/desktop/Cargo.toml session::tests -- --nocapture 2>&1 | tee desktop-session-tests.log
           grep -q 'gf256_simd_backend_execution: tested=neon4' desktop-session-tests.log
           grep -q 'video_fec_recovers_multi_packet_losses_with_variable_tail_bit_for_bit ... ok' desktop-session-tests.log
+      - name: Record the tested desktop tree
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: tested
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/content-pass.sh desktop-macos apps/desktop .cargo .github/workflows/desktop-macos.yml .github/scripts/content-pass.sh
+          git rev-parse HEAD > "$RUNNER_TEMP/tested-commit.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.tested.outputs.artifact != ''
+        continue-on-error: true
+        with:
+          name: ${{ steps.tested.outputs.artifact }}
+          path: ${{ runner.temp }}/tested-commit.txt
+          retention-days: 14
