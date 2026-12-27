@@ -62,7 +62,7 @@ describe.skipIf(process.platform === "win32")("CI change detection", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("agent pass reuse", () => {
+describe.skipIf(process.platform === "win32")("native pass reuse", () => {
   const steps = workflow.jobs.changes!.steps;
   const step = (id: string) => steps.find((candidate) => candidate.id === id)!.run!;
 
@@ -100,20 +100,21 @@ describe.skipIf(process.platform === "win32")("agent pass reuse", () => {
     expect(reuse(false, true, "push", "*) echo 1;;")).toBe(false);
     expect(reuse(true, false, "push", "*) echo 1;;")).toBe(false);
     expect(reuse(true, true, "push", "*-lint-*) echo 0;; *) echo 1;;")).toBe(false);
+    expect(reuse(true, true, "push", "*-udp-*) echo 0;; *) echo 1;;")).toBe(false);
     expect(reuse(true, true, "push", "*) exit 1;;")).toBe(false);
   });
 
-  test("ignores exactly the files that cannot affect the agent", () => {
-    const excluded = [...step("passed").matchAll(/':\(exclude\)([^']+)'/g)].map(
-      (match) => match[1]!,
-    );
-    expect(excluded.length).toBeGreaterThan(0);
+  test.each([
+    ["passed", "apps/desktop/*", "agent=false"],
+    ["desktop", "crates/*", "desktop=false"],
+  ])("%s excludes only paths that change detection skips", (id, otherApp, result) => {
+    const excluded = [...step(id).matchAll(/':\(exclude\)([^']+)'/g)].map((match) => match[1]!);
     for (const path of excluded) {
       const file = /\.\w+$|LICENSE$/.test(path) ? path : `${path}/file`;
-      expect(detect([file])).toStartWith("agent=false");
+      expect(detect([file]).split("\n")).toContain(result);
     }
     const ignored = script.match(/^\s*(apps\/ios\/\*.*)\) ;;$/m)![1]!.split(" | ");
-    const expected = [...ignored, "apps/desktop/*"].map((path) => path.replace(/\/\*$/, ""));
+    const expected = [...ignored, otherApp].map((path) => path.replace(/\/\*$/, ""));
     expect(excluded.toSorted()).toEqual(expected.toSorted());
   });
 });

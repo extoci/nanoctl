@@ -1,0 +1,10 @@
+[profile.test]
+debug = false
+
+# Optimize the pixel loops once in the dependency cache. Keep the agent
+# unoptimized with debug assertions, and leave developer builds alone.
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.yuv]
+opt-level = 3
