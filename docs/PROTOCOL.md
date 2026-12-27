@@ -43,7 +43,7 @@ the same source IP as the WebSocket. Use the host's own HTTPS listener.
 The WebSocket carries reliable input and owns both paths. Closing it ends
 the browser session.
 
-With the [direct connection Lab](OPERATIONS.md#direct-connection) enabled,
+With [Direct](OPERATIONS.md#direct-connection) enabled (the default),
 the host checks for a Tailscale relay after three seconds. Only then does
 it use STUN to find a public IPv4 address for a second QUIC listener. The
 listener accepts a single authorized connection within eight seconds. This
@@ -142,15 +142,16 @@ WebSocket. The host answers `{"type":"route","route":"local"}`, `direct`, or
 unknown. The iPhone app asks three seconds after it connects or changes network,
 and then every 30 seconds. It shows the answer in the stats overlay and logs.
 
-### Direct path (Labs)
+### Direct path
 
-When `capabilities.labs` contains `direct-connection`, a viewer can send
+When `capabilities.directConnection` is true, a viewer can send
 `{"type":"direct-start","id":1}` on the WebSocket. `"fallback":true` asks the
 host to use its second STUN provider too. The host answers with `direct-answer`
 and the same `id`. It has either a `reason` (`already-direct`, `no-address`), or
 `addresses` (`ip:port` strings) and `key`: base64 of the 32-byte host-to-viewer
 key, then the 32-byte viewer-to-host key. The viewer sends its own addresses as
 `{"type":"direct-addresses","id":1,"addresses":["ip:port"]}`, one per STUN server.
+Older hosts list `direct-connection` in `capabilities.labs` instead.
 
 Tunnel packets are `0xd1`, a big-endian `u64` counter, then AES-256-GCM output
 with its 16-byte tag. The nonce is four zero bytes and the counter. The nine

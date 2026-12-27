@@ -161,6 +161,7 @@ struct HostInfo: Decodable {
         let gamepadExtended: Bool?
         let liveRecording: Bool?
         let route: Bool?
+        let directConnection: Bool?
         let labs: [String]?
     }
 
@@ -179,6 +180,10 @@ struct HostInfo: Decodable {
         if let version { fields["host_version"] = version }
         if let labs = capabilities.labs { fields["labs"] = labs }
         return fields
+    }
+    /// Older hosts offer the direct connection as a Lab.
+    var offersDirectConnection: Bool {
+        capabilities.directConnection ?? capabilities.labs?.contains("direct-connection") ?? false
     }
     var canControl: Bool { remoteInput && viewer.mayControl }
     var displayList: [DisplayInfo] { displays ?? capabilities.displays ?? [] }

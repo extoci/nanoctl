@@ -137,6 +137,9 @@ discover_peers = true # Probe online tailnet peers for the client host picker
 remote_input = true
 clipboard = true
 system_audio = true
+# Look for a faster path when Tailscale uses a relay. Asks Cloudflare or Google
+# for this host's public address. See Operations.
+direct_connection = true
 ```
 
 An empty `allow_users` authorizes the host node's owner by default; a nonempty

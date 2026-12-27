@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Packets of the host's `direct-connection` Lab. `crates/nanoctl-agent/src/direct.rs`
+/// Packets of the direct connection. `crates/nanoctl-agent/src/direct.rs`
 /// is the other end: `[0xd1][u64 counter BE][AES-256-GCM of kind + payload][tag]`.
 enum DirectWire {
     enum Kind: UInt8 {

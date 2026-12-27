@@ -20,6 +20,20 @@ final class WireTests: XCTestCase {
         XCTAssertNil(try host("").logFields["labs"], "an older host does not say")
     }
 
+    func testDirectConnectionIsOfferedByCapabilityOrByAnOlderHostsLab() throws {
+        func offers(_ fields: String) throws -> Bool {
+            try JSONDecoder().decode(HostInfo.self, from: Data("""
+            {"hostName":"pc","remoteInput":true,"viewer":{"mayControl":true},
+             "capabilities":{"protocolVersion":2\(fields)}}
+            """.utf8)).offersDirectConnection
+        }
+        XCTAssertTrue(try offers(#","directConnection":true,"labs":[]"#))
+        XCTAssertFalse(try offers(#","directConnection":false"#), "the host turned it off")
+        XCTAssertTrue(try offers(#","labs":["direct-connection"]"#))
+        XCTAssertFalse(try offers(#","labs":["early-repair"]"#))
+        XCTAssertFalse(try offers(""))
+    }
+
     func testRouteLabelSaysHowTailscaleReachesTheHost() throws {
         func label(_ fields: String) throws -> String? {
             try JSONDecoder().decode(ServerMessage.self, from: Data("{\"type\":\"route\"\(fields)}".utf8)).routeLabel
