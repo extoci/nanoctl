@@ -861,7 +861,7 @@ pub(super) struct DirtyRect {
     bottom: u32,
 }
 
-fn compact_dirty_rects(rects: &mut Vec<DirtyRect>, group_damage: bool) {
+fn compact_dirty_rects(rects: &mut Vec<DirtyRect>) {
     if rects.len() <= 16 {
         return;
     }
@@ -869,7 +869,7 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>, group_damage: bool) {
     let top = rects.iter().map(|rect| rect.top).min().unwrap_or(0);
     let right = rects.iter().map(|rect| rect.right).max().unwrap_or(0);
     let bottom = rects.iter().map(|rect| rect.bottom).max().unwrap_or(0);
-    if group_damage && rects.len() <= 256 {
+    if rects.len() <= 256 {
         // Keep the 16-rectangle bound without joining distant HUD updates.
         // Assign by top-left corner, but include the entire rectangle even
         // when it crosses a cell boundary.
@@ -885,9 +885,18 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>, group_damage: bool) {
             cell.right = cell.right.max(rect.right);
             cell.bottom = cell.bottom.max(rect.bottom);
         }
-        rects.clear();
-        rects.extend(cells.into_iter().flatten());
-        return;
+        // A large rectangle can overlap several cells. Keep a single
+        // bounding box if grouping would process at least as many pixels.
+        let grouped_area: u64 = cells
+            .iter()
+            .flatten()
+            .map(|r| u64::from(r.right - r.left) * u64::from(r.bottom - r.top))
+            .sum();
+        if grouped_area < u64::from(right - left) * u64::from(bottom - top) {
+            rects.clear();
+            rects.extend(cells.into_iter().flatten());
+            return;
+        }
     }
     *rects = vec![DirtyRect {
         left,
@@ -919,7 +928,6 @@ impl RecoveryWake {
 
 #[derive(Default)]
 struct LatestFrame {
-    group_damage: bool,
     slot: Mutex<Option<Arc<CapturedFrame>>>,
     last: Mutex<Option<Arc<CapturedFrame>>>,
     replace_gate: Mutex<()>,
@@ -1157,7 +1165,7 @@ impl LatestFrame {
             if let Some(previous) = previous_dirty {
                 rects.extend(previous.iter().copied());
             }
-            compact_dirty_rects(&mut rects, self.group_damage);
+            compact_dirty_rects(&mut rects);
             Arc::new(rects)
         });
         let recycle = (emit_gen > 0 && !frame.raw.is_empty()).then(|| self.recycled.clone());
@@ -1290,7 +1298,6 @@ pub struct CaptureEncoder {
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
-    share_cpu_frames: bool,
     constant_mb_scratch: Vec<u8>,
     #[cfg(target_os = "windows")]
     gpu_recovery: crate::windows_encode_state::DeviceRecovery<
@@ -2392,7 +2399,6 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
-            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2436,7 +2442,6 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
-            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2808,7 +2813,7 @@ impl CaptureEncoder {
         }
         let dimensions = (target_width, target_height);
         let scaled = dimensions != (source_width, source_height);
-        let share = self.share_cpu_frames && self.encoder.selected_hardware().is_some();
+        let share = self.encoder.selected_hardware().is_some();
         let shared = if share {
             let pixels = if scaled {
                 let source = captured.cpu_view(fallback.as_ref())?;
@@ -6105,7 +6110,7 @@ fn spawn_video_inner(
                         if let Some(dirty) = fresh.dirty_rects.as_deref() {
                             let damage = damage_since_encode.get_or_insert_with(Vec::new);
                             damage.extend(dirty.iter().copied());
-                            compact_dirty_rects(damage, encoder.latest_frame.group_damage);
+                            compact_dirty_rects(damage);
                         } else {
                             damage_since_encode = None;
                         }
@@ -8235,7 +8240,6 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
-            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -8268,7 +8272,6 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
-            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -8387,7 +8390,7 @@ mod tests {
                     }
                 }
             }
-            super::compact_dirty_rects(&mut grouped, true);
+            super::compact_dirty_rects(&mut grouped);
             assert!(grouped.len() <= 16);
         }
         let map = |rects: &[super::DirtyRect]| {
@@ -9037,7 +9040,6 @@ mod tests {
             },
             psnr: None,
             resizer: Default::default(),
-            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -9149,7 +9151,6 @@ mod tests {
                     },
                     psnr: None,
                     resizer: super::resize::RgbaResizer::default(),
-                    share_cpu_frames: false,
                     constant_mb_scratch: Vec::new(),
                     gpu_recovery: Default::default(),
                 };
@@ -9317,7 +9318,6 @@ mod tests {
             },
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
-            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -9634,7 +9634,7 @@ mod tests {
             }
         }
 
-        for share_cpu_frames in [false, true] {
+        {
             let admission = Admission::new(|| {});
             probe_with(admission.clone(), "native", Duration::from_secs(5), || {
                 Ok(("native", "native"))
@@ -9685,7 +9685,6 @@ mod tests {
                 encoder,
                 psnr: None,
                 resizer: super::resize::RgbaResizer::default(),
-                share_cpu_frames,
                 constant_mb_scratch: Vec::new(),
                 #[cfg(target_os = "windows")]
                 gpu_recovery: Default::default(),
@@ -9697,7 +9696,7 @@ mod tests {
                     .stats
                     .shared_cpu_submissions
                     .load(std::sync::atomic::Ordering::Relaxed),
-                u64::from(share_cpu_frames)
+                1
             );
             assert_decodable_idr(&encoded);
             assert_eq!((encoded.width, encoded.height), (64, 64));
