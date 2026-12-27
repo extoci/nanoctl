@@ -284,7 +284,7 @@ pub async fn run_update(
             if !crate::windows_install::is_elevated() {
                 crate::windows_install::relaunch_elevated(
                     &["update".as_ref(), "--version".as_ref(), tag.as_ref()],
-                    true,
+                    false,
                 )?;
                 println!("Updating to nanoctl {latest} in the administrator window.");
                 return Ok(());
