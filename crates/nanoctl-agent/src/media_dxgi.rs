@@ -287,8 +287,6 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     split_copy: bool,
-    dense_copy: bool,
-    keep_spare: bool,
     spare: Option<Vec<u8>>,
     readback: Option<super::dxgi_readback::ReadbackPool>,
     /// Bounded retry state for GPU capture-copy failures. Texture
@@ -500,11 +498,15 @@ fn take_spare(
     frame_len: usize,
     log_base: u64,
 ) -> Option<Vec<u8>> {
+    // Bound the extra allocation even on displays larger than 4K.
+    const MAX_SPARE_BYTES: usize = 32 * 1024 * 1024;
     let (index, _) = recycled
         .iter()
         .enumerate()
         .filter(|(_, (generation, buf))| {
-            buf.len() == frame_len && *generation < log_base.saturating_sub(1)
+            buf.len() == frame_len
+                && buf.capacity() <= MAX_SPARE_BYTES
+                && *generation < log_base.saturating_sub(1)
         })
         .nth(1)?;
     Some(recycled.remove(index).1)
@@ -616,8 +618,6 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
-                        dense_copy: crate::labs::active().contains(crate::labs::DXGI_DENSE_COPY),
-                        keep_spare: crate::labs::active().contains(crate::labs::DXGI_SPARE_FRAME),
                         spare: None,
                         damage_copy: gpu_requested
                             && (crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY)
@@ -765,9 +765,8 @@ impl Duplication {
             let frame_pixels = u64::from(self.width) * u64::from(self.height);
             let full_frame = dirty_pixels >= frame_pixels;
             // A near-full patch costs two writes now and another on each replay.
-            // Require one large clipped region so overlaps cannot trigger the Lab.
-            let dense_copy = self.dense_copy
-                && !full_frame
+            // Require one large clipped region so overlaps cannot trigger a full copy.
+            let dense_copy = !full_frame
                 && dirty.iter().any(|r| {
                     let area = u64::from(r.right - r.left) * u64::from(r.bottom - r.top);
                     area * 4 >= frame_pixels * 3
@@ -810,12 +809,12 @@ impl Duplication {
                     }
                 }
             }
-            // Include buffer selection and allocation on both sides of the Lab comparison.
+            // Include buffer selection and allocation in capture time.
             let copy_started = Instant::now();
             let mut returned = latest.take_recycled();
             if log_patches {
                 self.spare = None;
-            } else if self.keep_spare && self.spare.is_none() {
+            } else if self.spare.is_none() {
                 self.spare = take_spare(&mut returned, frame_len, self.log_base);
             }
             let recycled =
