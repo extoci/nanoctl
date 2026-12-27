@@ -117,10 +117,12 @@ impl UdpVideoSink {
             frame.append_part_into(part, frame.part_payload(part), bytes);
         }
         if let Err(error) = send_group(&self.socket, peer, bytes, stride) {
+            self.segment_video.store(false, Ordering::Relaxed);
+            // A short write has an unknown delivery boundary. Do not replay
+            // this group. Future frames will use individual datagrams.
             if error.kind() == std::io::ErrorKind::WriteZero {
                 return Err(error);
             }
-            self.segment_video.store(false, Ordering::Relaxed);
             for (part, packet) in (first..).zip(bytes.chunks_exact(stride)) {
                 send_datagram_fast(&self.socket, packet, peer).await?;
                 self.repair.lock().unwrap().remember_part(
@@ -161,7 +163,7 @@ async fn segmented_delta_preserves_packet_boundaries_timestamps_and_repairs() {
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let peer = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
     let sink = UdpVideoSink::new(host, peer, 77);
-    sink.segment_video.store(true, Ordering::Relaxed);
+    assert!(sink.segment_video.load(Ordering::Relaxed));
     let data: Vec<_> = (0..UDP_VIDEO_CHUNK * 9 + 173).map(|i| i as u8).collect();
     let frame = VideoFragmenter::new_with_sent_ms_for_test(16, false, &data, UDP_VIDEO_CHUNK, 1234);
     sink.start_video_frame(frame.wire_bytes(), 100_000, false);

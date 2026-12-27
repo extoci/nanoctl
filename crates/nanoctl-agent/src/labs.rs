@@ -50,9 +50,6 @@ pub(crate) const GAMEPAD_FEEDBACK: &str = "gamepad-feedback";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 
-#[cfg(all(windows, feature = "media", feature = "udp"))]
-pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
-
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
@@ -90,14 +87,6 @@ static ELEMENTS: &[Element] = &[
         title: "Reduce video conversion stalls on busy CPUs",
         description: "Let the encoder finish queued color conversion work when a worker is busy.",
         tradeoff: "The encoder thread can use more CPU. Direct GPU capture skips this step.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media", feature = "udp"))]
-    Element {
-        id: UDP_SEGMENTATION,
-        title: "Send video packets in groups on Windows",
-        description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
-        tradeoff: "Packets can arrive closer together. Loss protection can wake the sender more often.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]

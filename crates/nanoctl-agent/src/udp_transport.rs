@@ -2136,10 +2136,7 @@ impl UdpVideoSink {
         };
         Self {
             #[cfg(all(windows, feature = "media"))]
-            segment_video: AtomicBool::new(
-                crate::labs::active().contains(crate::labs::UDP_SEGMENTATION)
-                    && segmentation::supported(&socket),
-            ),
+            segment_video: AtomicBool::new(segmentation::supported(&socket)),
             socket,
             peer_addr,
             token,
