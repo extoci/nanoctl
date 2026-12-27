@@ -5761,8 +5761,7 @@ fn spawn_video_inner(
     let stopped = Arc::new(AtomicBool::new(false));
     let injected_source: Option<(u32, u32, Arc<LatestFrame>)> = None;
     let stats = Arc::new(PipelineStats::default());
-    let mut controller = RateController::new(quality.max_bitrate_kbps, quality.max_fps);
-    controller.recover_capped_fps = crate::labs::active().contains(crate::labs::CAPPED_FPS);
+    let controller = RateController::new(quality.max_bitrate_kbps, quality.max_fps);
     let initial = controller.decision();
     stats
         .target_kbps

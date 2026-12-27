@@ -143,7 +143,6 @@ pub struct RateController {
     /// Largest share of the target that video used when the link filled up.
     /// Calm scenes use much less than heavy ones.
     peak_utilization: f64,
-    pub(crate) recover_capped_fps: bool,
     ceiling: u32,
     max_fps: u16,
     rate: f64,
@@ -179,7 +178,6 @@ impl RateController {
         Self {
             link: None,
             peak_utilization: 0.0,
-            recover_capped_fps: false,
             ceiling: ceiling_kbps,
             max_fps,
             rate: initial as f64,
@@ -772,8 +770,7 @@ impl RateController {
         self.update_fps(sample.at, true);
         // A 5 Mbps cap can never meet the 6 Mbps upshift threshold. Once
         // delivery at the cap is stable, use the same tier as set_limits.
-        if self.recover_capped_fps
-            && previous_rate == f64::from(self.ceiling)
+        if previous_rate == f64::from(self.ceiling)
             && self.rate == previous_rate
             && self.last_congestion.is_none()
             && clean_for >= Duration::from_secs(3)
@@ -1551,10 +1548,10 @@ mod tests {
             (2_000, 60, 30, 60),
             (4_999, 120, 60, 60),
             (5_000, 90, 60, 90),
+            (5_000, 120, 60, 120),
             (5_500, 120, 60, 120),
         ] {
             let mut controller = RateController::new(cap, max_fps);
-            controller.recover_capped_fps = true;
             let mut report = sample(start, 0.0);
             report.rtt = Some(Duration::from_millis(8));
             for _ in 0..20 {
