@@ -733,11 +733,11 @@ struct RepairFrame {
 }
 
 impl RepairFrame {
-    fn new(compact: bool) -> Self {
+    fn new() -> Self {
         Self {
             early_retry_used: false,
             seq: 0,
-            chunks: Vec::with_capacity(if compact { 64 } else { 1024 }),
+            chunks: Vec::with_capacity(64),
             bytes: 0,
             stored: Instant::now(),
         }
@@ -807,8 +807,6 @@ const REPAIR_SLAB_LEN: usize = 1024 * 1024;
 const REPAIR_SLAB_COUNT: usize = REPAIR_BYTE_LIMIT / REPAIR_SLAB_LEN + 2;
 
 struct VideoRepairCache {
-    early_retry: bool,
-    compact: bool,
     frames: std::collections::VecDeque<RepairFrame>,
     spare_frames: Vec<RepairFrame>,
     slabs: Vec<RepairSlab>,
@@ -820,18 +818,10 @@ struct VideoRepairCache {
 
 impl Default for VideoRepairCache {
     fn default() -> Self {
-        Self::new(false, false)
-    }
-}
-
-impl VideoRepairCache {
-    fn new(compact: bool, early_retry: bool) -> Self {
         Self {
-            early_retry,
-            compact,
             frames: Default::default(),
             spare_frames: (0..REPAIR_FRAME_LIMIT + 8)
-                .map(|_| RepairFrame::new(compact))
+                .map(|_| RepairFrame::new())
                 .collect(),
             slabs: (0..REPAIR_SLAB_COUNT)
                 .map(|_| RepairSlab::default())
@@ -925,10 +915,7 @@ impl VideoRepairCache {
             {
                 self.remove_oldest();
             }
-            let mut frame = self
-                .spare_frames
-                .pop()
-                .unwrap_or_else(|| RepairFrame::new(self.compact));
+            let mut frame = self.spare_frames.pop().unwrap_or_else(RepairFrame::new);
             frame.early_retry_used = false;
             frame.seq = seq;
             frame.bytes = 0;
@@ -937,13 +924,7 @@ impl VideoRepairCache {
             let parts_hint = parts_hint.min(4096);
             if frame.chunks.capacity() < parts_hint {
                 // Round up compact lists to absorb frame size variation.
-                // Keep the existing growth policy outside the Lab.
-                let reserve = if self.compact {
-                    parts_hint.next_power_of_two()
-                } else {
-                    parts_hint - frame.chunks.capacity()
-                };
-                frame.chunks.reserve_exact(reserve);
+                frame.chunks.reserve_exact(parts_hint.next_power_of_two());
             }
             self.frames.push_back(frame);
         }
@@ -995,18 +976,6 @@ impl VideoRepairCache {
             if self.slabs[slab_index].used + len <= REPAIR_SLAB_LEN {
                 break;
             }
-            // The compact pool grows from index zero. Rewind the first
-            // free slab below instead of preferring unused capacity at the end.
-            if !self.compact
-                && let Some(free) = (0..REPAIR_SLAB_COUNT).find(|&index| {
-                    let slab = &self.slabs[index];
-                    slab.live_bytes == 0 && slab.used + len <= REPAIR_SLAB_LEN
-                })
-            {
-                slab_index = free;
-                self.active_slab = free;
-                break;
-            }
             if let Some(free) =
                 (0..REPAIR_SLAB_COUNT).find(|&index| self.slabs[index].live_bytes == 0)
             {
@@ -1021,7 +990,7 @@ impl VideoRepairCache {
         let offset = slab.used;
         if offset + len <= slab.storage.len() {
             slab.storage[offset..offset + len].copy_from_slice(message);
-        } else if self.compact {
+        } else {
             // Reserve once and initialize only bytes supplied by packets.
             // A recycled slab can have a partially initialized last packet.
             if slab.storage.capacity() == 0 {
@@ -1029,9 +998,6 @@ impl VideoRepairCache {
             }
             slab.storage.truncate(offset);
             slab.storage.extend_from_slice(message);
-        } else {
-            slab.storage.resize(REPAIR_SLAB_LEN, 0);
-            slab.storage[offset..offset + len].copy_from_slice(message);
         }
         slab.used += len;
         slab.live_bytes += len;
@@ -1115,8 +1081,7 @@ impl VideoRepairCache {
             let chunk = &frame.chunks[index].chunk;
             // A low-RTT viewer retries at 15 ms, then 45 ms. Allow 3 ms of
             // jitter, but never accelerate a whole frame or a list of parts.
-            let early = self.early_retry
-                && request.len() == 6
+            let early = request.len() == 6
                 && !frame.early_retry_used
                 && chunk.next_repair_at.is_some_and(|deadline| {
                     let remaining = deadline.saturating_duration_since(arrival);
@@ -2186,18 +2151,7 @@ impl UdpVideoSink {
             sending_initial_keyframe: AtomicBool::new(false),
             pacing: Mutex::new(pacing),
             progress: tokio::sync::Notify::new(),
-            repair: Mutex::new({
-                #[cfg(feature = "media")]
-                {
-                    let labs = crate::labs::active();
-                    VideoRepairCache::new(
-                        labs.contains(crate::labs::COMPACT_REPAIR_CACHE),
-                        labs.contains(crate::labs::EARLY_REPAIR),
-                    )
-                }
-                #[cfg(not(feature = "media"))]
-                VideoRepairCache::default()
-            }),
+            repair: Mutex::new(VideoRepairCache::default()),
             repair_bytes: AtomicU64::new(0),
             fec_policy: Default::default(),
             fec_accumulator: Default::default(),
@@ -2477,13 +2431,7 @@ impl UdpVideoSink {
             0
         };
 
-        #[cfg(feature = "media")]
-        let tail = (!is_keyframe
-            && parity_count == 0
-            && crate::labs::active().contains(crate::labs::UDP_FRAME_TAIL))
-        .then(|| fragmenter.wire_bytes());
-        #[cfg(not(feature = "media"))]
-        let tail: Option<usize> = None;
+        let tail = (!is_keyframe && parity_count == 0).then(|| fragmenter.wire_bytes());
         let floor = UdpPacer::MIN_SLEEP;
         #[cfg(all(windows, feature = "media"))]
         let mut floor = floor;
@@ -4945,43 +4893,41 @@ mod tests {
     fn early_repair_is_selective_and_preserves_the_next_retry() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        for compact in [false, true] {
-            let mut cache = VideoRepairCache::new(compact, true);
-            for part in 0..2 {
-                cache.remember(&[7, 0, 0, 0, 2, part, 0, 2, 0, 42], start);
-                cache.mark_repair_sent(7, u16::from(part), start);
-            }
-            let request = [7, 0, 0, 0, 0, 0];
-            assert!(cache.requested(&request, at(11), at(15)).is_empty());
-            assert!(cache.requested(&request, at(15), at(29)).is_empty());
-            assert!(cache.requested(&request[..4], at(15), at(15)).is_empty());
-            assert!(
-                cache
-                    .requested(&[7, 0, 0, 0, 0, 0, 1, 0], at(15), at(15))
-                    .is_empty()
-            );
-            assert!(!cache.requested(&request, at(15), at(15)).is_empty());
-            cache.mark_repair_sent(7, 0, at(16));
-            assert!(
-                cache
-                    .requested(&[7, 0, 0, 0, 1, 0], at(20), at(20))
-                    .is_empty()
-            );
-            assert!(cache.requested(&request, at(39), at(39)).is_empty());
-            assert!(!cache.requested(&request, at(45), at(45)).is_empty());
-            cache.mark_repair_sent(7, 0, at(45));
-            assert!(cache.requested(&request, at(60), at(60)).is_empty());
-
-            // Pacing can delay an accepted early repair. A queued retry
-            // must still leave a gap after the actual send.
-            let next = [8, 0, 0, 0, 0, 0];
-            cache.remember(&[8, 0, 0, 0, 2, 0, 0, 2, 0, 42], start);
-            cache.mark_repair_sent(8, 0, start);
-            assert!(!cache.requested(&next, at(15), at(15)).is_empty());
-            cache.mark_repair_sent(8, 0, at(35));
-            assert!(cache.requested(&next, at(45), at(45)).is_empty());
-            assert!(!cache.requested(&next, at(50), at(50)).is_empty());
+        let mut cache = VideoRepairCache::default();
+        for part in 0..2 {
+            cache.remember(&[7, 0, 0, 0, 2, part, 0, 2, 0, 42], start);
+            cache.mark_repair_sent(7, u16::from(part), start);
         }
+        let request = [7, 0, 0, 0, 0, 0];
+        assert!(cache.requested(&request, at(11), at(15)).is_empty());
+        assert!(cache.requested(&request, at(15), at(29)).is_empty());
+        assert!(cache.requested(&request[..4], at(15), at(15)).is_empty());
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0, 0, 0, 1, 0], at(15), at(15))
+                .is_empty()
+        );
+        assert!(!cache.requested(&request, at(15), at(15)).is_empty());
+        cache.mark_repair_sent(7, 0, at(16));
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0, 1, 0], at(20), at(20))
+                .is_empty()
+        );
+        assert!(cache.requested(&request, at(39), at(39)).is_empty());
+        assert!(!cache.requested(&request, at(45), at(45)).is_empty());
+        cache.mark_repair_sent(7, 0, at(45));
+        assert!(cache.requested(&request, at(60), at(60)).is_empty());
+
+        // Pacing can delay an accepted early repair. A queued retry
+        // must still leave a gap after the actual send.
+        let next = [8, 0, 0, 0, 0, 0];
+        cache.remember(&[8, 0, 0, 0, 2, 0, 0, 2, 0, 42], start);
+        cache.mark_repair_sent(8, 0, start);
+        assert!(!cache.requested(&next, at(15), at(15)).is_empty());
+        cache.mark_repair_sent(8, 0, at(35));
+        assert!(cache.requested(&next, at(45), at(45)).is_empty());
+        assert!(!cache.requested(&next, at(50), at(50)).is_empty());
     }
 
     #[test]
@@ -4994,7 +4940,7 @@ mod tests {
         let repaired: Vec<(u16, &[u8])> = batch.iter().collect();
         assert_eq!(repaired, vec![(0, message.as_ref())]);
         cache.mark_repair_sent(7, 0, now);
-        let retry = now + Duration::from_millis(15);
+        let retry = now + Duration::from_millis(11);
         assert!(
             cache
                 .requested(&[7, 0, 0, 0, 0, 0], retry, retry)
@@ -5065,7 +5011,7 @@ mod tests {
 
     #[test]
     fn compact_cache_reuses_slabs_without_overwriting_live_repairs() {
-        let mut cache = VideoRepairCache::new(true, false);
+        let mut cache = VideoRepairCache::default();
         let start = Instant::now();
         for seq in 0..800_u32 {
             let now = start + Duration::from_secs_f64(f64::from(seq) / 60.0);
