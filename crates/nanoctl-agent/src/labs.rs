@@ -54,15 +54,6 @@ pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
 
 #[cfg(feature = "media")]
-pub(crate) const EARLY_REPAIR: &str = "early-repair";
-
-#[cfg(feature = "media")]
-pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
-
-#[cfg(feature = "media")]
-pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
-
-#[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
 #[cfg(feature = "media")]
@@ -107,30 +98,6 @@ static ELEMENTS: &[Element] = &[
         title: "Send video packets in groups on Windows",
         description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
         tradeoff: "Packets can arrive closer together. Loss protection can wake the sender more often.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: EARLY_REPAIR,
-        title: "Retry a missing video packet sooner",
-        description: "Allow one early retry per frame when the viewer still needs a single packet.",
-        tradeoff: "A delayed repair can cause one extra packet to be sent.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: COMPACT_REPAIR_CACHE,
-        title: "Reduce video repair cache memory",
-        description: "Start with smaller packet lists and fill memory as frames arrive.",
-        tradeoff: "Large frames can grow packet lists during streaming.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: UDP_FRAME_TAIL,
-        title: "Shorten the final wait for video packets",
-        description: "Wait less than 1 ms when the remaining packets can go out sooner. Applies to UDP delta frames without parity packets.",
-        tradeoff: "Timer precision varies by host. The sender can wake more often.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
