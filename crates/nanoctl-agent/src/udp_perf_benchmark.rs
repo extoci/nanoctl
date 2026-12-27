@@ -59,6 +59,14 @@ struct BenchFrame {
 }
 
 fn make_frame(seq: u32, key: bool, payload_bytes: usize) -> BenchFrame {
+    // Only the low byte of the sequence and part affects the payload.
+    // Generate each pattern once, outside the timed packetization loop.
+    static PATTERNS: std::sync::LazyLock<Vec<[u8; UDP_VIDEO_CHUNK]>> =
+        std::sync::LazyLock::new(|| {
+            (0..=u8::MAX)
+                .map(|mask| std::array::from_fn(|i| (i as u8).wrapping_mul(31) ^ mask))
+                .collect()
+        });
     let parts = payload_bytes.div_ceil(UDP_VIDEO_CHUNK);
     let mut remaining = payload_bytes;
     let mut messages = Vec::with_capacity(parts);
@@ -70,9 +78,8 @@ fn make_frame(seq: u32, key: bool, payload_bytes: usize) -> BenchFrame {
         message.push(2 | u8::from(key));
         message.extend_from_slice(&(part as u16).to_le_bytes());
         message.extend_from_slice(&(parts as u16).to_le_bytes());
-        for i in 0..chunk_len {
-            message.push((i.wrapping_mul(31) ^ part.wrapping_mul(17) ^ seq as usize) as u8);
-        }
+        let mask = (part as u8).wrapping_mul(17) ^ seq as u8;
+        message.extend_from_slice(&PATTERNS[usize::from(mask)][..chunk_len]);
         messages.push(Bytes::from(message));
     }
     BenchFrame {

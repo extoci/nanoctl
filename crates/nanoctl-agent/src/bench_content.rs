@@ -226,24 +226,29 @@ fn noise_field(size: usize, seed: u64) -> NoiseField {
         for cell in grid.iter_mut() {
             *cell = rng.unit();
         }
-        for y in 0..size {
-            for x in 0..size {
-                let gx = x as f32 / step as f32;
-                let gy = y as f32 / step as f32;
-                let x0 = gx as usize;
-                let y0 = gy as usize;
-                let fx = gx - x0 as f32;
-                let fy = gy - y0 as f32;
-                let x1 = (x0 + 1).min(gw - 1);
-                let y1 = (y0 + 1).min(gw - 1);
-                let a = grid[y0 * gw + x0];
-                let b = grid[y0 * gw + x1];
-                let c = grid[y1 * gw + x0];
-                let d = grid[y1 * gw + x1];
-                let top = a + (b - a) * fx;
-                let bottom = c + (d - c) * fx;
-                values[y * size + x] += (top + (bottom - top) * fy) * weight;
+        // Adjacent output rows share the same horizontal interpolation.
+        // Keep only the two grid rows needed for the current strip.
+        let mut top = vec![0.0; size];
+        let mut bottom = vec![0.0; size];
+        let expand = |row: usize, out: &mut [f32]| {
+            let cells = &grid[row * gw..(row + 1) * gw];
+            for (chunk, pair) in out.chunks_mut(step).zip(cells.windows(2)) {
+                let delta = pair[1] - pair[0];
+                for (x, value) in chunk.iter_mut().enumerate() {
+                    *value = pair[0] + delta * (x as f32 / step as f32);
+                }
             }
+        };
+        expand(0, &mut top);
+        for (row, strip) in values.chunks_mut(step * size).enumerate() {
+            expand(row + 1, &mut bottom);
+            for (y, line) in strip.chunks_exact_mut(size).enumerate() {
+                let fy = y as f32 / step as f32;
+                for x in 0..size {
+                    line[x] += (top[x] + (bottom[x] - top[x]) * fy) * weight;
+                }
+            }
+            std::mem::swap(&mut top, &mut bottom);
         }
     }
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
