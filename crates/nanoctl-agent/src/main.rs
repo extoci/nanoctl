@@ -214,6 +214,8 @@ mod pixel_format;
 mod platform;
 #[cfg(feature = "prealpha")]
 mod prealpha;
+#[cfg(all(feature = "prealpha", windows))]
+mod tray;
 mod recording;
 mod self_update;
 #[cfg(any(feature = "media", test))]
