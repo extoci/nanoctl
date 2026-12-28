@@ -49,32 +49,37 @@ const STEP: i64 = 10_000;
 pub use crate::low_delay::Codec;
 
 impl Codec {
-    pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
-        Self::choose(host, preference, Self::Hevc.hardware())
-    }
-
-    fn choose(host: &[String], preference: Option<&str>, hevc: bool) -> Self {
-        let has = |name: &str| host.iter().any(|c| c.eq_ignore_ascii_case(name));
-        let h264 = preference.is_some_and(|p| p.eq_ignore_ascii_case("h264"));
-        if hevc && has("hevc") && !(h264 && has("h264")) {
+    /// The session already removed unsupported and previously failed decoders.
+    pub fn negotiate(available: &[String], preference: Option<&str>) -> Self {
+        let has = |name: &str| available.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let wants = |name: &str| preference.is_some_and(|p| p.eq_ignore_ascii_case(name));
+        if wants("h264") && has("h264") {
+            Self::H264
+        } else if wants("hevc") && has("hevc") {
+            Self::Hevc
+        } else if has("av1") {
+            Self::Av1
+        } else if has("hevc") {
             Self::Hevc
         } else {
             Self::H264
         }
     }
 
-    /// Whether this PC can decode the codec on its graphics card. H.264 always works in software.
     pub fn hardware(self) -> bool {
+        static AV1: OnceLock<bool> = OnceLock::new();
         static HEVC: OnceLock<bool> = OnceLock::new();
-        match self {
-            Self::H264 => true,
-            // Media Foundation needs its own COM apartment, so never probe on the caller's thread.
-            Self::Hevc => *HEVC.get_or_init(|| {
-                std::thread::spawn(|| Hardware::new(Self::Hevc).is_ok())
-                    .join()
-                    .unwrap_or(false)
-            }),
-        }
+        let probe = match self {
+            Self::H264 => return true, // OpenH264 is always available.
+            Self::Av1 => &AV1,
+            Self::Hevc => &HEVC,
+        };
+        // Probe the adapter and the installed transform in a private COM apartment.
+        *probe.get_or_init(|| {
+            std::thread::spawn(move || Hardware::new(self).is_ok())
+                .join()
+                .unwrap_or(false)
+        })
     }
 }
 
@@ -181,6 +186,7 @@ fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
     au.windows(4).any(|w| {
         w[..3] == [0, 0, 1]
             && match codec {
+                Codec::Av1 => false, // Only the transport keyframe flag applies.
                 Codec::H264 => w[3] & 0x1f == 5,
                 Codec::Hevc => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
             }
@@ -194,7 +200,7 @@ fn work(
 ) {
     let mut hardware = match Hardware::new(codec) {
         Ok(hardware) => Some(hardware),
-        Err(error) if codec == Codec::Hevc => {
+        Err(error) if codec != Codec::H264 => {
             let _ = out.send(Err(format!("{error:#}")));
             return;
         }
@@ -305,6 +311,7 @@ impl Hardware {
             let profile = match codec {
                 Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
                 Codec::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+                Codec::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
             };
             let video: ID3D11VideoDevice = device.cast()?;
             if !video
@@ -424,6 +431,7 @@ impl Hardware {
         if self.mark_end {
             // An access unit delimiter belongs to the next picture, so it completes this one.
             packet.au.extend_from_slice(match self.codec {
+                Codec::Av1 => &[],
                 Codec::H264 => &[0, 0, 0, 1, 0x09, 0xf0],
                 Codec::Hevc => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
             });
@@ -438,6 +446,9 @@ impl Hardware {
             buffer.SetCurrentLength(au.len() as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
+            if self.codec == Codec::Av1 && packet.key {
+                sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+            }
             // The decoder only needs increasing times. Pictures are shown on arrival.
             self.clock += STEP;
             sample.SetSampleTime(self.clock)?;
@@ -454,7 +465,13 @@ impl Hardware {
                 latest = self.drain()?;
                 self.transform.ProcessInput(0, &sample, 0)?;
             }
-            Ok(self.drain()?.or(latest))
+            let picture = self.drain()?.or(latest);
+            // Treat a transform that silently accepts frames as a decoder fault.
+            // Otherwise a reconnect would keep offering the same broken codec.
+            if self.codec == Codec::Av1 && picture.is_none() && self.waiting.len() >= 32 {
+                return Err(anyhow!("AV1 decoder returned no pictures"));
+            }
+            Ok(picture)
         }
     }
 
@@ -538,6 +555,7 @@ fn subtype(codec: Codec) -> windows::core::GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
         Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
     }
 }
 
@@ -616,11 +634,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pc_without_hevc_asks_for_h264() {
-        let host = ["hevc".to_owned(), "h264".to_owned()];
-        assert_eq!(Codec::choose(&host, None, false), Codec::H264);
-        assert_eq!(Codec::choose(&host, None, true), Codec::Hevc);
-        assert_eq!(Codec::choose(&host, Some("h264"), true), Codec::H264);
+    fn av1_respects_preferences_and_decoder_availability() {
+        let codecs = ["AV1".into(), "hevc".into(), "h264".into()];
+        assert_eq!(Codec::negotiate(&codecs, None), Codec::Av1);
+        assert_eq!(Codec::negotiate(&codecs, Some("hevc")), Codec::Hevc);
+        assert_eq!(Codec::negotiate(&codecs, Some("h264")), Codec::H264);
+        assert_eq!(Codec::negotiate(&codecs[1..], Some("av1")), Codec::Hevc);
+        assert_eq!(Codec::negotiate(&codecs[2..], None), Codec::H264);
     }
 
     #[test]

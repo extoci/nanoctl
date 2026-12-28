@@ -1302,7 +1302,7 @@ fn picture(v: &Viewer) -> El {
     }
     const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
-    const CODEC: [Option<&str>; 3] = [None, Some("hevc"), Some("h264")];
+    const CODEC: [Option<&str>; 4] = [None, Some("av1"), Some("hevc"), Some("h264")];
     body.child(heading("Frames per second"))
         .child(segments(
             "fps",
@@ -1320,7 +1320,7 @@ fn picture(v: &Viewer) -> El {
         .child(heading("Video format"))
         .child(segments(
             "codec",
-            &["Auto", "HEVC", "H.264"],
+            &["Auto", "AV1", "HEVC", "H.264"],
             CODEC.iter().position(|codec| *codec == p.codec.as_deref()),
             |s, i, tx| {
                 let codec = CODEC[i].map(str::to_owned);
@@ -1337,7 +1337,7 @@ fn picture(v: &Viewer) -> El {
                 }
             },
         ))
-        .child(hint("Changing the format reconnects."))
+        .child(hint("Changing the format reconnects. If unavailable, Auto takes over."))
 }
 
 fn screens(v: &Viewer) -> El {
