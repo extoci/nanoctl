@@ -1,0 +1,418 @@
+use super::*;
+use Color as C;
+use Page::*;
+use rune::{Curve, Easing};
+
+pub fn button(label: &'static str, primary: bool, welcome: bool) -> El {
+    let (bg, hover) = if primary {
+        (C::WHITE, C::srgb(0xe6e5e3))
+    } else if welcome {
+        (C::srgb(0x2a2a28), C::srgb(0x353533))
+    } else {
+        (C::srgba(0xffffff1f), C::srgba(0xffffff2e))
+    };
+    let transition = Curve::tween(0.15, Easing::cubic(0.25, 0.1, 0.25, 1.));
+    el().key(label)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2., 2., C::srgb(0x8fcaff))
+        .size(if welcome { 196. } else { 168. }, 42.)
+        .center()
+        .radius(8.)
+        .fill(bg)
+        .hover_motion(transition, transition)
+        .press_motion(transition, transition)
+        .hover_fill(hover)
+        .press_scale(0.975)
+        .child(
+            text(label)
+                .font(TextStyle::new(14., 500.).tracking(-0.14))
+                .color(C::srgb(if primary { 0x16110e } else { 0xf5f5f4 })),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            #[cfg(target_os = "macos")]
+            if label == "Disconnect" {
+                s.stream = None;
+                s.flow = Flow::default();
+                return;
+            }
+            s.flow.time = tx.clock() as f32;
+            s.activate(label);
+        })
+}
+
+fn account(f: &Flow) -> El {
+    row()
+        .center()
+        .gap(10.)
+        .h(40.)
+        .pl(6.)
+        .pr(16.)
+        .radius(20.)
+        .fill(C::srgba(0xffffff14))
+        .border(1., C::srgba(0xffffff1f))
+        .child(
+            el().size(26., 26.)
+                .center()
+                .radius(13.)
+                .fill(C::srgb(0xe79a76))
+                .child(
+                    text(if f.switched { "S" } else { "A" })
+                        .font(TextStyle::new(13., 500.))
+                        .color(C::srgb(0x241511)),
+                ),
+        )
+        .child(
+            text(if f.switched {
+                "sam@example.com"
+            } else {
+                "alex@example.com"
+            })
+            .font(TextStyle::new(14., 400.))
+            .color(C::WHITE),
+        )
+}
+
+fn startup(f: &Flow) -> El {
+    let [x, tint, _] = f.switch_pose();
+    row()
+        .center()
+        .gap(22.)
+        .h(49.)
+        .pl(16.)
+        .pr(12.)
+        .radius(12.)
+        .fill(C::srgba(0xffffff14))
+        .border(1., C::srgba(0xffffff1f))
+        .child(
+            text("Start nanoctl when I sign in")
+                .font(TextStyle::new(15., 400.))
+                .color(C::WHITE),
+        )
+        .child(
+            el().key("startup")
+                .role("switch")
+                .label("Start nanoctl when I sign in")
+                .checked(!f.startup_off)
+                .disabled(f.page != Startup || f.exit.is_some())
+                .focusable(true)
+                .size(42., 25.)
+                .radius(13.)
+                .fill(C::WHITE.alpha(0.2 + 0.8 * tint))
+                .child(
+                    el().size(19., 19.)
+                        .radius(10.)
+                        .absolute(3. + 17. * x, 3.)
+                        .fill(C::WHITE.mix(C::srgb(0x16110e), tint)),
+                )
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.flow.time = tx.clock() as f32;
+                    s.flow.toggle();
+                }),
+        )
+}
+
+fn copy(
+    page: Page,
+    off: bool,
+    width: f32,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match page {
+        Welcome => (
+            "Welcome to",
+            "Lightweight, fast remote control and gaming.",
+            "Set up this computer",
+            "Connect to my computer",
+        ),
+        Missing => (
+            "nanoctl runs on Tailscale",
+            "It’s a private network for your devices,\nfree for personal use.",
+            "",
+            "Install Tailscale",
+        ),
+        Installing => ("Installing Tailscale", "Hang tight.", "", ""),
+        Fresh => (
+            "Sign in to Tailscale",
+            "Use the same account on every device.",
+            "",
+            "Sign in",
+        ),
+        SignedOut => (
+            "You already have Tailscale",
+            "Sign in with the same account you use\non your other devices.",
+            "",
+            "Sign in",
+        ),
+        Account => (
+            "You already have Tailscale",
+            "Use this same account on every device.",
+            "Switch account",
+            "Continue",
+        ),
+        Warn => (
+            "Switch accounts?",
+            "This switches Tailscale for your\nwhole computer, not just nanoctl.",
+            "Cancel",
+            "Switch",
+        ),
+        Browser => (
+            "Finish in your browser",
+            "We’ll be right here.",
+            "Cancel",
+            "",
+        ),
+        SignedIn => (
+            "You’re connected",
+            "Use this same account on every device.",
+            "Switch account",
+            "Continue",
+        ),
+        Checking => ("Checking HTTPS", "One second.", "", ""),
+        Https => (
+            "One more click",
+            if width >= 455. {
+                "Turn on HTTPS so your devices can connect securely. It makes\nthis computer’s Tailscale name public, not the computer."
+            } else {
+                "Turn on HTTPS so your devices can\nconnect securely. It makes this computer’s\nTailscale name public, not the computer."
+            },
+            "",
+            "Open Tailscale",
+        ),
+        Enable => (
+            "Click Enable",
+            "It’s on the page we just opened.",
+            "Cancel",
+            "",
+        ),
+        Certificate => (
+            "Securing this computer",
+            "Getting its certificate. This can take a few seconds.",
+            "",
+            "",
+        ),
+        Enabled => ("HTTPS is already on", "Nothing to do here.", "", "Continue"),
+        Locked => (
+            "You’re all locked in",
+            "You won’t have to do that again.",
+            "",
+            "Continue",
+        ),
+        Controller => (
+            "Playing with a controller?",
+            "We’ll add a small driver so your games can see it.",
+            "Not now",
+            "Add it",
+        ),
+        Adding => ("Adding controller support", "Hang tight.", "", ""),
+        DriverPresent => (
+            "Controllers are ready",
+            "The driver’s already here. Nothing to do.",
+            "",
+            "Continue",
+        ),
+        Ready => (
+            "Controllers are ready",
+            "Xbox and PlayStation controllers both work.",
+            "",
+            "Continue",
+        ),
+        Startup | Sunrise => (
+            "Start with your PC",
+            if off {
+                "You’ll have to open nanoctl yourself each time."
+            } else {
+                "So you never have to open it yourself."
+            },
+            "",
+            "Continue",
+        ),
+        Finding => ("Finding your computers", "One second.", "", ""),
+        Empty => (
+            "No computers found",
+            "We couldn’t find any nanoctl hosts on your Tailnet.\nSet one up with this Tailscale account, then try again.",
+            "Switch account",
+            "Try again",
+        ),
+    }
+}
+
+pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> El {
+    let age = f.age();
+    let delay = if f.page == Empty && f.previous == Finding {
+        0.48
+    } else {
+        0.
+    };
+    let (page, elapsed, leaving) = if f.page == Sunrise {
+        (Startup, age, true)
+    } else if f.exit.is_some() {
+        if f.unlock_age() < 1.05 {
+            (f.page, age, true)
+        } else {
+            (Welcome, f.unlock_age() - 1.05, false)
+        }
+    } else if f.page == Welcome {
+        (Welcome, 1., false)
+    } else if f.previous == Welcome {
+        if age < 1.75 {
+            (Welcome, age, true)
+        } else {
+            (f.page, age - 1.75, false)
+        }
+    } else if age < delay + 0.23 {
+        (f.previous, (age - delay).max(0.), true)
+    } else {
+        (f.page, age - delay - 0.23, false)
+    };
+    let welcome = page == Welcome;
+    let narrow = w <= 520.;
+    let (heading, description, first, second) = copy(page, f.startup_off, w);
+    let title_size = if narrow { 28. } else { 38. };
+    let title = text(heading)
+        .font(TextStyle::new(title_size, 400.).tracking(-0.036 * title_size))
+        .color(C::srgb(0xf5f5f4));
+    let title = if welcome {
+        row().center().gap(9.).child(title).child(
+            el().center()
+                .size(if narrow { 108. } else { 152.5 }, title_size * 1.34 + 2.)
+                .radius(9.)
+                .fill(C::srgb(0x1a1a19))
+                .border(1., C::srgb(0x30302e))
+                .child(
+                    text("nanoctl")
+                        .font(
+                            TextStyle::new(title_size * 0.86, 400.)
+                                .mono()
+                                .tracking(-0.04 * title_size * 0.86),
+                        )
+                        .color(C::WHITE),
+                ),
+        )
+    } else {
+        title
+    };
+    let has_link = matches!(page, Account | Missing | SignedOut);
+    let inline_link = page == Account && w >= 414.;
+    let mut sub = if inline_link { row().gap(3.5) } else { col() }.center();
+    let font = TextStyle::new(15., 400.).tracking(-0.02);
+    let color = C::srgb(if welcome { 0xb3b2af } else { 0xcfd3de });
+    for line in description.lines() {
+        sub = sub.child(text(line).font(font).color(color).h(21.75));
+    }
+    if has_link {
+        sub = sub.child(
+            text("Why Tailscale?")
+                .key("why")
+                .decorations(vec![rune::Span::new(0, 14).underline(C::srgba(0xffffff66))])
+                .role("link")
+                .focusable(true)
+                .font(font)
+                .color(C::WHITE)
+                .h(21.75)
+                .on_press(|_: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(
+                        "https://github.com/extoci/nanoctl/blob/master/docs/FAQ.md#why-tailscale",
+                    );
+                }),
+        );
+    }
+    let stacked = narrow && welcome;
+    let mut actions = if stacked { col() } else { row() }.gap(10.).center();
+    for (label, primary) in [(first, welcome), (second, !welcome)] {
+        if !label.is_empty() {
+            let b = button(label, primary, welcome).disabled(leaving);
+            actions = actions.child(if stacked { b.w(w - 32.) } else { b });
+        }
+    }
+    let bottom = h - if narrow { 24. } else { 42. };
+    let buttons_y = bottom - if stacked { 94. } else { 42. };
+    let extra = if page.account() {
+        56.
+    } else if page == Startup {
+        67.
+    } else {
+        0.
+    };
+    let lines = description.lines().count() as f32 + if has_link && !inline_link { 1. } else { 0. };
+    let sub_y = buttons_y - 26. - extra - lines * 21.75;
+    let mut layers = Vec::with_capacity(4);
+    let mut layer = |key: &'static str, child: El, y: f32, i: f32| {
+        let progress = |duration: f32| {
+            if leaving {
+                1. - Easing::EASE_IN.eval((elapsed / 0.22).min(1.))
+            } else {
+                Easing::cubic(0.2, 0.7, 0.2, 1.)
+                    .eval(((elapsed - 0.07 * i) / duration).clamp(0., 1.))
+            }
+        };
+        let t = progress(0.6);
+        if t > 0. {
+            let item = el()
+                .key(key)
+                .w(w)
+                .center()
+                .absolute(0., y + 14. * (1. - progress(0.7)))
+                .opacity(t)
+                .child(child);
+            layers.push(item);
+        }
+    };
+    layer(
+        "heading",
+        title,
+        sub_y - 8. - title_size * 1.25 + if welcome { -2. } else { -0.5 },
+        0.,
+    );
+    layer("description", sub, sub_y + 1.5, 1.);
+    if page.account() {
+        layer("account", account(f), buttons_y - 64., 3.);
+    }
+    if page == Startup {
+        layer("launch", startup(f), buttons_y - 73., 2.);
+    }
+    // In the setup panel the buttons are child five, outside the CSS stagger.
+    layer("actions", actions, buttons_y, if welcome { 2. } else { 0. });
+    root = root.children(layers);
+    let hiding_back = f.exit.is_some() || f.page == Sunrise;
+    let back_age = if hiding_back {
+        age
+    } else {
+        f.time - f.zoom_start - 1.75
+    };
+    let progress = Easing::cubic(0.25, 0.1, 0.25, 1.).eval((back_age / 0.3).clamp(0., 1.));
+    let back_alpha = if hiding_back { 1. - progress } else { progress };
+    if !welcome && back_alpha > 0. {
+        root = root.child(
+            el().key("Back")
+                .opacity(back_alpha)
+                .disabled(hiding_back)
+                .role("button")
+                .label("Back")
+                .focusable(true)
+                .size(32., 32.)
+                .absolute(10., 7.)
+                .center()
+                .radius(8.)
+                .hover_fill(C::srgba(0xffffff1a))
+                .press_scale(0.975)
+                .child(
+                    rune::canvas(rune::Shape::new().stroke(
+                        [[10., 3.], [5., 8.], [10., 13.]],
+                        1.6,
+                        C::srgb(0xcfd3de),
+                    ))
+                    .size(16., 16.),
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if reduced_motion {
+                        s.flow.restart();
+                    } else {
+                        s.flow.time = tx.clock() as f32;
+                        s.flow.back();
+                    }
+                }),
+        );
+    }
+    root
+}
