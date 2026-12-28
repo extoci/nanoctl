@@ -127,7 +127,10 @@ else
   cp "$temporary/nanoctl" "$candidate"
   chmod 755 "$candidate"
 fi
-"$candidate" --version >/dev/null || fail "candidate binary could not run"
+candidate_version="$("$candidate" --version)" || fail "candidate binary could not run"
+if [ -n "$app" ] && [ "$VERSION" != latest ]; then
+  [ "$candidate_version" = "nanoctl ${VERSION#v}" ] || fail "downloaded app does not match $VERSION"
+fi
 
 config_output="$("$candidate" paths)" || fail "candidate could not report its configuration path"
 case "$config_output" in

@@ -266,6 +266,21 @@ describeUnix("macOS app installer", () => {
     expect((await readdir(join(home, ".local/bin"))).toSorted()).toEqual(["nanoctl"]);
   });
 
+  test("refuses a different app version before stopping the Mac host", async () => {
+    const { home, app, environment, release } = await appFixture("3.0.1");
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    const calls = Bun.file(join(home, "service-calls"));
+    const before = await calls.text();
+    const update = { ...environment, NANOCTL_VERSION: "v3.1.0-alpha.1", NANOCTL_UPDATE: "1" };
+    await release("3.1.0-alpha.2");
+    expect((await installUnix(update, app)).exit).not.toBe(0);
+    expect(await calls.text()).toBe(before);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 3.0.1\n");
+    await release("3.1.0-alpha.1");
+    expect((await installUnix(update, app)).exit).toBe(0);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 3.1.0-alpha.1\n");
+  });
+
   test("replaces the single program of an older release and puts it back on failure", async () => {
     const { home, source, app, apps, environment, link, release } = await appFixture();
     expect((await installUnix(environment, source)).exit).toBe(0);
