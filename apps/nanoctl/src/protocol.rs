@@ -174,6 +174,14 @@ pub fn end_reason(reason: String, by: Option<String>) -> String {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hot: [u32; 2],
+    pub rgba: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code, non_snake_case)]
 pub enum ServerMessage {
@@ -218,6 +226,11 @@ pub enum ServerMessage {
         /// The device that took over, from hosts that say so.
         #[serde(default)]
         by: Option<String>,
+    },
+    #[serde(rename = "cursor")]
+    Cursor {
+        position: Option<[f32; 2]>,
+        image: Option<CursorImage>,
     },
     #[serde(rename = "av1-encoder")]
     Av1Encoder { software: bool },

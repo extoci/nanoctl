@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 5;
 const ICON: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
+const FRAME: u32 = WM_APP + 6;
 const CHANGE: u32 = WM_APP + 4;
 static EVENTS: OnceLock<(isize, mpsc::Sender<Event>)> = OnceLock::new();
 enum Event {
@@ -273,11 +274,17 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
                 EXIT => break,
-                WM_TIMER => {
+                WM_TIMER | FRAME => {
+                    KillTimer(hwnd, 1);
                     if !toast.as_mut().is_some_and(|t| t.show(hwnd)) {
-                        KillTimer(hwnd, 1);
                         ShowWindow(hwnd, SW_HIDE);
                         toast = None;
+                    } else if toast.as_ref().is_some_and(Toast::moving)
+                        && windows::Win32::Graphics::Dwm::DwmFlush().is_ok()
+                    {
+                        PostMessageW(hwnd, FRAME, 0, 0);
+                    } else {
+                        SetTimer(hwnd, 1, 16, None);
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -297,15 +304,12 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                                 current = Some(v);
                             }
                             Event::Ended(id) if id == latest => {
-                                toast = current
-                                    .as_ref()
-                                    .filter(|v| v.stop.borrow().as_str() == "viewer-ended")
-                                    .map(|v| Toast::new(v, true));
+                                toast = current.as_ref().map(|v| Toast::new(v, true));
                                 current = None;
                             }
                             _ => continue,
                         }
-                        SetTimer(hwnd, 1, 16, None);
+                        SetTimer(hwnd, 1, 10, None);
                         let title = current
                             .as_ref()
                             .map(|v| format!("nanoctl · {} connected", v.name))

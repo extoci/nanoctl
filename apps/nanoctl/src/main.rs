@@ -77,10 +77,34 @@ fn ease(t: f32) -> f32 {
     }
 }
 
+#[cfg(windows)]
+fn set_window_icon() {
+    use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+    unsafe {
+        // This runs on Rune's UI thread after it creates the top-level window.
+        let hwnd = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let module = GetModuleHandleW(std::ptr::null());
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(module, 1usize as _, IMAGE_ICON, size, size, LR_SHARED);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let now = now as f32;
     if !s.launched {
         s.launched = true;
+        #[cfg(windows)]
+        if !rune::is_headless() {
+            set_window_icon();
+        }
         if !rune::is_headless()
             && matches!(s.flow.preview, flow::Preview::Live)
             && s.flow.page == Page::Welcome
@@ -295,6 +319,11 @@ fn main() {
         )
     };
     let app = App::new(spec);
+    #[cfg(target_os = "macos")]
+    let app = app.chrome(rune::Chrome {
+        full_size_content: false,
+        ..rune::Chrome::DEFAULT
+    });
     // Show the newest picture at every refresh. The default lines up to two more behind it.
     #[cfg(windows)]
     let app = {

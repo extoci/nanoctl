@@ -122,6 +122,10 @@ pub struct Viewer {
     enlarge: bool,
     /// The size last drawn, to place the pointer on the picture.
     window: Cell<(f32, f32)>,
+    remote_cursor: Option<Option<[f32; 2]>>,
+    cursor_image: Option<(rune::Pixels, [f32; 2], f32, f32)>,
+    active_codec: Option<&'static str>,
+    wheel_remainder: (f64, f64),
     stats: Option<String>,
     encoder_notice: Option<(&'static str, f32)>,
     full_screen: bool,
@@ -376,6 +380,10 @@ impl Viewer {
             report: None,
             did: None,
             window: Cell::default(),
+            remote_cursor: None,
+            cursor_image: None,
+            active_codec: None,
+            wheel_remainder: (0., 0.),
             stats: None,
             encoder_notice: None,
             full_screen: false,
@@ -394,6 +402,10 @@ impl Viewer {
         ));
         // The tile is already full size, so only the wait starts over.
         self.opened = now - GROW;
+        self.remote_cursor = None;
+        self.cursor_image = None;
+        self.active_codec = None;
+        self.wheel_remainder = (0., 0.);
         self.encoder_notice = None;
         self.stage = Stage::Connecting;
         self.seen = false;
@@ -588,6 +600,38 @@ impl Viewer {
                     self.dropped = Some(reason);
                 }
                 Update::Ended(reason) => self.stop(&reason, now),
+                Update::Cursor(pos, image) => {
+                    use base64::Engine;
+                    if let Some(img) = image {
+                        if !(1..=128).contains(&img.width)
+                            || !(1..=128).contains(&img.height)
+                            || img.rgba.len() > 88_000
+                            || img.hot[0] >= img.width
+                            || img.hot[1] >= img.height
+                        {
+                            continue;
+                        }
+                        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(img.rgba)
+                        else {
+                            continue;
+                        };
+                        if bytes.len() != (img.width * img.height * 4) as usize {
+                            continue;
+                        }
+                        let pixels = rune::Pixels::new();
+                        pixels.set(img.width, img.height, bytes);
+                        self.cursor_image = Some((
+                            pixels,
+                            img.hot.map(|n| n as f32),
+                            img.width as f32,
+                            img.height as f32,
+                        ));
+                    }
+                    if pos.is_none() || self.cursor_image.is_some() {
+                        self.remote_cursor = Some(pos);
+                    }
+                }
+                Update::ActiveCodec(codec) => self.active_codec = Some(codec),
                 Update::EncoderNotice(notice) => {
                     self.encoder_notice = notice.map(|text| (text, now + 5.));
                 }
@@ -962,11 +1006,35 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
             }
             let speed = f64::from(v.choices.scroll_speed) / 100.;
             let limit = |d: f64| (d * speed).clamp(-2400., 2400.);
+            let (mut dx, mut dy) = (limit(dx), limit(dy));
+            if matches!(delta, WheelDelta::Points { .. })
+                && v.target.os.eq_ignore_ascii_case("windows")
+            {
+                // Rune sends logical points. Match the size of the displayed desktop, then
+                // carry the fractional part of each Windows wheel unit across events.
+                let scale = v
+                    .stream
+                    .as_ref()
+                    .and_then(Stream::size)
+                    .map_or(1., |(w, h)| {
+                        f64::from((w / v.width()).max(h / v.window.get().1).clamp(1., 4.))
+                    });
+                let units = |points: f64, carry: &mut f64| {
+                    let raw = (points * scale * 1.2 + *carry).clamp(-2400., 2400.);
+                    *carry = raw - raw.round();
+                    raw.round() / 1.2
+                };
+                dx = units(dx, &mut v.wheel_remainder.0);
+                dy = units(dy, &mut v.wheel_remainder.1);
+                if dx == 0. && dy == 0. {
+                    return true;
+                }
+            }
             let (bytes, len) = if v.locked() {
-                encode_wheel_relative_stack(limit(dx), limit(dy))
+                encode_wheel_relative_stack(dx, dy)
             } else {
                 let (x, y) = v.place(v.pointer);
-                encode_wheel_stack(x, y, limit(dx), limit(dy))
+                encode_wheel_stack(x, y, dx, dy)
             };
             v.send(&bytes[..len]);
             #[cfg(any(target_os = "macos", windows))]
@@ -1018,13 +1086,34 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
                 .fill(Color::BLACK)
                 .native_surface(&stream.surface, SurfaceFit::Fit)
                 .hit()
-                // A Mac draws its cursor into the picture. Windows leaves it out.
-                .cursor(if v.mac() && v.arrived(now) {
-                    Cursor::Hidden
-                } else {
-                    Cursor::Default
-                }),
+                // Older Windows hosts send no cursor. Keep local feedback for them.
+                .cursor(
+                    if (v.mac() || v.remote_cursor.is_some()) && v.arrived(now) {
+                        Cursor::Hidden
+                    } else {
+                        Cursor::Default
+                    },
+                ),
         );
+        if let Some(Some([x, y])) = v.remote_cursor
+            && let Some((pixels, hot, cw, ch)) = &v.cursor_image
+            && let Some((vw, vh)) = stream.size()
+            && v.arrived(now)
+            && (0. ..=1.).contains(&x)
+            && (0. ..=1.).contains(&y)
+        {
+            let fit = (room / vw).min(h / vh);
+            let scale = fit.clamp(0.55, 1.5);
+            root = root.child(
+                el().key("remote-cursor")
+                    .pixels(pixels)
+                    .size(cw * scale, ch * scale)
+                    .absolute(
+                        room * 0.5 + (x - 0.5) * vw * fit - hot[0] * scale,
+                        h * 0.5 + (y - 0.5) * vh * fit - hot[1] * scale,
+                    ),
+            );
+        }
         if v.stage == Stage::Retrying {
             root = root.child(
                 el().key("dim")
@@ -1395,7 +1484,7 @@ fn picture(v: &Viewer) -> El {
     ));
     const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
-    const CODEC: [Option<&str>; 4] = [None, Some("av1"), Some("hevc"), Some("h264")];
+    const CODEC: [&str; 3] = ["av1", "hevc", "h264"];
     body.child(heading("Frames per second"))
         .child(segments(
             "fps",
@@ -1413,13 +1502,15 @@ fn picture(v: &Viewer) -> El {
         .child(heading("Video format"))
         .child(segments(
             "codec",
-            &["Auto", "AV1", "HEVC", "H.264"],
-            CODEC.iter().position(|codec| *codec == p.codec.as_deref()),
+            &["AV1", "HEVC", "H.264"],
+            CODEC
+                .iter()
+                .position(|codec| *codec == v.active_codec.or(p.codec.as_deref()).unwrap_or("av1")),
             |s, i, tx| {
-                let codec = CODEC[i].map(str::to_owned);
+                let codec = Some(CODEC[i].to_owned());
                 let now = tx.clock() as f32;
                 let Some(v) = &s.viewer else { return };
-                if v.choices.picture.codec == codec {
+                if v.choices.picture.codec == codec && v.active_codec == codec.as_deref() {
                     return;
                 }
                 pick(s, |choices| choices.picture.codec = codec);
@@ -1567,7 +1658,7 @@ fn pads(v: &Viewer) -> El {
             .child(heading("The other computer sees"));
         // Auto follows the real controller as closely as that computer can.
         for (kind, name) in [
-            (0, "Automatic"),
+            (0, "Match controller"),
             (3, "DualSense"),
             (2, "DualShock 4"),
             (1, "Xbox 360"),

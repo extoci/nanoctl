@@ -74,6 +74,8 @@ pub struct StreamStats {
 #[allow(dead_code)]
 pub enum Event {
     Progress(&'static str),
+    Cursor(Option<[f32; 2]>, Option<crate::protocol::CursorImage>),
+    ActiveCodec(&'static str),
     EncoderNotice(Option<&'static str>),
     Host(Box<HostInfo>),
     Frame {
@@ -1432,6 +1434,7 @@ async fn connect_once_with_direct_udp(
     {
         let mut query = socket_url.query_pairs_mut();
         query.append_pair("udp", "1");
+        query.append_pair("cursor", "1");
         query.append_pair("codecs", &offered.join(","));
         // Auto can offer AV1 first too. Only an explicit choice permits CPU encoding.
         if settings.codec.as_deref() == Some("av1") && offered.first() == Some(&"av1") {
@@ -1647,6 +1650,7 @@ async fn connect_once_with_direct_udp(
                         ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                         ServerMessage::Hello { .. }
                         | ServerMessage::Clipboard { .. }
+                        | ServerMessage::Cursor { .. }
                         | ServerMessage::Av1Encoder { .. }
                         | ServerMessage::Recording { .. }
                         | ServerMessage::UdpFeedback { .. } => {}
@@ -1665,6 +1669,7 @@ async fn connect_once_with_direct_udp(
     let codec = codec_from_str(&ready_codec)
         .filter(|codec| codecs.contains(&codec_id(*codec)))
         .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
+    let _ = events.send(Event::ActiveCodec(codec_id(codec))).await;
     let notice = match (settings.codec.as_deref(), codec) {
         (Some("av1"), Codec::Hevc) => Some("AV1 unavailable. Using HEVC."),
         (Some("av1"), Codec::H264) => Some("AV1 unavailable. Using H.264."),
@@ -1737,6 +1742,9 @@ async fn connect_once_with_direct_udp(
                         if let Ok(server) = serde_json::from_str::<ServerMessage>(&t) {
                             match server {
                                 ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
+                                ServerMessage::Cursor { position, image } => {
+                                    let _ = events.send(Event::Cursor(position, image)).await;
+                                }
                                 ServerMessage::Av1Encoder { software } => {
                                     let _ = events.send(Event::EncoderNotice(software.then_some(
                                         "Software AV1. Host CPU use may increase.",
@@ -2165,6 +2173,9 @@ async fn connect_once_with_direct_udp(
                                         let _ = feedback_tx.try_send(feedback);
                                     }
                                 }
+                            }
+                            ServerMessage::Cursor { position, image } => {
+                                let _ = events.send(Event::Cursor(position, image)).await;
                             }
                             ServerMessage::Av1Encoder { software } => {
                                 let _ = events.send(Event::EncoderNotice(software.then_some(

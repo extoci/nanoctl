@@ -79,8 +79,10 @@ cargo run --release --features rune/tooling -- --script setup.json --video setup
 
 ### AV1 on Windows
 
-Auto offers AV1 first when the graphics card supports AV1 Main and Windows has a
+The viewer offers AV1 first when the graphics card supports AV1 Main and Windows has a
 compatible Media Foundation decoder. The host can still prefer another format.
-Check **Show stats** for the active format. If AV1 decoding fails, reconnect
+The video format control shows the active format. Selecting AV1 allows the host
+to use its CPU if the hardware encoder fails. The viewer warns when this happens.
+The default connection only requests hardware AV1. If AV1 decoding fails, reconnect
 recovery excludes it for that session. HEVC still requires hardware support.
 H.264 can run on the CPU.
