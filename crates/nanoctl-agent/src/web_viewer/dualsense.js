@@ -1,4 +1,4 @@
-// Match apps/desktop/src/dualsense.rs. WebHID carries the report ID separately.
+// Match apps/nanoctl/src/dualsense.rs. WebHID carries the report ID separately.
 const filters = [0x0ce6, 0x0df2].map((productId) => ({
   vendorId: 0x054c,
   productId,

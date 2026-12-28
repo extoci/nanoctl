@@ -160,14 +160,6 @@ impl Default for FeatureConfig {
 
 impl AgentConfig {
     pub fn default_path() -> Result<PathBuf> {
-        #[cfg(feature = "prealpha")]
-        if cfg!(feature = "prealpha") {
-            return Ok(crate::prealpha::root().join("config.toml"));
-        }
-        Self::published_path()
-    }
-
-    pub fn published_path() -> Result<PathBuf> {
         let dirs = ProjectDirs::from("dev", "nanoctl", "nanoctl")
             .context("operating system has no configuration directory")?;
         Ok(dirs.config_dir().join("config.toml"))

@@ -3,7 +3,6 @@ mod art;
 mod toast;
 use std::{
     os::windows::ffi::OsStrExt,
-    path::PathBuf,
     process::Command,
     ptr::null_mut,
     sync::{
@@ -141,13 +140,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
 }
 
-fn app() -> PathBuf {
-    crate::prealpha::root()
-        .with_file_name("Programs")
-        .join("nanoctl Pre-alpha")
-        .join("nanoctl.exe")
-}
-
+/// The host runs with administrator rights. The window must not, so Explorer starts it.
 fn open() {
     unsafe {
         let window = FindWindowW(wide("RuneWindow").as_ptr(), wide("nanoctl").as_ptr());
@@ -159,7 +152,7 @@ fn open() {
             return;
         }
     }
-    if let Err(error) = Command::new(app()).spawn() {
+    if let Err(error) = crate::open_app() {
         tracing::warn!(%error, "Could not open nanoctl");
     }
 }
@@ -215,7 +208,7 @@ unsafe fn menu(hwnd: HWND, viewer: Option<&Viewer>) {
 unsafe fn run(ready: mpsc::SyncSender<isize>) {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let name = wide("nanoctl.prealpha.tray");
+        let name = wide("nanoctl.tray");
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(null_mut()),
             lpfnWndProc: Some(procedure),
@@ -248,7 +241,12 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
             RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             Ordering::Relaxed,
         );
-        let path: Vec<_> = app().as_os_str().encode_wide().chain([0]).collect();
+        let path: Vec<_> = std::env::current_exe()
+            .unwrap_or_default()
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -262,7 +260,7 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
         if !owned {
             icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
         }
-        let tip = wide("nanoctl Pre-alpha");
+        let tip = wide("nanoctl");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(NIM_ADD, &icon);
         let (tx, rx) = mpsc::channel();
@@ -311,7 +309,7 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                         let title = current
                             .as_ref()
                             .map(|v| format!("nanoctl · {} connected", v.name))
-                            .unwrap_or_else(|| "nanoctl Pre-alpha".into());
+                            .unwrap_or_else(|| "nanoctl".into());
                         let tip = wide(&title);
                         icon.szTip[..tip.len()].copy_from_slice(&tip);
                         Shell_NotifyIconW(NIM_MODIFY, &icon);

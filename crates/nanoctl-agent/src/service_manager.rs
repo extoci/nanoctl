@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-async fn wait_for_service_running(timeout: Duration) -> Result<()> {
+pub(crate) async fn wait_for_service_running(timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         if crate::service_control::service_is_running_default()? {
@@ -280,6 +280,54 @@ pub(crate) fn set_update_channel(
     })
 }
 
+pub(crate) fn starts_at_sign_in() -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    return Ok(macos_service::plist_path()?.is_file());
+    #[cfg(not(target_os = "macos"))]
+    Ok(task_status()?.is_some_and(|task| task.task_enabled && task.sign_in_enabled))
+}
+
+/// Start the sign-in task without touching its settings, which works without administrator rights.
+#[cfg(windows)]
+pub(crate) fn start_unchanged_task() -> Result<()> {
+    let output = windows_powershell(
+        "$ErrorActionPreference='Stop'; Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\'",
+    )?;
+    if !output.status.success() {
+        return Err(scheduler_failure(&output));
+    }
+    Ok(())
+}
+
+/// Sharing as the app offers it. Leaves a host that is already running alone.
+pub(crate) async fn share(mode: crate::helper::Share, config_path: &Path) -> Result<()> {
+    use crate::helper::Share;
+    if mode == Share::Off {
+        return run_service_action(ServiceAction::Off, None, config_path).await;
+    }
+    let at_sign_in = mode == Share::Always;
+    #[cfg(target_os = "macos")]
+    {
+        macos_service::share(at_sign_in).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if task_status()?.is_none() {
+            let options = crate::windows_install::InstallOptions {
+                no_service: !at_sign_in,
+                yes: true,
+                ..Default::default()
+            };
+            return crate::windows_install::run_install(options, None, config_path).await;
+        }
+        set_sign_in_enabled(at_sign_in)?;
+        if !running()? {
+            start_task()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ServiceAction {
     Status,
@@ -333,6 +381,14 @@ pub(crate) fn parse_launchctl_pid(output: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// The app that a program belongs to, when it is one of nanoctl's.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn app_bundle(program: &Path) -> Option<std::path::PathBuf> {
+    let app = program.parent()?.parent()?.parent()?;
+    (program.starts_with(app.join("Contents/MacOS")) && app.file_name()? == "Nanoctl.app")
+        .then(|| app.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -464,21 +520,39 @@ mod macos_service {
         Ok(())
     }
 
-    pub(super) async fn service_on() -> Result<()> {
-        let domain = gui_domain()?;
-        let target = format!("{domain}/{LABEL}");
+    pub(super) async fn share(at_sign_in: bool) -> Result<()> {
+        if !crate::service_control::service_is_running_default()? {
+            service_on().await?;
+        }
         let plist = plist_path()?;
+        if !at_sign_in {
+            // launchd keeps the loaded job until sign-out and only reads the file at sign-in.
+            if plist.is_file() {
+                fs::remove_file(&plist)?;
+            }
+        } else if !plist.is_file() {
+            write_plist(&plist)?;
+        }
+        Ok(())
+    }
+
+    fn write_plist(plist: &Path) -> Result<()> {
         if let Some(parent) = plist.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
+        fs::write(plist, render_launchd_plist(&resolved_service_binary()?))
+            .with_context(|| format!("cannot write {}", plist.display()))?;
+        fs::set_permissions(plist, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot set permissions on {}", plist.display()))
+    }
+
+    pub(super) async fn service_on() -> Result<()> {
+        let domain = gui_domain()?;
+        let target = format!("{domain}/{LABEL}");
+        let plist = plist_path()?;
         if !plist.is_file() {
-            let binary = resolved_service_binary()?;
-            let contents = render_launchd_plist(&binary);
-            fs::write(&plist, contents)
-                .with_context(|| format!("cannot write {}", plist.display()))?;
-            fs::set_permissions(&plist, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("cannot set permissions on {}", plist.display()))?;
+            write_plist(&plist)?;
         }
         if launchctl_print(&target)?.is_none() {
             let plist_str = plist.to_string_lossy().into_owned();
@@ -533,8 +607,21 @@ mod macos_service {
             fs::remove_file(&plist)
                 .with_context(|| format!("cannot remove {}", plist.display()))?;
         }
+        // The command is a link into the app, so find the app before removing the link.
+        let mut apps: Vec<_> = installed_binary_paths()?
+            .into_iter()
+            .chain(std::env::current_exe().ok())
+            .filter_map(|path| app_bundle(&fs::canonicalize(path).ok()?))
+            .collect();
+        apps.dedup();
+        for app in apps {
+            if app.exists() {
+                fs::remove_dir_all(&app)
+                    .with_context(|| format!("cannot remove {}", app.display()))?;
+            }
+        }
         for binary in installed_binary_paths()? {
-            if binary.exists() {
+            if binary.symlink_metadata().is_ok() {
                 fs::remove_file(&binary)
                     .with_context(|| format!("cannot remove {}", binary.display()))?;
             }
@@ -681,6 +768,7 @@ async fn service_on(
                 return crate::windows_install::run_install(
                     crate::windows_install::InstallOptions {
                         no_service: false,
+                        no_start: false,
                         auto_update: flag_auto_update,
                         cleanup_source: false,
                         yes: false,
@@ -801,6 +889,19 @@ fn onboard(config_path: &Path, fresh_install: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nanoctls_own_app_counts_as_its_bundle() {
+        let app = |path: &str| app_bundle(Path::new(path));
+        assert_eq!(
+            app("/Applications/Nanoctl.app/Contents/MacOS/nanoctl"),
+            Some("/Applications/Nanoctl.app".into())
+        );
+        assert_eq!(app("/Users/me/.local/bin/nanoctl"), None);
+        assert_eq!(app("/Applications/Other.app/Contents/MacOS/nanoctl"), None);
+        assert_eq!(app("/Nanoctl.app/Contents/Resources/nanoctl"), None);
+        assert_eq!(app("nanoctl"), None);
+    }
 
     #[test]
     fn auto_update_edit_preserves_existing_configuration() {

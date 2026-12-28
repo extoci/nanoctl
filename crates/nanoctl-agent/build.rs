@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(app_embedded)");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_app();
+    }
     #[cfg(feature = "x264")]
     build_x264();
     #[cfg(feature = "svt-av1")]
@@ -28,6 +32,24 @@ fn main() {
             .include("vendor/nvenc")
             .compile("nanoctl_win_nvenc");
     }
+}
+
+/// `NANOCTL_APP` names the built window program. Without it this builds the command line only.
+fn embed_app() {
+    println!("cargo:rerun-if-env-changed=NANOCTL_APP");
+    if let Some(app) = env::var_os("NANOCTL_APP").filter(|path| !path.is_empty()) {
+        let app = std::fs::canonicalize(&app)
+            .unwrap_or_else(|error| panic!("NANOCTL_APP {}: {error}", app.display()));
+        println!("cargo:rerun-if-changed={}", app.display());
+        println!("cargo:rustc-env=NANOCTL_APP={}", app.display());
+        println!("cargo:rustc-cfg=app_embedded");
+    }
+    for file in ["windows.rc", "nanoctl.manifest"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    embed_resource::compile_for("windows.rc", ["nanoctl"], embed_resource::NONE)
+        .manifest_optional()
+        .unwrap();
 }
 
 #[cfg(feature = "x264")]

@@ -33,9 +33,9 @@ impl OutlineBuilder for Outline {
 
 fn label(text: &str, size: f32, medium: bool, max: f32) -> (Path, f32) {
     let data: &[u8] = if medium {
-        include_bytes!("../../../../apps/rune/fonts/Geist-Medium.ttf")
+        include_bytes!("../../../../apps/nanoctl/assets/fonts/Geist-Medium.ttf")
     } else {
-        include_bytes!("../../../../apps/rune/fonts/Geist-Regular.ttf")
+        include_bytes!("../../../../apps/nanoctl/assets/fonts/Geist-Regular.ttf")
     };
     let font = Face::parse(data, 0).unwrap();
     let scale = size / font.units_per_em() as f32;

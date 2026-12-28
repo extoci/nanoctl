@@ -456,7 +456,6 @@ impl Switch {
     }
 
     /// Stops a recording that another process made and returns its file.
-    #[cfg(feature = "prealpha")]
     pub async fn collect(mut self) -> Result<PathBuf> {
         drop(self.stop.take());
         if let Some(keeper) = self.keeper.take() {
@@ -529,7 +528,6 @@ impl Switch {
 ///
 /// `file` holds one event per line. Released hosts only accept the phone's role, so the events
 /// carry it too and name their real platform beside it.
-#[cfg(feature = "prealpha")]
 pub async fn send(base: &str, id: RecordingId, file: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
