@@ -10,7 +10,7 @@ name: ci-rescue
 
 on:
   workflow_run:
-    workflows: [ci, iOS prototype, desktop macOS]
+    workflows: [ci, iOS prototype, app macOS]
     types: [completed]
 
 permissions:

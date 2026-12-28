@@ -33,15 +33,15 @@ jobs:
       - name: Check Cargo.lock freshness
         run: |
           cargo metadata --locked --manifest-path crates/nanoctl-agent/Cargo.toml --format-version 1 -q >/dev/null
-          cargo metadata --locked --manifest-path apps/desktop/Cargo.toml --format-version 1 -q >/dev/null
+          (cd apps/nanoctl && cargo metadata --locked --format-version 1 -q >/dev/null)
       - name: Check version consistency
         run: |
           v=$(jq -r .version package.json)
           [ "$(jq -r .version packages/protocol/package.json)" = "$v" ]
           grep -qF "version = \"$v\"" crates/nanoctl-agent/Cargo.toml
           grep -qF "version = \"$v\"" crates/nanoctl-agent/Cargo.lock
-          grep -qF "version = \"$v\"" apps/desktop/Cargo.toml
-          grep -qF "version = \"$v\"" apps/desktop/Cargo.lock
+          grep -qF "version = \"$v\"" apps/nanoctl/Cargo.toml
+          grep -qF "version = \"$v\"" apps/nanoctl/Cargo.lock
       - run: bun run fmt:check
       - run: bun run lint
       - run: bun run typecheck
@@ -62,7 +62,7 @@ jobs:
       agent: ${{ steps.detect.outputs.agent != 'false' && steps.reuse.outputs.reuse != 'true' }}
       agent-artifact: ${{ steps.passed.outputs.artifact }}
       cache-artifact: ${{ steps.cached.outputs.artifact }}
-      desktop: ${{ steps.detect.outputs.desktop }}
+      app: ${{ steps.detect.outputs.app }}
     steps:
       - name: Detect affected apps
         id: detect
@@ -74,29 +74,29 @@ jobs:
         run: |
           set -euo pipefail
           agent=true
-          desktop=true
+          app=true
           # The API lists at most 3000 files, and a rename also lists the path it left.
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$CHANGED_FILES" -lt 3000 ] &&
             files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" \
               --jq '.[] | .filename, (.previous_filename // empty)')" && [ -n "$files" ]; then
             agent=false
-            desktop=false
+            app=false
             while IFS= read -r file; do
               case "$file" in
                 apps/ios/* | docs/* | .github/workflows/ios.yml | README.md | AGENTS.md | LICENSE) ;;
-                apps/desktop/*) desktop=true ;;
+                apps/nanoctl/*) app=true ;;
                 crates/*) agent=true ;;
                 *)
                   agent=true
-                  desktop=true
+                  app=true
                   ;;
               esac
             done <<<"$files"
           fi
-          echo "agent=$agent desktop=$desktop"
+          echo "agent=$agent app=$app"
           {
             echo "agent=$agent"
-            echo "desktop=$desktop"
+            echo "app=$app"
           } >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The excluded paths are the ones the step above says cannot affect the agent.
@@ -106,7 +106,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           .github/scripts/content-pass.sh agent .
-          ':(exclude)apps/ios' ':(exclude)apps/desktop' ':(exclude)docs'
+          ':(exclude)apps/ios' ':(exclude)apps/nanoctl' ':(exclude)docs'
           ':(exclude).github/workflows/ios.yml'
           ':(exclude)README.md' ':(exclude)AGENTS.md' ':(exclude)LICENSE'
       # Only master saves the build caches that every pull request restores.
@@ -319,7 +319,7 @@ jobs:
           key: release-${{ matrix.runner }}
           workspaces: |
             crates/nanoctl-agent
-            apps/desktop
+            apps/nanoctl
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Exclude build outputs from Defender
         if: matrix.platform == 'windows'
@@ -327,54 +327,17 @@ jobs:
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
           Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\crates\nanoctl-agent\target"
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\apps\desktop\target"
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\apps\nanoctl\target"
           Add-MpPreference -ExclusionProcess cargo.exe
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
-      - name: Build agent (release)
-        run: cargo build --release --locked --features media --manifest-path crates/nanoctl-agent/Cargo.toml
-      - name: Build desktop (release)
-        run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
-      - name: Stage release assets
+      - name: Build the release asset
         shell: bash
-        run: |
-          set -euo pipefail
-          checksum() {
-            if command -v sha256sum >/dev/null; then
-              sha256sum "$1" >"$1.sha256"
-            else
-              shasum -a 256 "$1" >"$1.sha256"
-            fi
-          }
-
-          asset="nanoctl-${{ matrix.platform }}-${{ matrix.architecture }}"
-          if [[ "${{ matrix.platform }}" == windows ]]; then
-            asset="$asset.exe"
-          fi
-          cp "crates/nanoctl-agent/target/release/${{ matrix.binary }}" "$asset"
-          chmod +x "$asset"
-          "./$asset" --version
-          checksum "$asset"
-
-          if [[ "${{ matrix.platform }}" == macos ]]; then
-            packaging/macos/build-desktop-app.sh target/desktop/Nanoctl.app
-            desktop_asset="nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}.zip"
-            ditto -c -k --sequesterRsrc --keepParent target/desktop/Nanoctl.app "$desktop_asset"
-            test -s "$desktop_asset"
-            checksum "$desktop_asset"
-          else
-            desktop_asset="nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}.exe"
-            cp "apps/desktop/target/release/nanoctl-desktop.exe" "$desktop_asset"
-            chmod +x "$desktop_asset"
-            test -s "$desktop_asset"
-            checksum "$desktop_asset"
-          fi
+        run: packaging/release.sh dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nanoctl-release-${{ matrix.platform }}-${{ matrix.architecture }}
-          path: |
-            nanoctl-${{ matrix.platform }}-${{ matrix.architecture }}*
-            nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}*
+          path: dist/*
           if-no-files-found: error
           retention-days: 30
 
@@ -403,24 +366,21 @@ jobs:
           xcodebuild -project Nanoctl.xcodeproj -scheme Nanoctl -configuration Release \
             -destination 'generic/platform=iOS' -archivePath build/Nanoctl.xcarchive \
             CODE_SIGNING_ALLOWED=NO archive
-          rm -rf Payload Nanoctl-ios-unsigned.ipa Nanoctl-ios-unsigned.ipa.sha256
+          rm -rf Payload nanoctl-ios.ipa
           mkdir -p Payload
           cp -R build/Nanoctl.xcarchive/Products/Applications/Nanoctl.app Payload/Nanoctl.app
-          zip -qry Nanoctl-ios-unsigned.ipa Payload
-          test -s Nanoctl-ios-unsigned.ipa
-          shasum -a 256 Nanoctl-ios-unsigned.ipa >Nanoctl-ios-unsigned.ipa.sha256
+          zip -qry nanoctl-ios.ipa Payload
+          test -s nanoctl-ios.ipa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nanoctl-release-ios
-          path: |
-            apps/ios/Nanoctl-ios-unsigned.ipa
-            apps/ios/Nanoctl-ios-unsigned.ipa.sha256
+          path: apps/ios/nanoctl-ios.ipa
           if-no-files-found: error
           retention-days: 30
 
-  desktop-windows:
+  app-windows:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.desktop != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -430,8 +390,8 @@ jobs:
           toolchain: 1.96.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: desktop-windows
-          workspaces: apps/desktop
+          key: app-windows
+          workspaces: apps/nanoctl
           # A pull request's copy is over 1 GB, helps no other branch, and pushes shared caches out
           # of the 10 GB limit.
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -439,20 +399,13 @@ jobs:
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\apps\desktop\target"
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\apps\nanoctl\target"
           Add-MpPreference -ExclusionProcess cargo.exe
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
-      - name: Test desktop (Windows)
-        run: cargo test --manifest-path apps/desktop/Cargo.toml
-      - name: Build desktop exe (Windows)
-        run: cargo build --release --manifest-path apps/desktop/Cargo.toml
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nanoctl-desktop-windows-x64
-          path: apps/desktop/target/release/nanoctl-desktop.exe
-          if-no-files-found: error
-          retention-days: 14
+      - name: Test the app (Windows)
+        working-directory: apps/nanoctl
+        run: cargo test
 
   security:
     runs-on: ubuntu-latest

@@ -1,6 +1,17 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -64,7 +75,10 @@ esac
 [ "\${NANOCTL_TEST_CLEANUP_EXIT:-0}" = 0 ] || exit 1
 case "$1" in get_persistent) echo 77 ;; search) echo 42 ;; esac`,
     ),
-    command("uname", `case "$1" in -s) echo ${platform} ;; -m) echo x86_64 ;; esac`),
+    command(
+      "uname",
+      `case "$1" in -s) echo ${platform} ;; -m) echo ${platform === "Darwin" ? "arm64" : "x86_64"} ;; esac`,
+    ),
     command(
       "systemctl",
       `printf '%s\\n' "$*" >>"$HOME/service-calls"
@@ -216,6 +230,79 @@ testUnix("prints the macOS URL from its stable launch path", async () => {
 
   expect((await installUnix(environment, source)).exit).toBe(0);
   expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.0.0\n");
+});
+
+describeUnix("macOS app installer", () => {
+  async function appFixture(version = "1.0.0") {
+    const base = await fixture("Darwin");
+    const app = join(base.home, "../release/Nanoctl.app");
+    await mkdir(join(app, "Contents/MacOS"), { recursive: true });
+    const script = await Bun.file(base.source).text();
+    async function release(next: string) {
+      for (const name of ["nanoctl", "nanoctl-app"]) {
+        const path = join(app, "Contents/MacOS", name);
+        await writeFile(path, script.replace("nanoctl 1.0.0", `nanoctl ${next}`));
+        await chmod(path, 0o755);
+      }
+    }
+    await release(version);
+    const apps = join(base.home, "Applications");
+    const environment = { ...base.environment, NANOCTL_APP_DIR: apps };
+    const installed = join(apps, "Nanoctl.app/Contents/MacOS/nanoctl");
+    const link = join(base.home, ".local/bin/nanoctl");
+    return { ...base, app, apps, environment, installed, link, release };
+  }
+
+  test("puts one app in place and links the command into it", async () => {
+    const { home, app, apps, environment, installed, link, release } = await appFixture();
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    expect(await readlink(link)).toBe(installed);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.0.0\n");
+
+    await release("1.1.0");
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
+    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+    expect((await readdir(join(home, ".local/bin"))).toSorted()).toEqual(["nanoctl"]);
+  });
+
+  test("replaces the single program of an older release and puts it back on failure", async () => {
+    const { home, source, app, apps, environment, link, release } = await appFixture();
+    expect((await installUnix(environment, source)).exit).toBe(0);
+    const old = await Bun.file(link).text();
+
+    await release("2.0.0-broken");
+    expect((await installUnix(environment, app)).exit).not.toBe(0);
+    expect((await lstat(link)).isSymbolicLink()).toBe(false);
+    expect(await Bun.file(link).text()).toBe(old);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.0.0\n");
+    expect(await readdir(apps)).toEqual([]);
+
+    await release("1.1.0");
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+
+    await release("2.0.0-broken");
+    expect((await installUnix(environment, app)).exit).not.toBe(0);
+    expect(await Bun.file(link).text()).toContain("nanoctl 1.1.0");
+    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+  });
+
+  test("an update does not start sharing a Mac that was not shared", async () => {
+    const { home, app, environment, link, release } = await appFixture();
+    const update = { ...environment, NANOCTL_UPDATE: "1" };
+    const first = await installUnix(update, app);
+    expect(first.exit).toBe(0);
+    expect(first.stdout).toContain("not shared");
+    expect(existsSync(join(home, "running"))).toBe(false);
+    expect(existsSync(join(home, "Library/LaunchAgents/dev.nanoctl.agent.plist"))).toBe(false);
+
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    await release("1.1.0");
+    expect((await installUnix(update, app)).exit).toBe(0);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
+    expect(await Bun.file(link).text()).toContain("nanoctl 1.1.0");
+  });
 });
 
 for (const [platform, registration] of [
@@ -587,7 +674,7 @@ describe("one-command Windows installer", () => {
   });
 });
 
-describe("macOS desktop packaging", () => {
+describe("release packaging", () => {
   type Step = { name?: string; if?: string; run?: string };
 
   async function releaseCandidate() {
@@ -640,13 +727,13 @@ describe("macOS desktop packaging", () => {
   }
 
   test("seals and verifies the app bundle instead of shipping linker-signed executables", async () => {
-    const script = await Bun.file(join(repository, "packaging/macos/build-desktop-app.sh")).text();
+    const script = await Bun.file(join(repository, "packaging/macos/build-app.sh")).text();
     expect(script).toContain("sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}");
     expect(script).toContain('codesign --force --sign - "$1"');
     expect(script).toContain(
       'codesign --force --options runtime --timestamp --sign "$sign_identity" "$1"',
     );
-    expect(script).toContain('sign_code "$APP/Contents/MacOS/nanoctl-agent"');
+    expect(script).toContain('sign_code "$APP/Contents/MacOS/nanoctl"');
     expect(script).toContain('sign_code "$APP"');
     expect(script).toContain('codesign --verify --deep --strict "$APP"');
     expect(script.indexOf("<key>CFBundlePackageType</key>")).toBeLessThan(
@@ -666,25 +753,19 @@ describe("macOS desktop packaging", () => {
       ) as { jobs: Record<string, { steps: Step[] }> };
       const dist = join(fixture.directory, "dist");
       await mkdir(dist);
-      const assets = [
-        "nanoctl-macos-arm64",
-        "nanoctl-desktop-macos-arm64.zip",
-        "nanoctl-windows-x64.exe",
-        "nanoctl-desktop-windows-x64.exe",
-        "Nanoctl-ios-unsigned.ipa",
-      ];
+      const assets = ["nanoctl-macos-arm64.zip", "nanoctl-windows-x64.exe", "nanoctl-ios.ipa"];
       const archive = await fixture.run(
         `python3 - <<'PY'
 import os, zipfile
-with zipfile.ZipFile("dist/nanoctl-desktop-macos-arm64.zip", "w") as archive:
-    for path in ["MacOS/nanoctl-desktop", "MacOS/nanoctl-agent"]:
+with zipfile.ZipFile("dist/nanoctl-macos-arm64.zip", "w") as archive:
+    for path in ["MacOS/nanoctl-app", "MacOS/nanoctl"]:
         archive.writestr("Nanoctl.app/Contents/" + path, "signed")
     if os.environ["SIGNATURE_ENTRY"] == "1":
         archive.writestr("Nanoctl.app/Contents/_CodeSignature/CodeResources", "signed")
     archive.writestr("Nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
     for index in range(2048):
         archive.writestr(f"Nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
-with zipfile.ZipFile("dist/Nanoctl-ios-unsigned.ipa", "w") as ipa:
+with zipfile.ZipFile("dist/nanoctl-ios.ipa", "w") as ipa:
     ipa.writestr("Payload/Nanoctl.app/Info.plist", "<string>1.0.0</string>")
 PY`,
         { SIGNATURE_ENTRY: signed ? "1" : "0" },
@@ -696,6 +777,8 @@ PY`,
         const checksum = new Bun.CryptoHasher("sha256")
           .update(await Bun.file(path).arrayBuffer())
           .digest("hex");
+        // Nothing on a phone reads one.
+        if (asset.endsWith(".ipa")) continue;
         await writeFile(`${path}.sha256`, `${checksum}  ${asset}\n`);
       }
       const result = await fixture.run(

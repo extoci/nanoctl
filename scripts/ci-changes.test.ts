@@ -42,11 +42,11 @@ function detect(files: string[] | "api error", event = "pull_request", count = 1
 }
 
 describe.skipIf(process.platform === "win32")("CI change detection", () => {
-  const both = "agent=true\ndesktop=true";
+  const both = "agent=true\napp=true";
   test.each([
-    [["apps/ios/Nanoctl/App.swift", "docs/PROTOCOL.md"], "agent=false\ndesktop=false"],
-    [["apps/desktop/src/main.rs"], "agent=false\ndesktop=true"],
-    [["crates/nanoctl-agent/src/main.rs", "apps/ios/project.yml"], "agent=true\ndesktop=false"],
+    [["apps/ios/Nanoctl/App.swift", "docs/PROTOCOL.md"], "agent=false\napp=false"],
+    [["apps/nanoctl/src/main.rs"], "agent=false\napp=true"],
+    [["crates/nanoctl-agent/src/main.rs", "apps/ios/project.yml"], "agent=true\napp=false"],
     [["apps/ios/project.yml", "packages/protocol/src/index.ts"], both],
     [[".github/workflows/ci.yml"], both],
     [["brand-new/file.txt"], both],
@@ -113,7 +113,7 @@ describe.skipIf(process.platform === "win32")("agent pass reuse", () => {
       expect(detect([file])).toStartWith("agent=false");
     }
     const ignored = script.match(/^\s*(apps\/ios\/\*.*)\) ;;$/m)![1]!.split(" | ");
-    const expected = [...ignored, "apps/desktop/*"].map((path) => path.replace(/\/\*$/, ""));
+    const expected = [...ignored, "apps/nanoctl/*"].map((path) => path.replace(/\/\*$/, ""));
     expect(excluded.toSorted()).toEqual(expected.toSorted());
   });
 });
