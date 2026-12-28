@@ -841,6 +841,45 @@ PY`,
     },
   );
 
+  testUnix(
+    "publishes the scripts that older Macs and the public install links download",
+    async () => {
+      const fixture = await releaseFixture();
+      const workflow = Bun.YAML.parse(
+        await Bun.file(join(repository, ".github/workflows/release.yml")).text(),
+      ) as { jobs: Record<string, { steps: Step[] }> };
+      const dist = join(fixture.directory, "dist");
+      await mkdir(dist);
+      for (const asset of [
+        "nanoctl-macos-arm64.zip",
+        "nanoctl-macos-arm64.zip.sha256",
+        "nanoctl-windows-x64.exe",
+        "nanoctl-windows-x64.exe.sha256",
+        "nanoctl-ios.ipa",
+      ]) {
+        await writeFile(join(dist, asset), "asset");
+      }
+      const steps = workflow.jobs.publish!.steps;
+      const verify = stepScript(steps, "Verify release bundle");
+      expect((await fixture.run(verify)).exit).toBe(1);
+
+      const scripts = ["install.sh", "install.ps1"];
+      for (const script of scripts) {
+        await writeFile(
+          join(fixture.directory, script),
+          await readFile(join(repository, script), "utf8"),
+        );
+      }
+      expect((await fixture.run(stepScript(steps, "Add installers"))).exit).toBe(0);
+      expect((await fixture.run(verify)).exit).toBe(0);
+      for (const script of scripts) {
+        expect(await readFile(join(dist, script), "utf8")).toBe(
+          await readFile(join(repository, script), "utf8"),
+        );
+      }
+    },
+  );
+
   test("builds release candidates without Apple signing or notarization credentials", async () => {
     const job = await releaseCandidate();
     expect(job.if).toBe("needs.release-needed.outputs.build == 'true'");

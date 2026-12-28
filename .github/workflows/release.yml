@@ -171,11 +171,17 @@ jobs:
           pattern: nanoctl-release-*
           path: dist
           merge-multiple: true
+      # Macs on 3.0.1 or older fetch install.sh from the release they update to, and the public
+      # install links point at both scripts on the latest stable release.
+      - name: Add installers
+        run: cp install.sh install.ps1 dist/
       - name: Verify release bundle
         shell: bash
         run: |
           set -euo pipefail
           expected=(
+            install.sh
+            install.ps1
             nanoctl-macos-arm64.zip
             nanoctl-macos-arm64.zip.sha256
             nanoctl-windows-x64.exe
