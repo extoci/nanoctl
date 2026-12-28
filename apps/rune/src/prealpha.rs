@@ -232,6 +232,24 @@ pub fn manage(page: Page, identity: Option<Account>, on: bool) -> io::Result<Sta
     Ok(Status::Started)
 }
 
+pub fn folder() -> Option<PathBuf> {
+    directory().ok()
+}
+
+/// Restart the host so that it reads its settings again. Anyone connected drops for a moment.
+pub fn restart(id: &Account) -> io::Result<()> {
+    let dir = directory()?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("manage.lock"))?;
+    lock.try_lock().map_err(|_| Error::other("setup is busy"))?;
+    let host = dir.join("host.exe");
+    stop(&host)?;
+    start(&dir, &host, id)
+}
+
 /// What the home screen remembers. Lives in the same folder as the host, so a reset removes it.
 pub fn load(name: &str) -> Option<Vec<u8>> {
     fs::read(root().ok()?.join(name)).ok()

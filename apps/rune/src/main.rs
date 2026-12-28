@@ -36,12 +36,17 @@ use rune::{App, AppSpec, Color, Cx, El, PointerDispatch, TextStyle, Tx, col, el,
 
 mod finish;
 mod flow;
+mod helper;
 mod home;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod low_delay;
 mod panel;
 #[cfg(feature = "prealpha")]
 mod prealpha;
 #[path = "../../../crates/nanoctl-agent/src/setup_protocol.rs"]
 mod setup_protocol;
+mod recorder;
+mod settings;
 mod setup;
 use flow::{Flow, Page};
 
@@ -50,6 +55,7 @@ struct State {
     wake: Option<rune::Waker>,
     viewer: Option<viewer::Viewer>,
     home: home::Home,
+    settings: settings::Settings,
     #[cfg(feature = "prealpha")]
     launched: bool,
     check: Option<setup::Check>,
@@ -113,6 +119,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             moving |= s.home.moving(now);
         }
     }
+    changed |= settings::poll(s, now, tx);
     changed |= viewer::poll(s, now, tx);
     if moving {
         tx.instant();
@@ -127,7 +134,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let still = cx.system_reduced_motion().then(|| s.flow.still());
     let f = still.as_ref().unwrap_or(&s.flow);
     let body = if f.page == Page::Home {
-        let behind = s.viewer.as_ref().map_or(1., |v| v.home(s.flow.time));
+        let mut behind = s.viewer.as_ref().map_or(1., |v| v.home(s.flow.time));
+        if s.settings.out(s.flow.time) >= 1. {
+            behind = 0.;
+        }
         let root = if behind > 0. {
             let screen = el().key("home").size(w, h).absolute(0., 0.).opacity(behind);
             root.child(home::render(
@@ -141,6 +151,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             root
         };
+        let root = settings::render(root, w, h, s);
         viewer::render(root, w, h, s)
     } else if f.page == Page::Sunrise {
         finish::render(root, w, h, f, s)
@@ -179,12 +190,20 @@ fn desktop(s: &mut State, address: &str, controls: bool) {
         name: "gaming-rig".into(),
         os: "windows".into(),
         address: address.into(),
+        offline: false,
     };
     let mut viewer = viewer::Viewer::open(target, 0., None, stream::Choices::default());
     if controls {
         viewer.show_panel(true, 2.);
     }
     s.viewer = Some(viewer);
+}
+
+fn unfolded(s: &mut State, part: viewer::Part) {
+    desktop(s, "", true);
+    if let Some(viewer) = &mut s.viewer {
+        viewer.unfold(part);
+    }
 }
 
 fn main() {
@@ -243,6 +262,20 @@ fn main() {
                 ];
                 sample(s, &list);
             }),
+            ("settings", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample(false);
+            }),
+            ("labs", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample(true);
+            }),
+            ("controls-picture", |s| unfolded(s, viewer::Part::Picture)),
+            ("controls-mouse", |s| unfolded(s, viewer::Part::Mouse)),
+            ("controls-output", |s| unfolded(s, viewer::Part::Output)),
+            ("controls-pads", |s| unfolded(s, viewer::Part::Pads)),
+            ("controls-keys", |s| unfolded(s, viewer::Part::Keys)),
+            ("controls-logs", |s| unfolded(s, viewer::Part::Logs)),
             ("connecting", |s| desktop(s, "never:", false)),
             ("connected", |s| desktop(s, "", false)),
             ("controls", |s| desktop(s, "", true)),
@@ -262,8 +295,17 @@ fn main() {
             view,
         )
     };
-    App::new(spec)
-        .pointer_dispatch(PointerDispatch::Immediate)
+    let app = App::new(spec);
+    // Show the newest picture at every refresh. The default lines up to two more behind it.
+    #[cfg(windows)]
+    let app = {
+        // Rune's own pacing for this mode waits for a display clock. Where that clock doesn't
+        // tick, the window freezes on its first picture.
+        // SAFETY: nothing else runs yet that could read the environment.
+        unsafe { std::env::set_var("RUNE_WIN32_COMPOSITOR_CLOCK", "0") };
+        app.present_mode(rune::gpu::PresentMode::Mailbox)
+    };
+    app.pointer_dispatch(PointerDispatch::Immediate)
         .on_window_event(viewer::on_window_event)
         .run();
 }

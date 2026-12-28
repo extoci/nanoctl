@@ -8,7 +8,9 @@ use crate::{
         encode_key, encode_pointer_button_array, encode_pointer_button_relative_array,
         encode_pointer_move_array, encode_release, encode_wheel_relative_stack, encode_wheel_stack,
     },
-    stream::{Choices, Quality, Stream, Update},
+    helper::{self, Job},
+    recorder,
+    stream::{self, Choices, Log, PRESETS, Stream, Update},
 };
 use rune::{
     Color, Cursor, Easing, El, LogicalKey, PhysicalKey, PointerButton, RawKeyEvent, Shape, SurfaceFit, TextStyle,
@@ -25,7 +27,12 @@ const SLIDE: f32 = 0.32;
 /// The handle that opens them: a sliver at the middle of the right edge.
 const HANDLE: (f32, f32) = (18., 64.);
 /// A computer that has never answered gets this long before the failure is shown.
-const PATIENCE: f32 = 12.;
+const PATIENCE: f32 = 20.;
+/// Long enough that the user wonders whether anything is happening.
+const SLOW: f32 = 5.;
+/// How long a computer may take to say that it is recording.
+const ANSWER: f32 = 6.;
+const WIDE: f32 = PANEL - 32.;
 /// The host repeats held keys itself. This only tells it the key is still down.
 const HOLD_ALIVE: f32 = 1.;
 /// Give the clipboard a head start on the paste that uses it.
@@ -38,6 +45,20 @@ pub struct Target {
     pub name: String,
     pub os: String,
     pub address: String,
+    /// It did not answer the last time we looked.
+    pub offline: bool,
+}
+
+/// The part of the controls that is unfolded. One at a time keeps the list short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Picture,
+    Screen,
+    Mouse,
+    Output,
+    Pads,
+    Keys,
+    Logs,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,10 +99,21 @@ pub struct Viewer {
     copied: Option<String>,
     displays: Vec<(String, String)>,
     has_sound: bool,
+    outputs: Vec<(String, String)>,
+    output: Option<String>,
+    part: Option<Part>,
+    /// Whether the pointer was last seen over the controls. The cursor changes on the way.
+    over: Option<bool>,
+    records: bool,
+    log: (Log, f32),
+    report: Option<Job<Option<String>>>,
+    /// A button that just did its work, and when.
+    did: Option<(&'static str, f32)>,
+    /// Still has to go full screen on its own.
+    enlarge: bool,
     /// The size last drawn, to place the pointer on the picture.
     window: Cell<(f32, f32)>,
     stats: Option<String>,
-    show_stats: bool,
     full_screen: bool,
     sent_clipboard: Option<String>,
     #[cfg(any(target_os = "macos", windows))]
@@ -284,6 +316,7 @@ impl Viewer {
             choices.clone(),
         ));
         Self {
+            enlarge: choices.full_screen,
             target,
             opened: now,
             stage: Stage::Connecting,
@@ -299,9 +332,16 @@ impl Viewer {
             copied: None,
             displays: Vec::new(),
             has_sound: false,
+            outputs: Vec::new(),
+            output: None,
+            part: None,
+            over: None,
+            records: false,
+            log: (Log::Off, now),
+            report: None,
+            did: None,
             window: Cell::default(),
             stats: None,
-            show_stats: false,
             full_screen: false,
             sent_clipboard: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -321,6 +361,15 @@ impl Viewer {
         self.stage = Stage::Connecting;
         self.seen = false;
         self.dropped = None;
+        self.over = None;
+    }
+
+    fn mac(&self) -> bool {
+        matches!(self.target.os.to_ascii_lowercase().as_str(), "macos" | "darwin")
+    }
+
+    pub fn unfold(&mut self, part: Part) {
+        self.part = Some(part);
     }
 
     fn leave(&mut self, now: f32) {
@@ -462,7 +511,9 @@ impl Viewer {
                     os,
                     displays,
                     sound,
+                    records,
                 } => {
+                    self.records = records;
                     self.target.os = os;
                     self.displays = displays;
                     self.has_sound = sound;
@@ -488,6 +539,15 @@ impl Viewer {
                 }
                 Update::Ended(reason) => self.stop(&reason, now),
                 Update::Stats(line) => self.stats = Some(line),
+                Update::Outputs(outputs, chosen) => {
+                    self.outputs = outputs;
+                    self.output = chosen;
+                }
+                Update::Log(log) => {
+                    // The other computer can also start this by itself.
+                    self.choices.log = log == Log::On;
+                    self.log = (log, now);
+                }
                 Update::Clipboard(text) => {
                     if self.choices.copy_back {
                         self.copied = Some(text);
@@ -503,12 +563,39 @@ impl Viewer {
             self.stop(&reason, now);
             changed = true;
         }
+        if self.log.0 == Log::Starting && now - self.log.1 > ANSWER {
+            self.choices.log = false;
+            self.log = (Log::Failed, now);
+            changed = true;
+        }
+        if let Some(report) = self.report.as_ref().and_then(Job::poll) {
+            self.report = None;
+            changed = true;
+            // Our own half is worth having even when the other computer keeps quiet.
+            let theirs = report.unwrap_or_else(|| "The other computer sent no report.".into());
+            self.copied = Some(format!("{}\n\n# Host\n\n{theirs}", self.ours()));
+            self.did = Some(("report", now));
+        }
+        if self.did.is_some_and(|(_, at)| now - at > 2.) {
+            self.did = None;
+            changed = true;
+        }
         if let Some((at, _)) = &self.input.paste
             && now >= *at
         {
             self.paste_now();
         }
         changed
+    }
+
+    fn ours(&self) -> String {
+        recorder::report(&format!(
+            "Computer: {} ({})\nStream: {}\nSettings: {:?}",
+            self.target.name,
+            self.target.os,
+            self.stats.as_deref().unwrap_or("no numbers yet"),
+            self.choices,
+        ))
     }
 
     fn stop(&mut self, reason: &str, now: f32) {
@@ -547,7 +634,11 @@ impl Viewer {
 
     /// Seconds until something has to happen without any input.
     pub fn wait(&self, now: f32) -> Option<f32> {
-        self.input.paste.as_ref().map(|(at, _)| (at - now).max(0.))
+        let paste = self.input.paste.as_ref().map(|(at, _)| (at - now).max(0.));
+        let watching = self.report.is_some()
+            || self.did.is_some()
+            || matches!(self.log.0, Log::Starting | Log::Saving);
+        paste.or(watching.then_some(0.2))
     }
 
     pub fn done(&self, now: f32) -> bool {
@@ -601,7 +692,7 @@ fn act(s: &mut State, tx: &mut Tx, what: Shortcut) {
             let on = !v.panel;
             v.show_panel(on, now);
         }
-        Shortcut::Stats => v.show_stats = !v.show_stats,
+        Shortcut::Stats => pick(s, |choices| choices.show_stats = !choices.show_stats),
         Shortcut::GameMouse => {
             let on = !v.locked();
             v.game_mouse(on);
@@ -616,13 +707,18 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
     };
     let mut changed = v.tick(now);
     if let Some(text) = v.copied.take() {
-        // It came from there, so a paste has no need to send it back.
+        // It is there already, so a paste has no need to send it.
         v.sent_clipboard = Some(text.clone());
         tx.copy(text);
     }
     let os = v.target.os.clone();
     if changed && !os.is_empty() {
         s.home.learn(&v.target.key, &os);
+    }
+    if v.enlarge && v.arrived(now) {
+        v.enlarge = false;
+        v.full_screen = true;
+        tx.set_full_screen(true);
     }
     if v.done(now) {
         s.viewer = None;
@@ -643,6 +739,12 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
 pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool {
     let now = tx.clock() as f32;
     let Some(v) = &mut s.viewer else {
+        if let WindowEvent::Key(key) = event
+            && key.pressed
+            && code(&key.physical_key).as_deref() == Some("Escape")
+        {
+            return crate::settings::back(s, now, tx);
+        }
         return false;
     };
     if let WindowEvent::Focused(focused) = event {
@@ -680,7 +782,12 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
             if paste && key.pressed && !key.repeat && v.live() {
                 paste_to(tx);
             }
-            let name = name(key, &code);
+            let mut name = name(key, &code);
+            let mut code = code;
+            // The right one stays Ctrl, for terminals.
+            if code == "ControlLeft" && v.choices.ctrl_is_cmd && v.mac() {
+                (code, name) = ("MetaLeft".into(), "Meta".into());
+            }
             let bytes = v.input.key(&code, &name, key.pressed, key.repeat, now);
             if let Some(bytes) = bytes {
                 if paste && key.pressed && !key.repeat {
@@ -704,11 +811,17 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
                 return true;
             }
             // A drag that began on the desktop keeps going over the controls.
-            if v.over_controls() && !v.input.buttons.contains(&true) {
+            let over = v.over_controls() && !v.input.buttons.contains(&true);
+            // The window has to see the way across, or the cursor keeps its last shape.
+            let crossed = v.over.replace(over) != Some(over);
+            if over {
                 return false;
             }
             let (x, y) = v.place(v.pointer);
             v.send(&encode_pointer_move_array(x, y));
+            if crossed {
+                return false;
+            }
             tx.live_only();
             true
         }
@@ -771,7 +884,8 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
             if !dx.is_finite() || !dy.is_finite() || (dx == 0. && dy == 0.) {
                 return true;
             }
-            let limit = |d: f64| d.clamp(-2400., 2400.);
+            let speed = f64::from(v.choices.scroll_speed) / 100.;
+            let limit = |d: f64| (d * speed).clamp(-2400., 2400.);
             let (bytes, len) = if v.locked() {
                 encode_wheel_relative_stack(limit(dx), limit(dy))
             } else {
@@ -826,7 +940,14 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
                 .size(room, h)
                 .absolute(0., 0.)
                 .fill(Color::BLACK)
-                .native_surface(&stream.surface, SurfaceFit::Fit),
+                .native_surface(&stream.surface, SurfaceFit::Fit)
+                .hit()
+                // A Mac draws its cursor into the picture. Windows leaves it out.
+                .cursor(if v.mac() && v.arrived(now) {
+                    Cursor::Hidden
+                } else {
+                    Cursor::Default
+                }),
         );
         if v.stage == Stage::Retrying {
             root = root.child(
@@ -877,7 +998,14 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
                 Stage::Live { at } => unit((at - now) / 0.2),
                 _ => 1.,
             };
-            ("Connecting to", unit(since / 0.35).min(fade), h / 2. + 64.)
+            let copy = if now - v.opened > SLOW {
+                "Still trying to reach"
+            } else if v.target.offline {
+                "Trying to reach"
+            } else {
+                "Connecting to"
+            };
+            (copy, unit(since / 0.35).min(fade), h / 2. + 64.)
         } else {
             ("Reconnecting to", 1., h / 2. - 42.)
         };
@@ -891,7 +1019,7 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
             root = root.child(panel(w - PANEL * out, h, v));
         }
     }
-    if v.show_stats
+    if v.choices.show_stats
         && v.live()
         && let Some(stats) = &v.stats
     {
@@ -1001,15 +1129,14 @@ fn handle(edge: f32, h: f32, v: &Viewer) -> El {
 
 /// Everything there is to change while connected.
 fn panel(x: f32, h: f32, v: &Viewer) -> El {
-    let wide = PANEL - 32.;
     let mut body = col()
-        .w(wide)
+        .w(WIDE)
         .child(
             line(v.target.name.clone(), 20., 400., 0xf5f5f4)
-                .max_w(wide)
+                .max_w(WIDE)
                 .help_when_truncated(v.target.name.clone()),
         )
-        .child(el().h(20.))
+        .child(el().h(14.))
         .child(switch("Full screen", v.full_screen, |s, tx| {
             act(s, tx, Shortcut::FullScreen)
         }));
@@ -1019,110 +1146,441 @@ fn panel(x: f32, h: f32, v: &Viewer) -> El {
         }));
     }
     body = body
-        .child(switch("Show stats", v.show_stats, |s, tx| {
+        .child(switch("Show stats", v.choices.show_stats, |s, tx| {
             act(s, tx, Shortcut::Stats)
         }))
         .child(switch("Copy to this computer", v.choices.copy_back, |s, _| {
             pick(s, |choices| choices.copy_back = !choices.copy_back)
         }))
-        .child(switch("Game mouse", v.locked(), |s, tx| {
-            act(s, tx, Shortcut::GameMouse)
-        }))
-        .child(line("Ctrl Alt Shift G gives it back", 12., 400., 0x8b8a87))
-        .child(heading("Picture"))
-        .child(
-            row()
-                .w(wide)
-                .px(3.)
-                .py(3.)
-                .radius(9.)
-                .fill(Color::srgb(0x1f1f1e))
-                .children(
-                    [
-                        ("Best", Quality::Best),
-                        ("Fast", Quality::Fast),
-                        ("Light", Quality::Light),
-                    ]
-                    .map(|(label, quality)| {
-                        let on = v.choices.quality == quality;
-                        choice(label.into(), on)
-                            .key(label)
-                            .size((wide - 6.) / 3., 30.)
-                            .center()
-                            .on_press(move |s: &mut State, _: &mut Tx| {
-                                pick(s, |choices| choices.quality = quality)
-                            })
-                    }),
-                ),
-        );
-    if v.displays.len() > 1 {
-        body = body.child(heading("Screen"));
-        for (i, (id, name)) in v.displays.iter().enumerate() {
-            let on = v.choices.display.as_ref().map_or(i == 0, |chosen| chosen == id);
-            let id = id.clone();
-            body = body.child(
-                choice(name.clone(), on)
-                    .key(format!("screen-{i}"))
-                    .size(wide, 34.)
-                    .px(12.)
-                    .center_y()
-                    .on_press(move |s: &mut State, _: &mut Tx| {
-                        let id = id.clone();
-                        pick(s, |choices| choices.display = Some(id))
-                    }),
-            );
+        .child(action(
+            "clipboard",
+            if did(v, "clipboard") {
+                "Sent"
+            } else if did(v, "no-clipboard") {
+                "No text copied yet"
+            } else {
+                "Send my clipboard"
+            },
+            |_, tx| {
+                send_clipboard(tx);
+            },
+        ))
+        .child(el().h(8.));
+
+    let part = |part: Part, title, value: String, inside: fn(&Viewer) -> El| {
+        let open = v.part == Some(part);
+        let head = fold(title, value, open, part);
+        let mut whole = col().w(WIDE).key(title).child(head);
+        if open {
+            whole = whole.child(el().pb(12.).child(inside(v)));
         }
+        whole
+    };
+    body = body.child(part(
+        Part::Picture,
+        "Picture",
+        v.choices.picture.preset().into(),
+        picture,
+    ));
+    let current = |list: &[(String, String)], id: Option<&String>| {
+        let found = id.and_then(|id| list.iter().find(|item| item.0 == *id));
+        found.map_or(String::new(), |item| item.1.clone())
+    };
+    if v.displays.len() > 1 {
+        let id = v.choices.display.as_ref().or(v.displays.first().map(|d| &d.0));
+        body = body.child(part(Part::Screen, "Screen", current(&v.displays, id), screens));
     }
-    if v.target.os.eq_ignore_ascii_case("windows") {
-        // Windows keeps these for itself, so they can't be typed across.
-        body = body.child(heading("Press there")).child(
-            row()
-                .gap(8.)
-                .child(
-                    home::small("Start", false)
-                        .key("send-start")
-                        .on_press(|s: &mut State, _: &mut Tx| chord(s, &[("MetaLeft", "Meta")])),
-                )
-                .child(home::small("Task Manager", false).key("send-tasks").on_press(
-                    |s: &mut State, _: &mut Tx| {
-                        chord(
-                            s,
-                            &[
-                                ("ControlLeft", "Control"),
-                                ("ShiftLeft", "Shift"),
-                                ("Escape", "Escape"),
-                            ],
-                        )
-                    },
-                )),
-        );
+    let mouse = if v.locked() { "Game" } else { "Desktop" };
+    body = body.child(part(Part::Mouse, "Mouse and scroll", mouse.into(), mouse_part));
+    if !v.outputs.is_empty() {
+        let name = current(&v.outputs, v.output.as_ref());
+        body = body.child(part(Part::Output, "Plays on", name, outputs));
     }
+    let count = stream::pads().len();
+    let value = if count == 0 { "None".into() } else { count.to_string() };
+    body = body.child(part(Part::Pads, "Controllers", value, pads));
+    body = body.child(part(Part::Keys, "Special keys", String::new(), keys));
+    let value = match v.log.0 {
+        Log::On => "Recording",
+        Log::Saving => "Saving",
+        _ => "",
+    };
+    body = body.child(part(Part::Logs, "Logs", value.into(), logs));
+
     el().key("panel")
         .size(PANEL, h)
         .absolute(x, 0.)
         .fill(Color::srgb(0x141413))
         .child(
-            el().key("panel-body")
+            col()
+                .key("panel-body")
                 .size(PANEL, (h - 74.).max(1.))
                 .absolute(0., 0.)
                 .scroll(rune::ScrollSpec::default())
-                .child(el().px(16.).pt(22.).pb(16.).child(body)),
+                .child(col().px(16.).pt(22.).pb(16.).child(body)),
         )
         .child(
             home::small("Disconnect", true)
                 .key("disconnect")
-                .size(wide, 42.)
+                .size(WIDE, 42.)
                 .absolute(16., h - 58.)
                 .on_press(|s: &mut State, tx: &mut Tx| act(s, tx, Shortcut::Disconnect)),
         )
 }
 
-fn heading(copy: &'static str) -> El {
-    el().pt(22.).pb(8.).child(line(copy, 13., 400., 0x8b8a87))
+fn picture(v: &Viewer) -> El {
+    let p = &v.choices.picture;
+    let mut body = col().w(WIDE).gap(2.);
+    for (i, (name, about)) in PRESETS
+        .iter()
+        .map(|p| p.0)
+        .zip(["No limits", "Smooth, 20 Mbps", "60 fps, 10 Mbps"])
+        .enumerate()
+    {
+        body = body.child(option(name, about, p.preset() == name).on_press(
+            move |s: &mut State, _: &mut Tx| {
+                let (_, fps, kbps) = PRESETS[i];
+                pick(s, |choices| {
+                    choices.picture.fps = fps;
+                    choices.picture.kbps = kbps;
+                })
+            },
+        ));
+    }
+    const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
+    const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
+    const CODEC: [Option<&str>; 3] = [None, Some("hevc"), Some("h264")];
+    body.child(heading("Frames per second"))
+        .child(segments(
+            "fps",
+            &["Max", "120", "60", "30"],
+            FPS.iter().position(|fps| *fps == p.fps),
+            |s, i, _| pick(s, |choices| choices.picture.fps = FPS[i]),
+        ))
+        .child(heading("Megabits per second"))
+        .child(segments(
+            "kbps",
+            &["Max", "20", "10", "5"],
+            KBPS.iter().position(|kbps| *kbps == p.kbps),
+            |s, i, _| pick(s, |choices| choices.picture.kbps = KBPS[i]),
+        ))
+        .child(heading("Video format"))
+        .child(segments(
+            "codec",
+            &["Auto", "HEVC", "H.264"],
+            CODEC.iter().position(|codec| *codec == p.codec.as_deref()),
+            |s, i, tx| {
+                let codec = CODEC[i].map(str::to_owned);
+                let now = tx.clock() as f32;
+                let Some(v) = &s.viewer else { return };
+                if v.choices.picture.codec == codec {
+                    return;
+                }
+                pick(s, |choices| choices.picture.codec = codec);
+                // The format is settled while connecting, so this connects again.
+                s.flow.time = now;
+                if let Some(v) = &mut s.viewer {
+                    v.again(now);
+                }
+            },
+        ))
+        .child(hint("Changing the format reconnects."))
 }
 
-fn choice(label: String, on: bool) -> El {
-    el().radius(7.)
+fn screens(v: &Viewer) -> El {
+    let mut body = col().w(WIDE).gap(2.);
+    for (i, (id, name)) in v.displays.iter().enumerate() {
+        let on = v.choices.display.as_ref().map_or(i == 0, |chosen| chosen == id);
+        let id = id.clone();
+        body = body.child(option(name, "", on).key(format!("screen-{i}")).on_press(
+            move |s: &mut State, _: &mut Tx| {
+                let id = id.clone();
+                pick(s, |choices| choices.display = Some(id))
+            },
+        ));
+    }
+    body
+}
+
+fn outputs(v: &Viewer) -> El {
+    let mut body = col().w(WIDE).gap(2.);
+    let ids = std::iter::once((None, "System default"))
+        .chain(v.outputs.iter().map(|(id, name)| (Some(id), name.as_str())));
+    for (i, (id, name)) in ids.enumerate() {
+        let on = v.output.as_ref() == id;
+        let id = id.cloned();
+        body = body.child(option(name, "", on).key(format!("output-{i}")).on_press(
+            move |s: &mut State, _: &mut Tx| {
+                let id = id.clone();
+                if let Some(v) = &mut s.viewer {
+                    v.output = id.clone();
+                }
+                pick(s, |choices| choices.output = Some(id))
+            },
+        ));
+    }
+    body.child(hint("Where that computer plays its own sound."))
+}
+
+pub const SPEEDS: [u32; 5] = [50, 75, 100, 125, 150];
+
+fn mouse_part(v: &Viewer) -> El {
+    let speed = |now: u32| SPEEDS.iter().position(|s| *s == now);
+    let mut body = col()
+        .w(WIDE)
+        .child(segments(
+            "mouse",
+            &["Desktop", "Game"],
+            Some(usize::from(v.locked())),
+            |s, i, tx| {
+                if s.viewer.as_ref().is_some_and(|v| v.locked() != (i == 1)) {
+                    act(s, tx, Shortcut::GameMouse)
+                }
+            },
+        ))
+        .child(hint("Game holds the mouse. Ctrl Alt Shift G gives it back."))
+        .child(heading("Scroll speed, percent"))
+        .child(segments(
+            "scroll",
+            &["50", "75", "100", "125", "150"],
+            speed(v.choices.scroll_speed),
+            |s, i, _| pick(s, |choices| choices.scroll_speed = SPEEDS[i]),
+        ))
+        .child(heading("Game mouse speed, percent"))
+        .child(segments(
+            "pointer",
+            &["50", "75", "100", "125", "150"],
+            speed(v.choices.pointer_speed),
+            |s, i, _| pick(s, |choices| choices.pointer_speed = SPEEDS[i]),
+        ));
+    if v.mac() {
+        body = body
+            .child(el().h(8.))
+            .child(switch("Ctrl works as Cmd", v.choices.ctrl_is_cmd, |s, _| {
+                if let Some(v) = &mut s.viewer {
+                    v.release();
+                }
+                pick(s, |choices| choices.ctrl_is_cmd = !choices.ctrl_is_cmd)
+            }))
+            .child(hint("The right Ctrl key stays Ctrl."));
+    }
+    body
+}
+
+fn pads(v: &Viewer) -> El {
+    let pads = stream::pads();
+    if pads.is_empty() {
+        return hint("Plug one in or pair it. It works right away.");
+    }
+    let mut body = col().w(WIDE);
+    for pad in pads {
+        let slot = pad.slot;
+        let battery = pad.battery.map_or(String::new(), |percent| {
+            format!("{percent}%{}", if pad.charging { ", charging" } else { "" })
+        });
+        body = body
+            .child(
+                row()
+                    .w(WIDE)
+                    .h(30.)
+                    .center_y()
+                    .gap(8.)
+                    .child(
+                        line(pad.name.clone(), 14., 500., 0xf5f5f4)
+                            .max_w(WIDE - 90.)
+                            .help_when_truncated(pad.name),
+                    )
+                    .child(el().grow(1.))
+                    .child(line(battery, 13., 400., 0x8b8a87)),
+            )
+            .child(heading("The other computer sees"));
+        // Auto follows the real controller as closely as that computer can.
+        for (kind, name) in [(0, "Automatic"), (3, "DualSense"), (2, "DualShock 4"), (1, "Xbox 360")] {
+            body = body.child(
+                option(name, "", v.choices.pads[slot] == kind)
+                    .key(format!("pad-{slot}-{kind}"))
+                    .on_press(move |s: &mut State, _: &mut Tx| {
+                        pick(s, |choices| choices.pads[slot] = kind)
+                    }),
+            );
+        }
+    }
+    body
+}
+
+fn keys(v: &Viewer) -> El {
+    let mut body = col().w(WIDE).gap(2.);
+    // The system keeps these for itself, so they can't be typed across.
+    if v.mac() {
+        body = body
+            .child(action("spotlight", "Spotlight", |s, _| {
+                chord(s, &[("MetaLeft", "Meta"), ("Space", " ")])
+            }))
+            .child(action("switch", "Switch app", |s, _| {
+                chord(s, &[("MetaLeft", "Meta"), ("Tab", "Tab")])
+            }))
+            .child(action("quit", "Force Quit", |s, _| {
+                chord(s, &[("MetaLeft", "Meta"), ("AltLeft", "Alt"), ("Escape", "Escape")])
+            }));
+    } else {
+        body = body
+            .child(action("start", "Start menu", |s, _| {
+                chord(s, &[("MetaLeft", "Meta")])
+            }))
+            .child(action("switch", "Switch app", |s, _| {
+                chord(s, &[("AltLeft", "Alt"), ("Tab", "Tab")])
+            }))
+            .child(action("tasks", "Task Manager", |s, _| {
+                chord(
+                    s,
+                    &[
+                        ("ControlLeft", "Control"),
+                        ("ShiftLeft", "Shift"),
+                        ("Escape", "Escape"),
+                    ],
+                )
+            }));
+    }
+    body.child(action("let-go", "Let go of every key", |s, _| {
+        if let Some(v) = &mut s.viewer {
+            v.release();
+        }
+    }))
+}
+
+fn logs(v: &Viewer) -> El {
+    let mut body = col().w(WIDE);
+    let name = &v.target.name;
+    if v.records {
+        body = body.child(switch(
+            "Log everything",
+            matches!(v.log.0, Log::Starting | Log::On),
+            |s, tx| {
+                let now = tx.clock() as f32;
+                let Some(v) = &mut s.viewer else { return };
+                if v.log.0 == Log::Saving {
+                    return;
+                }
+                let on = !matches!(v.log.0, Log::Starting | Log::On);
+                let mut choices = v.choices.clone();
+                choices.log = on;
+                v.log = (if on { Log::Starting } else { Log::Saving }, now);
+                v.choose(choices);
+            },
+        ));
+        let copy = match v.log.0 {
+            Log::Off => "Records both computers. Never what you type, see or hear.".into(),
+            Log::Starting => "Starting…".into(),
+            Log::On => "Recording both computers. Turn it off to save.".into(),
+            Log::Saving => "Saving…".into(),
+            Log::Saved => format!("Saved on {name}, in nanoctl’s logs/dumps folder."),
+            Log::Failed => "That didn’t work. Try once more.".into(),
+        };
+        body = body.child(hint(copy));
+    } else {
+        body = body.child(hint(format!("Update nanoctl on {name} to log everything.")));
+    }
+    body.child(el().h(6.)).child(action(
+        "report",
+        if v.report.is_some() {
+            "Collecting…"
+        } else if did(v, "report") {
+            "Copied"
+        } else {
+            "Copy debug report"
+        },
+        |s, tx| {
+            let Some(v) = &mut s.viewer else { return };
+            if v.report.is_none() {
+                let base = v.stream.as_ref().and_then(Stream::base);
+                v.report = Some(Job::run(move || helper::ask(&["report", &base?], &[])));
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        },
+    ))
+}
+
+fn did(v: &Viewer, what: &str) -> bool {
+    v.did.is_some_and(|(done, _)| done == what)
+}
+
+fn done(s: &mut State, tx: &mut Tx, what: &'static str) {
+    if let Some(v) = &mut s.viewer {
+        v.did = Some((what, tx.clock() as f32));
+    }
+    tx.wake_after(std::time::Duration::ZERO);
+}
+
+/// Sends it even when nothing is pasted, like the phone's button.
+fn send_clipboard(tx: &mut Tx) {
+    tx.read_clipboard(|s: &mut State, clipboard, tx| {
+        let Some(v) = &mut s.viewer else { return };
+        let text = clipboard.text();
+        let mut sent = false;
+        if !text.is_empty()
+            && let Some(stream) = &v.stream
+        {
+            stream.send_clipboard(text.to_owned());
+            v.sent_clipboard = Some(text.to_owned());
+            sent = true;
+        }
+        done(s, tx, if sent { "clipboard" } else { "no-clipboard" });
+    });
+}
+
+fn heading(copy: &'static str) -> El {
+    el().pt(14.).pb(6.).child(line(copy, 13., 400., 0x8b8a87))
+}
+
+fn hint(copy: impl Into<String>) -> El {
+    el().w(WIDE).pt(4.).child(
+        text(copy.into())
+            .max_w(WIDE)
+            .font(TextStyle::new(12., 400.).lh(17.))
+            .wrap()
+            .color(Color::srgb(0x8b8a87)),
+    )
+}
+
+/// The title of a part, with what is set inside it.
+fn fold(title: &'static str, value: String, open: bool, part: Part) -> El {
+    let ink = Color::srgb(0x8b8a87);
+    let chevron = if open {
+        Shape::new()
+            .stroke([[2., 4.], [6., 8.]], 1.5, ink)
+            .stroke([[6., 8.], [10., 4.]], 1.5, ink)
+    } else {
+        Shape::new()
+            .stroke([[4., 2.], [8., 6.]], 1.5, ink)
+            .stroke([[8., 6.], [4., 10.]], 1.5, ink)
+    };
+    row()
+        .key(format!("part-{title}"))
+        .size(WIDE, 40.)
+        .center_y()
+        .gap(8.)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(title)
+        .child(line(title, 15., 400., 0xf5f5f4).grow(1.))
+        .child(line(value, 13., 400., 0x8b8a87).max_w(100.))
+        .child(canvas(chevron).size(12., 12.))
+        .on_press(move |s: &mut State, _: &mut Tx| {
+            if let Some(v) = &mut s.viewer {
+                v.part = if v.part == Some(part) { None } else { Some(part) };
+            }
+        })
+}
+
+/// One of several, with a few words about it.
+fn option(label: &str, about: &'static str, on: bool) -> El {
+    row()
+        .key(label.to_owned())
+        .size(WIDE, 34.)
+        .px(12.)
+        .gap(8.)
+        .center_y()
+        .radius(7.)
         .fill(if on {
             Color::srgb(0x3a3937)
         } else {
@@ -1131,31 +1589,91 @@ fn choice(label: String, on: bool) -> El {
         .hover_fill(Color::srgb(if on { 0x3a3937 } else { 0x292928 }))
         .cursor(Cursor::Pointer)
         .role("radio")
-        .label(label.clone())
-        .child(line(label, 14., 500., if on { 0xf5f5f4 } else { 0xa9a8a5 }).max_w(200.))
+        .checked(on)
+        .label(label.to_owned())
+        .child(
+            line(label, 14., 500., if on { 0xf5f5f4 } else { 0xb9b8b5 }).max_w(WIDE - 24.),
+        )
+        .child(el().grow(1.))
+        .child(line(about, 12., 400., 0x8b8a87))
+}
+
+/// A few short choices next to each other.
+pub fn segments(
+    key: &'static str,
+    labels: &[&'static str],
+    on: Option<usize>,
+    press: fn(&mut State, usize, &mut Tx),
+) -> El {
+    let wide = (WIDE - 6.) / labels.len() as f32;
+    row()
+        .key(key)
+        .w(WIDE)
+        .px(3.)
+        .py(3.)
+        .radius(9.)
+        .fill(Color::srgb(0x1f1f1e))
+        .children(labels.iter().enumerate().map(|(i, label)| {
+            let on = on == Some(i);
+            el().key(*label)
+                .size(wide, 28.)
+                .center()
+                .radius(7.)
+                .fill(if on {
+                    Color::srgb(0x3a3937)
+                } else {
+                    Color::srgba(0xffffff00)
+                })
+                .hover_fill(Color::srgb(if on { 0x3a3937 } else { 0x292928 }))
+                .cursor(Cursor::Pointer)
+                .role("radio")
+                .checked(on)
+                .label(*label)
+                .child(line(*label, 13., 500., if on { 0xf5f5f4 } else { 0xa9a8a5 }))
+                .on_press(move |s: &mut State, tx: &mut Tx| press(s, i, tx))
+        }))
+}
+
+/// Something that happens once.
+fn action(key: &'static str, label: &'static str, press: fn(&mut State, &mut Tx)) -> El {
+    el().key(key)
+        .size(WIDE, 34.)
+        .center()
+        .radius(8.)
+        .fill(Color::srgba(0xffffff14))
+        .hover_fill(Color::srgba(0xffffff26))
+        .press_scale(0.98)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(label)
+        .child(line(label, 14., 500., 0xf5f5f4))
+        .on_press(press)
 }
 
 fn switch(label: &'static str, on: bool, press: fn(&mut State, &mut Tx)) -> El {
     row()
         .key(label)
-        .size(PANEL - 32., 40.)
+        .size(WIDE, 40.)
         .center_y()
         .cursor(Cursor::Pointer)
         .role("switch")
+        .checked(on)
         .label(label)
         .child(line(label, 15., 400., 0xf5f5f4).grow(1.))
-        .child(
-            el().size(36., 22.)
-                .radius(11.)
-                .fill(Color::srgb(if on { 0xf5f5f4 } else { 0x3a3937 }))
-                .child(
-                    el().size(16., 16.)
-                        .radius(8.)
-                        .absolute(if on { 17. } else { 3. }, 3.)
-                        .fill(Color::srgb(if on { 0x16110e } else { 0xa9a8a5 })),
-                ),
-        )
+        .child(knob(on))
         .on_press(press)
+}
+
+pub fn knob(on: bool) -> El {
+    el().size(36., 22.)
+        .radius(11.)
+        .fill(Color::srgb(if on { 0xf5f5f4 } else { 0x3a3937 }))
+        .child(
+            el().size(16., 16.)
+                .radius(8.)
+                .absolute(if on { 17. } else { 3. }, 3.)
+                .fill(Color::srgb(if on { 0x16110e } else { 0xa9a8a5 })),
+        )
 }
 
 fn pick(s: &mut State, change: impl FnOnce(&mut Choices)) {
@@ -1163,7 +1681,7 @@ fn pick(s: &mut State, change: impl FnOnce(&mut Choices)) {
         let mut choices = v.choices.clone();
         change(&mut choices);
         v.choose(choices.clone());
-        s.home.keep(choices);
+        s.home.keep(Some(&v.target.key), choices);
     }
 }
 

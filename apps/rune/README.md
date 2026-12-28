@@ -19,24 +19,45 @@ the sun once the host has an HTTPS listener on its Tailscale address.
 Select **Copy address** and open the address on your other device.
 
 After setup, nanoctl opens on your computers. Click one to connect, or type an
-address. Only computers on your own account are listed. Right-click an address
-you added to remove it.
+address. Only computers on your own account are listed. Clicking an offline one
+tries to reach it for 20 seconds. Right-click an address you added to remove it.
 
 The desktop plays inside the window. The handle on the right edge opens the
-controls beside the picture: full screen, sound, stats, game mouse, picture
-quality, screen and Disconnect. **Copy to this computer** is off by default. When on,
-text copied on the other computer also lands on this clipboard. F11 also toggles full screen. With
-Ctrl+Alt+Shift, H opens the controls, F toggles full screen, S shows stats,
-G toggles the game mouse and Q disconnects. Every other key goes to the other
-computer while the window has focus, apart from those Windows keeps for itself.
-There are no global keyboard hooks. Ctrl+V sends this computer's clipboard first.
+controls beside the picture:
+
+- Full screen, sound, stats and Disconnect. Stats include how long a picture
+  takes on this PC, from arriving to being drawn.
+- **Copy to this computer** is off by default. When on, text copied on the other
+  computer also lands on this clipboard. **Send my clipboard** goes the other way.
+- **Picture** has the three presets, plus frame rate, bitrate and video format.
+  These are remembered for each computer.
+- **Screen**, **Plays on**, **Mouse and scroll**, **Controllers** and
+  **Special keys**.
+- **Logs** has **Log everything** and a debug report. See
+  [Record everything](../../docs/OPERATIONS.md#record-everything).
+
+F11 also toggles full screen. With Ctrl+Alt+Shift, H opens the controls, F
+toggles full screen, S shows stats, G toggles the game mouse and Q disconnects.
+Every other key goes to the other computer while the window has focus, apart from
+those Windows keeps for itself. There are no global keyboard hooks. Ctrl+V sends
+this computer's clipboard first.
+
+A Mac draws its own cursor into the picture, so the local one is hidden there.
+The left Ctrl key works as Cmd on a Mac. The right one stays Ctrl. You can turn
+this off.
+
+The button at the top right of the computer list opens settings: sign-in startup,
+this computer's address, the defaults for new connections, Labs, logs, running
+setup again and **Reset everything**. Applying a change in Labs restarts the
+host, which interrupts anyone connected to this computer.
 
 The pre-alpha uses port 17337 and stores its files in
 `%LOCALAPPDATA%\nanoctl-prealpha`. The optional sign-in entry is named
 `nanoctl-prealpha` under the current user’s Run key. Closing the window keeps
 the host running. To update, close the old window and run the new download.
 A host change interrupts pre-alpha connections. Setup and the startup choice
-survive. **Setup** returns to the welcome screen without stopping the host.
+survive. **Run setup again** in settings returns to the welcome screen without
+stopping the host.
 
 The background host owns the Windows tray icon. Click it to open nanoctl.
 Right-click to disconnect the current viewer or stop hosting. Stopping the
@@ -46,7 +67,7 @@ When a viewer connects, the host shows its Tailscale device name and whether
 it can control the PC. Hover over the notification to keep it open. Disconnect
 ends only that session. Resuming the same session does not repeat the notice.
 
-**Reset setup** stops the test host and removes its startup entry and local
+**Reset everything** in settings stops the test host and removes its startup entry and local
 data. To also remove the application and shortcut, close the window and select
 **nanoctl Pre-alpha** in **Settings > Apps > Installed apps**, then **Uninstall**.
 Tailscale and ViGEmBus are shared.
@@ -87,7 +108,9 @@ account to test the empty Tailnet screen and retry animation.
 
 Run `cargo run -- --scene connected` for a connected desktop, or use `controls`,
 `connecting`, `reconnecting` and `taken-over` for its other states. `home`,
-`home-two`, `home-three` and `home-list` show the computer list.
+`home-two`, `home-three` and `home-list` show the computer list. `settings` and
+`labs` show those pages. `controls-picture`, `controls-mouse`, `controls-output`,
+`controls-pads`, `controls-keys` and `controls-logs` open one part of the controls.
 
 ## Compare latency on a Mac
 
