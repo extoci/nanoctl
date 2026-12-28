@@ -11,8 +11,10 @@ try {
     cargo build --target-dir "$target/app" --release --locked --features prealpha
     if ($LASTEXITCODE) { throw 'Desktop build failed' }
     New-Item -ItemType Directory -Force "$root/dist" | Out-Null
-    Copy-Item "$target/app/release/nanoctl-rune.exe" "$root/dist/nanoctl-prealpha.exe"
-    Get-FileHash "$root/dist/nanoctl-prealpha.exe"
+    $output = "$root/dist/nanoctl-prealpha-setup.exe"
+    makensis "/DPAYLOAD=$target/app/release/nanoctl-rune.exe" "/DOUTPUT=$output" prealpha.nsi
+    if ($LASTEXITCODE) { throw 'Installer build failed' }
+    Get-FileHash $output
 } finally {
     $env:NANOCTL_PREALPHA_HOST = $oldHost
     Pop-Location

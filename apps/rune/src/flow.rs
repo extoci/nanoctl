@@ -355,7 +355,7 @@ impl State {
             f.confirm_remove = false;
             return;
         }
-        if label == "Remove" && f.confirm_remove {
+        if label == "Reset" && f.confirm_remove {
             f.confirm_remove = false;
             f.go(Removing);
             f.previous = Removing;
@@ -411,12 +411,14 @@ impl State {
                 next,
                 Probe | Checking | Certificate | Starting | Adding | Finding | Removing
             ) {
-                let consent = if matches!(next, Certificate | Starting) {
+                let identity = if matches!(next, Certificate | Starting)
+                    || (cfg!(feature = "prealpha") && next == Checking)
+                {
                     f.identity.clone()
                 } else {
                     None
                 };
-                self.check = Some(crate::setup::Check::start(next, consent, !f.startup_off));
+                self.check = Some(crate::setup::Check::start(next, identity, !f.startup_off));
             }
             return;
         }

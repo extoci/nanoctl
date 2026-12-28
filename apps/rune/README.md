@@ -2,11 +2,17 @@
 
 ## Windows pre-alpha
 
-Run `./build-prealpha.ps1` with the Windows MSVC toolchain and the host media
-build prerequisites. Distribute only `dist/nanoctl-prealpha.exe`.
+Run `./build-prealpha.ps1` with the Windows MSVC toolchain, the host media
+build prerequisites and NSIS 3 with `makensis` on PATH. Distribute only
+`dist/nanoctl-prealpha-setup.exe`. The installer puts **nanoctl Pre-alpha**
+in `%LOCALAPPDATA%\Programs\nanoctl Pre-alpha` and adds it to Start and
+Installed apps for the current user. Delete the downloaded installer after use.
 
 Both welcome buttons check the signed-in Tailscale account. **Set up this
-computer** requests a certificate after confirmation. The driver link opens
+computer** asks before publishing a new hostname. A current certificate for
+that name in the published app lets setup skip the prompt. The test host reads
+only the public certificate from that app and gets its own files from Tailscale.
+The test host can renew a previously approved certificate. The driver link opens
 the ViGEmBus release page. Install it manually or select **Not now**.
 The last Continue starts a per-user background host. The power icon becomes
 the sun once the host has an HTTPS listener on its Tailscale address.
@@ -22,9 +28,10 @@ the host running. To update, close the old window and run the new download.
 A host change interrupts pre-alpha connections. Setup and the startup choice
 survive. **Setup** returns to the welcome screen without stopping the host.
 
-To reset, select **Remove pre-alpha**, confirm, and start setup again.
-Removal stops the test host and removes its startup entry and local data.
-Delete the downloaded EXE separately. Tailscale and ViGEmBus are shared.
+**Reset setup** stops the test host and removes its startup entry and local
+data. To also remove the application and shortcut, close the window and select
+**nanoctl Pre-alpha** in **Settings > Apps > Installed apps**, then **Uninstall**.
+Tailscale and ViGEmBus are shared.
 Changing the Tailscale account affects the entire machine. Issued certificates
 may leave public DNS names in certificate transparency logs.
 

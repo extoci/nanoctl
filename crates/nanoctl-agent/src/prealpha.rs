@@ -31,12 +31,23 @@ pub async fn run() -> Result<()> {
             println!("{}", serde_json::to_string(&find(&config).await?)?);
         }
         Some("setup-status") => {
-            let consent = if args.get(1).is_some_and(|s| s == "--certificate") {
-                Some(serde_json::from_reader(std::io::stdin().lock())?)
-            } else {
-                None
+            let status = match args.get(1).map(String::as_str) {
+                Some("--check-certificate") => {
+                    let expected: Account = serde_json::from_reader(std::io::stdin().lock())?;
+                    crate::setup::check_account(&config.tailnet, |current| {
+                        current == &expected
+                            && (confirmed().as_ref().ok() == Some(current)
+                                || crate::tls::previously_certified(&current.dns))
+                    })
+                    .await
+                }
+                Some("--certificate") => {
+                    let consent = serde_json::from_reader(std::io::stdin().lock())?;
+                    crate::setup::check(&config.tailnet, Some(consent)).await
+                }
+                None => crate::setup::check(&config.tailnet, None).await,
+                _ => bail!("unknown setup action"),
             };
-            let status = crate::setup::check(&config.tailnet, consent).await;
             println!("{}", serde_json::to_string(&status)?);
         }
         Some("stop") => {

@@ -27,6 +27,13 @@ fn inspect(value: Value) -> Option<(Account, crate::tailnet::Node, bool)> {
 }
 
 pub async fn check(config: &TailnetConfig, consent: Option<Account>) -> Status {
+    check_account(config, |account| consent.as_ref() == Some(account)).await
+}
+
+pub async fn check_account(
+    config: &TailnetConfig,
+    authorized: impl FnOnce(&Account) -> bool,
+) -> Status {
     let Ok(cli) = CliTailnet::discover(config) else {
         return Status::Missing;
     };
@@ -43,8 +50,8 @@ pub async fn check(config: &TailnetConfig, consent: Option<Account>) -> Status {
         Https::Blocked
     } else if !enabled {
         Https::Disabled
-    } else if consent.as_ref() != Some(&account) {
-        // Even inspecting cached keys can change their permissions. Wait for consent.
+    } else if !authorized(&account) {
+        // Only prepare a key after confirming the account and consent.
         Https::Available
     } else if tls::prepare(config, &node, &cli).await.config.is_some() {
         Https::Ready

@@ -151,6 +151,10 @@ fn start(dir: &Path, host: &Path, id: &Account) -> io::Result<()> {
 }
 
 pub fn manage(page: Page, identity: Option<Account>, on: bool) -> io::Result<Status> {
+    if page == Page::Removing && !root()?.try_exists()? {
+        startup(&root()?.join("host.exe"), false)?;
+        return Ok(Status::Removed);
+    }
     let dir = directory()?;
     let lock = fs::File::options()
         .create(true)
@@ -242,19 +246,19 @@ pub fn controls(root: rune::El, w: f32, h: f32, f: &crate::Flow) -> rune::El {
                 .center()
                 .gap(20.)
                 .child(
-                    text("Remove pre-alpha?")
+                    text("Reset setup?")
                         .color(Color::WHITE)
                         .font(TextStyle::new(28., 400.)),
                 )
                 .child(
-                    text("Stops the test host and deletes its local data.")
+                    text("This stops the test host and deletes its local data.")
                         .color(Color::srgb(0xcfd3de)),
                 )
                 .child(
                     rune::row()
                         .gap(10.)
                         .child(panel::button("Cancel", true, false))
-                        .child(panel::button("Remove", false, false)),
+                        .child(panel::button("Reset", false, false)),
                 ),
         );
     }
@@ -265,17 +269,17 @@ pub fn controls(root: rune::El, w: f32, h: f32, f: &crate::Flow) -> rune::El {
         return root;
     }
     root.child(
-        el().key("remove-prealpha")
+        el().key("reset-setup")
             .size(124., 30.)
             .center()
             .absolute(w - if f.page == Page::Sunrise { 218. } else { 135. }, 8.)
             .role("button")
-            .label("Remove pre-alpha")
+            .label("Reset setup")
             .focusable(true)
             .radius(8.)
             .hover_fill(Color::srgba(0xffffff1a))
             .child(
-                text("Remove pre-alpha")
+                text("Reset setup")
                     .font(TextStyle::new(13., 400.))
                     .color(Color::srgb(0xa9a8a5)),
             )
