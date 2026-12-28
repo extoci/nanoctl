@@ -83,11 +83,11 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-// Verify the nanoctl endpoint on the user's own online devices. Never pass
-// arbitrary peer-provided URLs to the browser or forward credentials.
+// Look for nanoctl on the user's own devices. Never follow addresses a peer
+// provides or forward credentials.
 async fn find(config: &AgentConfig) -> Result<crate::setup_protocol::Status> {
     use crate::{
-        setup_protocol::{Status, TEST_PORT},
+        setup_protocol::{Computer, Status, TEST_PORT},
         tailnet,
     };
     let cli = tailnet::CliTailnet::discover(&config.tailnet)?;
@@ -100,8 +100,8 @@ async fn find(config: &AgentConfig) -> Result<crate::setup_protocol::Status> {
     let mut jobs = tokio::task::JoinSet::new();
     for peer in tailnet::parse_peers(status)?
         .into_iter()
-        .filter(|p| p.online && p.tags.is_empty())
-        .take(32)
+        .filter(|p| p.tags.is_empty())
+        .take(64)
     {
         if crate::tls::validate_dns_name(&peer.dns_name).is_err() {
             continue;
@@ -109,42 +109,61 @@ async fn find(config: &AgentConfig) -> Result<crate::setup_protocol::Status> {
         let Some(ip) = peer.ips.into_iter().find(|ip| ip.is_ipv4()) else {
             continue;
         };
+        let mut computer = Computer {
+            name: peer
+                .dns_name
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            dns: peer.dns_name,
+            os: peer.os,
+            ip: ip.to_string(),
+            url: None,
+        };
+        if !peer.online {
+            jobs.spawn(async { computer });
+            continue;
+        }
         jobs.spawn(async move {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(3))
-                .resolve(&peer.dns_name, std::net::SocketAddr::new(ip, TEST_PORT))
-                .build()
-                .ok()?;
-            for port in [TEST_PORT, 7337] {
-                let base = format!("https://{}:{port}", peer.dns_name);
-                let Ok(response) = client.get(format!("{base}/v1/info")).send().await else {
-                    continue;
-                };
-                if !response.status().is_success() {
-                    continue;
-                }
-                let info = response.json::<serde_json::Value>().await.ok()?;
-                if info["capabilities"].is_object() && info["hostName"].is_string() {
-                    return Some(base);
-                }
-            }
-            None
+            // Ask both ports at once so a computer without the pre-alpha is not slow to appear.
+            let (test, published) = tokio::join!(
+                answers(&computer.dns, ip, TEST_PORT),
+                answers(&computer.dns, ip, 7337)
+            );
+            computer.url = [(test, TEST_PORT), (published, 7337)]
+                .into_iter()
+                .find(|(found, _)| *found)
+                .map(|(_, port)| format!("https://{}:{port}", computer.dns));
+            computer
         });
     }
-    let mut urls = vec![];
-    while let Some(result) = jobs.join_next().await {
-        if let Ok(Some(url)) = result {
-            urls.push(url);
-        }
-    }
-    urls.sort();
+    let mut computers = jobs.join_all().await;
+    computers.sort_by(|a, b| a.dns.cmp(&b.dns));
     Ok(Status::Hosts(
         Account {
             login: node.owner,
             dns: node.dns_name,
         },
-        urls,
+        computers,
     ))
+}
+
+async fn answers(dns: &str, ip: std::net::IpAddr, port: u16) -> bool {
+    let check = async {
+        let info: serde_json::Value = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .resolve(dns, std::net::SocketAddr::new(ip, port))
+            .build()?
+            .get(format!("https://{dns}:{port}/v1/info"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::Ok(info["capabilities"].is_object() && info["hostName"].is_string())
+    };
+    check.await.unwrap_or(false)
 }

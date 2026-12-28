@@ -16,13 +16,23 @@ pub enum Https {
     Failed,
 }
 
+/// One of the user's own computers. `url` is set only while its nanoctl host answers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Computer {
+    pub name: String,
+    pub dns: String,
+    pub os: String,
+    pub ip: String,
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Status {
     Missing,
     SignedOut,
     Unavailable,
     Connected(Account, Https),
-    Hosts(Account, Vec<String>),
+    Hosts(Account, Vec<Computer>),
     Driver(bool),
     Started,
     Removed,

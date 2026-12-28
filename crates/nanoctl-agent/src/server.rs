@@ -257,8 +257,20 @@ impl ActiveSession {
     }
 }
 
-async fn stop_session(mut session: ActiveSession, reason: &'static str) -> bool {
-    session.stop.send_replace(reason.into());
+/// A viewer that loses its place learns which device took it. The reason itself stays
+/// `replaced`, because released viewers reconnect after any reason they do not know.
+const REPLACED_BY: &str = "replaced by ";
+
+fn end_message(reason: &str) -> Value {
+    match reason.strip_prefix(REPLACED_BY) {
+        Some(device) => json!({"type":"end","reason":"replaced","by":device}),
+        None => json!({"type":"end","reason":reason}),
+    }
+}
+
+async fn stop_session(mut session: ActiveSession, reason: impl Into<String>) -> bool {
+    let reason = reason.into();
+    session.stop.send_replace(reason.clone());
     match tokio::time::timeout(Duration::from_secs(5), &mut session.task).await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
@@ -974,7 +986,8 @@ async fn connect(
                 // new session even existed (no hello, no ICE, exactly the
                 // field failure). The stop signal already started its exit;
                 // let it finish in the background.
-                tokio::spawn(stop_session(previous, "replaced"));
+                let by = format!("{REPLACED_BY}{}", identity.device_name);
+                tokio::spawn(stop_session(previous, by));
             }
             let (stop, receiver) = watch::channel(String::new());
             let (resume_tx, resume_rx) = mpsc::channel(2);
@@ -1616,7 +1629,7 @@ async fn session(
         crate::media::release_session_memory().await;
     }
     if let Some(mut ws) = socket {
-        let _ = send(&mut ws, json!({"type":"end","reason":reason})).await;
+        let _ = send(&mut ws, end_message(&reason)).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
     }
     crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
