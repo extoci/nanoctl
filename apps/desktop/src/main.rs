@@ -241,6 +241,7 @@ impl Render for AppView {
                         )
                     }
                 }
+                Event::Recording(_) => {}
                 Event::AudioOutputs(o, sel) => {
                     self.audio_outputs = o;
                     if let Some(sel) = sel {

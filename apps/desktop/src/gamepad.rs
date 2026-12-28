@@ -1,7 +1,13 @@
 use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerKind, ControllerState};
 use crate::dualsense::Transport;
 use crate::protocol::GamepadFeedback;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicU8, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 const GAMEPAD_ARRIVAL_KIND: u8 = 15;
 const GAMEPAD_TOUCH_KIND: u8 = 16;
@@ -23,6 +29,28 @@ struct ArrivalSignature {
     controller_kind: u8,
     emulation: u8,
     capabilities: u16,
+}
+
+/// The controller the host pretends to have in each slot: 0 decides by itself, 1 is an Xbox 360
+/// controller, 2 a DualShock 4 and 3 a DualSense.
+pub static EMULATION: [AtomicU8; 4] = [const { AtomicU8::new(0) }; 4];
+
+/// What the settings show about a connected controller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pad {
+    pub name: String,
+    pub battery: Option<u8>,
+    pub charging: bool,
+}
+
+static PADS: Mutex<[Option<Pad>; 4]> = Mutex::new([const { None }; 4]);
+
+/// Which session filled `PADS`, so an older one that ends late leaves them alone.
+static OWNER: AtomicU32 = AtomicU32::new(0);
+
+/// The controllers of the running session, by slot.
+pub fn pads() -> [Option<Pad>; 4] {
+    PADS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[derive(Default)]
@@ -83,6 +111,7 @@ pub struct SessionGamepads {
     slots: [Option<String>; 4],
     runtimes: [SlotRuntime; 4],
     started_at: Instant,
+    owner: u32,
 }
 
 impl SessionGamepads {
@@ -92,6 +121,7 @@ impl SessionGamepads {
             slots: Default::default(),
             runtimes: Default::default(),
             started_at: Instant::now(),
+            owner: OWNER.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 
@@ -121,6 +151,16 @@ impl SessionGamepads {
             drain_extended_reliable_into(&matched, runtimes, touch_move_buf, reliable_buf);
             drain_extended_motion_into(&matched, runtimes, now, timestamp_us, motion_buf);
             let has_report = encode_full_snapshot_into(&matched, sequence, report_buf);
+            // Both only change with a controller or its battery, never with input.
+            if slots_changed || reliable_buf.iter().any(|m| m[0] != GAMEPAD_TOUCH_KIND) {
+                *PADS.lock().unwrap_or_else(|e| e.into_inner()) = matched.map(|pad| {
+                    pad.map(|pad| Pad {
+                        name: pad.name.clone(),
+                        battery: pad.battery_percent,
+                        charging: pad.charging,
+                    })
+                });
+            }
             (slots_changed, has_report)
         });
         if slots_changed {
@@ -175,6 +215,15 @@ impl SessionGamepads {
     }
 }
 
+impl Drop for SessionGamepads {
+    fn drop(&mut self) {
+        if OWNER.load(Ordering::Relaxed) != self.owner {
+            return;
+        }
+        *PADS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+}
+
 fn match_slots<'a>(
     slots: &[Option<String>; 4],
     controllers: &'a [ControllerState],
@@ -215,7 +264,7 @@ fn encode_full_snapshot(
     encode_full_snapshot_into(&matched, sequence, &mut out).then_some(out)
 }
 
-fn arrival_signature(pad: &ControllerState) -> ArrivalSignature {
+fn arrival_signature(pad: &ControllerState, slot: usize) -> ArrivalSignature {
     let controller_kind = match pad.kind {
         ControllerKind::DualSense | ControllerKind::DualSenseEdge => 3,
         ControllerKind::DualShock4 => 2,
@@ -242,9 +291,9 @@ fn arrival_signature(pad: &ControllerState) -> ArrivalSignature {
     }
     ArrivalSignature {
         controller_kind,
-        // Request Auto so DualSense-capable hosts spawn native DualSense while
+        // Auto lets DualSense-capable hosts spawn native DualSense while
         // older ViGEm hosts fall back cleanly to DualShock 4.
-        emulation: 0,
+        emulation: EMULATION[slot].load(Ordering::Relaxed),
         capabilities,
     }
 }
@@ -288,7 +337,7 @@ fn drain_extended_reliable_into(
         };
         let slot_u8 = slot as u8;
         let runtime = &mut runtimes[slot];
-        let arrival = arrival_signature(pad);
+        let arrival = arrival_signature(pad, slot);
         if runtime.arrival != Some(arrival) {
             runtime.arrival = Some(arrival);
             runtime.battery = None;
