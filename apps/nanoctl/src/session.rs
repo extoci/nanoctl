@@ -266,13 +266,7 @@ impl DirectUdpSlot {
         let total = UDP_HEADER_LEN + bytes.len();
         if total <= 128 {
             let mut pkt = [0u8; 128];
-            let len = encode_udp_packet_into_slice(
-                UdpPacketKind::Input,
-                0,
-                token,
-                bytes,
-                &mut pkt,
-            );
+            let len = encode_udp_packet_into_slice(UdpPacketKind::Input, 0, token, bytes, &mut pkt);
             sock.send(&pkt[..len]).is_ok()
         } else {
             let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, bytes);
@@ -705,19 +699,12 @@ impl FailedCodecs {
     }
 }
 
-fn requested_codecs(
-    host_codecs: &[String],
-    preference: Option<&str>,
-    failed: &FailedCodecs,
-) -> Vec<&'static str> {
-    let available = failed.available(host_codecs);
-    #[cfg(target_os = "macos")]
-    let available: Vec<String> = available
-        .into_iter()
-        .filter(|name| !name.eq_ignore_ascii_case("av1") || Codec::Av1.hardware())
-        .collect();
-    let primary = Codec::negotiate(&available, preference);
-    requested_codec_order(&available, primary)
+fn requested_codecs(host: &[String], offered: &[&'static str]) -> Vec<&'static str> {
+    offered
+        .iter()
+        .copied()
+        .filter(|id| host.iter().any(|name| name.eq_ignore_ascii_case(id)))
+        .collect()
 }
 
 fn local_codec_names() -> Vec<String> {
@@ -734,7 +721,8 @@ fn local_codec_names() -> Vec<String> {
 }
 
 fn offered_codecs(preference: Option<&str>, failed: &FailedCodecs) -> Vec<&'static str> {
-    requested_codecs(&local_codec_names(), preference, failed)
+    let available = failed.available(&local_codec_names());
+    requested_codec_order(&available, Codec::negotiate(&available, preference))
 }
 
 struct ConnectTrace {
@@ -1594,11 +1582,7 @@ async fn connect_once_with_direct_udp(
     // Retain the host intersection as a validation gate. The already-pipelined
     // offer is intentionally broader: the host is the authority on its encode
     // capabilities and ignores codecs it cannot produce.
-    let codecs = requested_codecs(
-        &host.capabilities.codecs,
-        settings.codec.as_deref(),
-        failed_codecs,
-    );
+    let codecs = requested_codecs(&host.capabilities.codecs, &offered);
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
@@ -6267,23 +6251,11 @@ mod tests {
 
     #[test]
     fn udp_offer_intersection_matches_post_hello_codec_order() {
-        let hosts: [Vec<String>; 3] = [
-            vec!["HEVC".into(), "h264".into()],
-            vec!["h264".into(), "HEVC".into()],
-            vec!["AV1".into(), "HEVC".into(), "h264".into()],
-        ];
-        for host in hosts {
-            for preference in [None, Some("hevc"), Some("h264")] {
-                let failed = FailedCodecs::default();
-                let offered = offered_codecs(preference, &failed);
-                let intersected: Vec<&str> = offered
-                    .iter()
-                    .copied()
-                    .filter(|id| host.iter().any(|name| name.eq_ignore_ascii_case(id)))
-                    .collect();
-                assert_eq!(intersected, requested_codecs(&host, preference, &failed));
-            }
-        }
+        let host = vec!["HEVC".into(), "h264".into()];
+        assert_eq!(requested_codecs(&host, &["h264"]), ["h264"]);
+        assert_eq!(requested_codecs(&host, &["h264", "hevc"]), ["h264", "hevc"]);
+        assert_eq!(requested_codecs(&host, &["av1", "hevc"]), ["hevc"]);
+        assert!(requested_codecs(&host, &["av1"]).is_empty());
     }
 
     #[test]
@@ -6367,19 +6339,21 @@ mod tests {
     fn failed_codecs_survive_reconnects_and_cannot_be_requested_again() {
         let host = vec!["HEVC".into(), "h264".into()];
         let mut failed = FailedCodecs::default();
-        assert_eq!(requested_codecs(&host, Some("hevc"), &failed)[0], "hevc");
+        let initial = offered_codecs(Some("hevc"), &failed);
+        assert!(initial.contains(&"h264"));
+        assert_eq!(initial.contains(&"hevc"), Codec::Hevc.hardware());
         failed.record(Codec::Hevc);
         failed.record(Codec::Hevc);
         assert_eq!(failed.codecs.len(), 1);
         for _ in 0..3 {
-            assert_eq!(requested_codecs(&host, Some("hevc"), &failed), ["h264"]);
+            let offered = offered_codecs(Some("hevc"), &failed);
+            assert_eq!(requested_codecs(&host, &offered), ["h264"]);
         }
         failed.record(Codec::H264);
-        assert!(requested_codecs(&host, None, &failed).is_empty());
-        // A new connect_loop gets its own state for the next host or fresh session.
+        assert!(requested_codecs(&host, &offered_codecs(None, &failed)).is_empty());
         assert_eq!(
-            requested_codecs(&host, Some("hevc"), &FailedCodecs::default())[0],
-            "hevc"
+            offered_codecs(Some("hevc"), &FailedCodecs::default()),
+            initial
         );
     }
 
@@ -6413,11 +6387,14 @@ mod tests {
             ["hevc", "h264"]
         );
         assert_eq!(
-            requested_codecs(&host, Some("hevc"), &failed),
+            requested_codecs(&host, &offered_codecs(Some("hevc"), &failed)),
             ["hevc", "h264"]
         );
         recovery.reconnect_error(Codec::Hevc, &mut failed, Some("HEVC hardware fault"));
-        assert_eq!(requested_codecs(&host, Some("av1"), &failed), ["h264"]);
+        assert_eq!(
+            requested_codecs(&host, &offered_codecs(Some("av1"), &failed)),
+            ["h264"]
+        );
         let fresh = FailedCodecs::default();
         assert_eq!(
             requested_codec_order(&fresh.available(&host), Codec::Av1)[0],
@@ -6851,7 +6828,10 @@ mod tests {
         let mut seen = host.await.unwrap();
         // The controller task may add its own messages on a machine with a pad.
         seen.retain(|(kind, _)| kind != "udp-start");
-        let clipboard: Vec<_> = seen.iter().filter(|(kind, _)| kind == "clipboard").collect();
+        let clipboard: Vec<_> = seen
+            .iter()
+            .filter(|(kind, _)| kind == "clipboard")
+            .collect();
         assert_eq!(clipboard, [&("clipboard".to_string(), 60_000)]);
         assert!(seen.contains(&("binary".into(), 2)));
         assert_eq!(seen.last().unwrap().0, "end");
@@ -8893,11 +8873,7 @@ mod tests {
             .unwrap();
             println!("{text}");
             std::fs::create_dir_all("target").unwrap();
-            std::fs::write(
-                "target/av1-decode-benchmark.json",
-                format!("{text}\n"),
-            )
-            .unwrap();
+            std::fs::write("target/av1-decode-benchmark.json", format!("{text}\n")).unwrap();
         }
 
         #[test]
@@ -8934,11 +8910,7 @@ mod tests {
             let text = serde_json::to_string_pretty(&json).unwrap();
             println!("{text}");
             std::fs::create_dir_all("target").unwrap();
-            std::fs::write(
-                "target/video-hot-path-benchmark.json",
-                format!("{text}\n"),
-            )
-            .unwrap();
+            std::fs::write("target/video-hot-path-benchmark.json", format!("{text}\n")).unwrap();
         }
 
         #[tokio::test]
