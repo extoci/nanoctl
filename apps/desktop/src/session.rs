@@ -88,6 +88,8 @@ pub enum Event {
     },
     ClipboardText(String),
     AudioOutputs(Vec<AudioOutput>, Option<String>),
+    /// The recording the host is making, if any.
+    Recording(Option<u64>),
     InputReady,
 }
 
@@ -159,7 +161,10 @@ pub enum Command {
     },
     ControlJson(String),
     ClipboardText(String),
-    AudioOutput(String),
+    /// `None` follows the host's own default.
+    AudioOutput(Option<String>),
+    /// Start or stop recording on the host, or only ask it to report.
+    Recording(Option<bool>),
     Disconnect,
 }
 
@@ -423,7 +428,13 @@ impl SessionHandle {
         let _ = self.commands.try_send(Command::ClipboardText(s));
     }
     pub fn send_audio_output(&self, s: String) {
-        let _ = self.commands.try_send(Command::AudioOutput(s));
+        self.choose_audio_output(Some(s));
+    }
+    pub fn choose_audio_output(&self, id: Option<String>) {
+        let _ = self.commands.try_send(Command::AudioOutput(id));
+    }
+    pub fn send_recording(&self, enabled: Option<bool>) {
+        let _ = self.commands.try_send(Command::Recording(enabled));
     }
     pub fn disconnect(&self) {
         self.wants.store(false, Ordering::SeqCst);
@@ -1653,6 +1664,7 @@ async fn connect_once_with_direct_udp(
                         ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                         ServerMessage::Hello { .. }
                         | ServerMessage::Clipboard { .. }
+                        | ServerMessage::Recording { .. }
                         | ServerMessage::UdpFeedback { .. } => {}
                     }
                 }
@@ -2160,6 +2172,10 @@ async fn connect_once_with_direct_udp(
                             ServerMessage::AudioOutputs { outputs, selectedId } => {
                                 let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
                             }
+                            ServerMessage::Recording { enabled, recordingId } => {
+                                let id = recordingId.filter(|_| enabled);
+                                let _ = events.send(Event::Recording(id)).await;
+                            }
                             ServerMessage::End { reason, by } => break Ok(end_reason(reason, by)),
                             ServerMessage::Hello { .. }
                             | ServerMessage::UdpReady { .. }
@@ -2323,7 +2339,13 @@ async fn connect_once_with_direct_udp(
                         }
                     }
                     Ok(Command::AudioOutput(id)) => {
-                        let msg = encode_select_audio_output_json(Some(&id));
+                        let msg = encode_select_audio_output_json(id.as_deref());
+                        if let Err(stalled) = control.try_send(Message::Text(msg.into())) {
+                            break Err(stalled.into());
+                        }
+                    }
+                    Ok(Command::Recording(enabled)) => {
+                        let msg = encode_recording_json(enabled);
                         if let Err(stalled) = control.try_send(Message::Text(msg.into())) {
                             break Err(stalled.into());
                         }

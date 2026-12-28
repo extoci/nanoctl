@@ -123,6 +123,10 @@ impl Drop for PointerLock {
     }
 }
 
+/// Pointer speed in percent. The host scales nothing itself.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) static SPEED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
 // Keep both axes in one critical section so event dispatch and frame polling
 // cannot consume half an event each. Preserve subpixel motion between polls.
 // The condvar lets a dedicated input relay wake on the first raw event instead
@@ -161,6 +165,9 @@ impl DeltaAccumulator {
         if dx == 0 && dy == 0 {
             return;
         }
+        if SPEED.load(std::sync::atomic::Ordering::Relaxed) != 100 {
+            return self.add_scaled(f64::from(dx), f64::from(dy));
+        }
         if self
             .has_direct_udp
             .load(std::sync::atomic::Ordering::Acquire)
@@ -173,6 +180,12 @@ impl DeltaAccumulator {
             return;
         }
         self.add(f64::from(dx), f64::from(dy));
+    }
+
+    /// Motion straight from the mouse, at the chosen speed.
+    pub(crate) fn add_scaled(&self, dx: f64, dy: f64) {
+        let speed = f64::from(SPEED.load(std::sync::atomic::Ordering::Relaxed)) / 100.0;
+        self.add(dx * speed, dy * speed);
     }
 
     pub(crate) fn add(&self, dx: f64, dy: f64) {
@@ -338,7 +351,7 @@ mod macos {
             let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
                 // AppKit supplies a live event for the duration of this call.
                 let event_ref = unsafe { event.as_ref() };
-                captured.add(event_ref.deltaX(), event_ref.deltaY());
+                captured.add_scaled(event_ref.deltaX(), event_ref.deltaY());
                 // Keep forwarding the original event to GPUI for button/drag handling.
                 event.as_ptr()
             });

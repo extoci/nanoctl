@@ -112,6 +112,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub gamepad: Option<bool>,
     #[serde(default)]
+    pub liveRecording: Option<bool>,
+    #[serde(default)]
     pub displays: Vec<DisplayInfo>,
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -221,6 +223,13 @@ pub enum ServerMessage {
         outputs: Vec<AudioOutput>,
         selectedId: Option<String>,
     },
+    /// The host started or stopped `--dangerously-log-everything`. Hosts only say so when asked.
+    #[serde(rename = "recording")]
+    Recording {
+        enabled: bool,
+        #[serde(default)]
+        recordingId: Option<u64>,
+    },
 }
 
 pub fn encode_udp_start_json(
@@ -265,6 +274,15 @@ pub fn encode_select_audio_output_json(output_id: Option<&str>) -> String {
         "outputId": output_id,
     })
     .to_string()
+}
+
+/// Asks the host to report recordings, and with `enabled` also to start or stop one.
+pub fn encode_recording_json(enabled: Option<bool>) -> String {
+    let mut message = serde_json::json!({ "type": "recording" });
+    if let Some(enabled) = enabled {
+        message["enabled"] = enabled.into();
+    }
+    message.to_string()
 }
 
 pub fn encode_end_json() -> String {
