@@ -88,7 +88,6 @@ quinn = { version = "0.11", default-features = false, features = [
 rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 ring = "0.17"
-roxmltree = "0.20"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }

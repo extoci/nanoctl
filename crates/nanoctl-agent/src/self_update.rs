@@ -65,7 +65,7 @@ pub async fn check_for_update(
         selected
     } else {
         let channel = resolve_update_channel(channel_override, &current);
-        fetch_latest_release(client, repository, channel).await?
+        fetch_latest_release(client, repository, channel, &current).await?
     };
 
     if requested_version.is_none() && latest <= current {
@@ -352,45 +352,95 @@ async fn fetch_latest_release(
     client: &reqwest::Client,
     repository: &str,
     channel: UpdateChannel,
+    current: &Version,
 ) -> Result<(String, Version)> {
-    let url = format!("https://github.com/{repository}/releases.atom");
-    let bytes = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/atom+xml")
+    // The Atom feed includes bare tags while CI is still building the release.
+    // Ask for published releases and check that this computer can install one.
+    let url = format!("https://api.github.com/repos/{repository}/releases");
+    let endpoint = match channel {
+        UpdateChannel::Stable => format!("{url}/latest"),
+        UpdateChannel::Alpha => format!("{url}?per_page=20"),
+    };
+    let response = client
+        .get(endpoint)
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .context("could not check for nanoctl updates")?
         .error_for_status()
-        .context("GitHub rejected the nanoctl update check")?
-        .bytes()
-        .await
-        .context("GitHub returned an invalid release response")?;
-    let xml = String::from_utf8(bytes.to_vec()).context("release feed is not valid UTF-8")?;
-    select_latest_release(release_tags_from_atom(&xml)?, channel)
+        .context("GitHub rejected the nanoctl update check")?;
+    let releases: Vec<PublishedRelease> = match channel {
+        UpdateChannel::Stable => vec![response.json().await?],
+        UpdateChannel::Alpha => response.json().await?,
+    };
+    #[cfg(windows)]
+    let asset = windows_release_asset_name()?;
+    #[cfg(target_os = "macos")]
+    let asset = "nanoctl-macos-arm64.zip";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let asset = match std::env::consts::ARCH {
+        "aarch64" => "nanoctl-linux-arm64",
+        _ => "nanoctl-linux-x64",
+    };
+    select_published_release(releases, channel, asset, current)
 }
 
-fn release_tags_from_atom(xml: &str) -> Result<Vec<String>> {
-    let document = roxmltree::Document::parse(xml).context("release feed is not valid Atom XML")?;
-    let tags = document
-        .descendants()
-        .filter(|node| node.is_element() && node.tag_name().name() == "link")
-        .filter_map(|node| node.attribute("href"))
-        .filter_map(|href| {
-            href.split_once("/releases/tag/")
-                .map(|(_, tag)| tag.split(['?', '#']).next().unwrap_or_default().to_owned())
+#[derive(serde::Deserialize)]
+struct PublishedRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    state: String,
+    size: u64,
+}
+
+fn select_published_release(
+    releases: Vec<PublishedRelease>,
+    channel: UpdateChannel,
+    asset: &str,
+    current: &Version,
+) -> Result<(String, Version)> {
+    let checksum = format!("{asset}.sha256");
+    releases
+        .into_iter()
+        .filter_map(|release| {
+            let (tag, version) = parse_release_tag(&release.tag_name).ok()?;
+            if release.draft
+                || (channel == UpdateChannel::Stable
+                    && (release.prerelease || !version.pre.is_empty()))
+            {
+                return None;
+            }
+            // Older versions can establish that we are current, even if they
+            // predate the unified packages.
+            if version > *current {
+                let uploaded = |name: &str| {
+                    release
+                        .assets
+                        .iter()
+                        .any(|a| a.name == name && a.state == "uploaded" && a.size > 0)
+                };
+                if !uploaded(asset) || !uploaded(&checksum) {
+                    return None;
+                }
+                // The old Windows host has the same file name but no window.
+                if asset == "nanoctl-windows-x64.exe"
+                    && release
+                        .assets
+                        .iter()
+                        .any(|a| a.name == "nanoctl-desktop-windows-x64.exe")
+                {
+                    return None;
+                }
+            }
+            Some((tag, version))
         })
-        .collect::<Vec<_>>();
-    if tags.is_empty() {
-        bail!("release feed has no nanoctl release tags");
-    }
-    Ok(tags)
-}
-
-fn select_latest_release(tags: Vec<String>, channel: UpdateChannel) -> Result<(String, Version)> {
-    let include_prereleases = matches!(channel, UpdateChannel::Alpha);
-    tags.into_iter()
-        .filter_map(|tag| parse_release_tag(&tag).ok())
-        .filter(|(_, version)| include_prereleases || version.pre.is_empty())
         .max_by(|(_, left), (_, right)| left.cmp(right))
         .context("GitHub has no compatible nanoctl release")
 }
@@ -885,6 +935,50 @@ mod tests {
         }
     }
 
+    fn release(tag: &str) -> PublishedRelease {
+        PublishedRelease {
+            tag_name: tag.into(),
+            prerelease: false,
+            draft: false,
+            assets: ["app.zip", "app.zip.sha256"]
+                .map(|name| ReleaseAsset {
+                    name: name.into(),
+                    state: "uploaded".into(),
+                    size: 100,
+                })
+                .into(),
+        }
+    }
+
+    fn select_latest_release(tags: &[String], channel: UpdateChannel) -> Result<(String, Version)> {
+        let releases = tags.iter().map(|tag| release(tag)).collect();
+        select_published_release(releases, channel, "app.zip", &Version::new(0, 0, 0))
+    }
+
+    #[test]
+    fn unified_windows_install_skips_a_newer_host_only_release() {
+        let releases = serde_json::from_str(
+            r#"[
+            {"tag_name":"v3.0.1","draft":false,"prerelease":false,"assets":[
+                {"name":"nanoctl-windows-x64.exe","state":"uploaded","size":100},
+                {"name":"nanoctl-windows-x64.exe.sha256","state":"uploaded","size":80},
+                {"name":"nanoctl-desktop-windows-x64.exe","state":"uploaded","size":100}
+            ]},
+            {"tag_name":"v3.0.1-alpha.7","draft":false,"prerelease":true,"assets":[]}
+        ]"#,
+        )
+        .unwrap();
+        let current = Version::parse("3.0.1-alpha.7").unwrap();
+        let (_, selected) = select_published_release(
+            releases,
+            UpdateChannel::Alpha,
+            "nanoctl-windows-x64.exe",
+            &current,
+        )
+        .unwrap();
+        assert_eq!(selected, current);
+    }
+
     #[test]
     fn prerelease_installations_track_prereleases_and_stable_releases() {
         let releases = vec![
@@ -895,7 +989,7 @@ mod tests {
         let current = Version::parse("3.0.0-alpha.43").unwrap();
         let channel = resolve_update_channel(None, &current);
         assert_eq!(channel, UpdateChannel::Alpha);
-        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        let (_, selected) = select_latest_release(&releases, channel).unwrap();
         assert_eq!(selected.to_string(), "3.0.0-alpha.44");
     }
 
@@ -905,7 +999,7 @@ mod tests {
         let current = Version::parse("2.8.0").unwrap();
         let channel = resolve_update_channel(None, &current);
         assert_eq!(channel, UpdateChannel::Stable);
-        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        let (_, selected) = select_latest_release(&releases, channel).unwrap();
         assert_eq!(selected.to_string(), "2.9.0");
     }
 
@@ -919,7 +1013,7 @@ mod tests {
         let current = Version::parse("3.0.0").unwrap();
         let channel = resolve_update_channel(Some(UpdateChannel::Alpha), &current);
         assert_eq!(channel, UpdateChannel::Alpha);
-        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        let (_, selected) = select_latest_release(&releases, channel).unwrap();
         assert_eq!(selected.to_string(), "3.0.1-alpha.1");
     }
 
@@ -933,7 +1027,7 @@ mod tests {
         let current = Version::parse("3.0.0-alpha.50").unwrap();
         let channel = resolve_update_channel(Some(UpdateChannel::Stable), &current);
         assert_eq!(channel, UpdateChannel::Stable);
-        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        let (_, selected) = select_latest_release(&releases, channel).unwrap();
         assert_eq!(selected.to_string(), "3.0.0");
     }
 
@@ -1059,20 +1153,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_release_tags_from_github_atom_feed() {
-        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom">
-  <link type="application/atom+xml" rel="self" href="https://github.com/extoci/nanoctl/releases.atom"/>
-  <entry>
-    <link type="text/html" rel="alternate" href="https://github.com/extoci/nanoctl/releases/tag/v3.0.0-alpha.44"/>
-  </entry>
-  <entry>
-    <link type="text/html" rel="alternate" href="https://github.com/extoci/nanoctl/releases/tag/v3.0.0-alpha.43"/>
-  </entry>
-</feed>"##;
-        assert_eq!(
-            release_tags_from_atom(xml).unwrap(),
-            vec!["v3.0.0-alpha.44", "v3.0.0-alpha.43"]
-        );
+    fn only_complete_downloads_are_offered_for_this_platform() {
+        let mut missing = release("v3.0.2");
+        missing.assets.pop();
+        let mut uploading = release("v3.0.3");
+        uploading.assets[0].state = "starter".into();
+        let mut empty = release("v3.0.4");
+        empty.assets[0].size = 0;
+        let mut draft = release("v3.0.5");
+        draft.draft = true;
+        let mut preview = release("v3.0.6");
+        preview.prerelease = true;
+        let releases = vec![release("v3.0.1"), missing, uploading, empty, draft, preview];
+        let (tag, _) = select_published_release(
+            releases,
+            UpdateChannel::Stable,
+            "app.zip",
+            &Version::new(3, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(tag, "v3.0.1");
     }
 }
