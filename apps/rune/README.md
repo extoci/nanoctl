@@ -1,6 +1,34 @@
 # nanoctl desktop experiment
 
-## Run host setup
+## Windows pre-alpha
+
+Run `./build-prealpha.ps1` with the Windows MSVC toolchain and the host media
+build prerequisites. Distribute only `dist/nanoctl-prealpha.exe`.
+
+Both welcome buttons check the signed-in Tailscale account. **Set up this
+computer** requests a certificate after confirmation. The driver link opens
+the ViGEmBus release page. Install it manually or select **Not now**.
+The last Continue starts a per-user background host. The power icon becomes
+the sun once the host has an HTTPS listener on its Tailscale address.
+Select **Copy address** and open the address on your other device.
+This build uses the browser viewer. **Connect to my computer** looks for
+online hosts on your own account. A published host needs its web viewer enabled
+for the browser to work.
+
+The pre-alpha uses port 17337 and stores its files in
+`%LOCALAPPDATA%\nanoctl-prealpha`. The optional sign-in entry is named
+`nanoctl-prealpha` under the current user’s Run key. Closing the window keeps
+the host running. To update, close the old window and run the new download.
+A host change interrupts pre-alpha connections. Setup and the startup choice
+survive. **Setup** returns to the welcome screen without stopping the host.
+
+To reset, select **Remove pre-alpha**, confirm, and start setup again.
+Removal stops the test host and removes its startup entry and local data.
+Delete the downloaded EXE separately. Tailscale and ViGEmBus are shared.
+Changing the Tailscale account affects the entire machine. Issued certificates
+may leave public DNS names in certificate transparency logs.
+
+## Run the standalone setup experiment
 
 Build the matching host and start Rune from this directory.
 
@@ -15,7 +43,7 @@ The host checks HTTPS for this device. **Get certificate** authorizes the host
 to reuse or request a certificate for the displayed name. Issuance can publish
 that DNS name. The host checks both the account and name again before issuance.
 
-Live setup currently stops after certificate verification. It does not install
+Without the pre-alpha feature, live setup stops after certificate verification. It does not install
 the controller driver, change startup settings or start remote access.
 
 Rune looks for the host beside its executable, then in the checkout’s debug
@@ -40,11 +68,11 @@ NANOCTL_RUNE_HOST=https://your-host.your-tailnet.ts.net cargo run --release
 ```
 
 Click **Connect to my computer**, then **Continue** to start the session.
-The account shown in the preview is sample data. The live connection uses
+Only the explicit preview uses sample accounts. The live connection uses
 your current Tailscale identity and the address above. This can take over an
 existing session. **Disconnect** ends it. The preview uses the desktop app's
 session and VideoToolbox decoder. It has no keyboard or mouse forwarding.
-Live streaming requires macOS.
+Native viewing requires macOS.
 
 ## Compare latency on a Mac
 

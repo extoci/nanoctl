@@ -1,0 +1,19 @@
+# Build the isolated Windows test app. The published installer is never invoked.
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+$oldHost = $env:NANOCTL_PREALPHA_HOST
+try {
+    $root = (Resolve-Path ../..).Path
+    $target = Join-Path $root 'target/prealpha'
+    $env:NANOCTL_PREALPHA_HOST = Join-Path $target 'host/release/nanoctl.exe'
+    cargo rustc --manifest-path ../../crates/nanoctl-agent/Cargo.toml --target-dir "$target/host" --locked --release --bin nanoctl --features prealpha -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
+    if ($LASTEXITCODE) { throw 'Host build failed' }
+    cargo build --target-dir "$target/app" --release --locked --features prealpha
+    if ($LASTEXITCODE) { throw 'Desktop build failed' }
+    New-Item -ItemType Directory -Force "$root/dist" | Out-Null
+    Copy-Item "$target/app/release/nanoctl-rune.exe" "$root/dist/nanoctl-prealpha.exe"
+    Get-FileHash "$root/dist/nanoctl-prealpha.exe"
+} finally {
+    $env:NANOCTL_PREALPHA_HOST = $oldHost
+    Pop-Location
+}

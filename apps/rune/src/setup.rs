@@ -7,6 +7,12 @@ use crate::{
 use std::{path::PathBuf, process::Stdio, sync::mpsc, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
 
+#[cfg(feature = "prealpha")]
+fn binary() -> Option<PathBuf> {
+    crate::prealpha::binary().ok()
+}
+
+#[cfg(not(feature = "prealpha"))]
 fn binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOCTL_RUNE_AGENT") {
         return Some(path.into());
@@ -40,12 +46,16 @@ fn binary() -> Option<PathBuf> {
     return Some(std::env::home_dir()?.join(".local/bin").join(name));
 }
 
-async fn query(consent: Option<Identity>) -> Option<Status> {
+async fn query(page: Page, consent: Option<Identity>) -> Option<Status> {
     let mut cmd = Command::new(binary()?);
-    cmd.arg("setup-status")
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.arg(if page == Finding {
+        "find"
+    } else {
+        "setup-status"
+    })
+    .kill_on_drop(true)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     if consent.is_some() {
@@ -69,27 +79,42 @@ async fn query(consent: Option<Identity>) -> Option<Status> {
 
 pub struct Check {
     page: Page,
-    reply: mpsc::Receiver<Option<Status>>,
+    reply: mpsc::Receiver<(Option<Status>, bool)>,
 }
 
 impl Check {
-    pub fn start(page: Page, consent: Option<Identity>) -> Self {
+    pub fn start(page: Page, consent: Option<Identity>, _startup: bool) -> Self {
         let (send, reply) = mpsc::channel();
         std::thread::spawn(move || {
-            let seconds = if consent.is_some() { 80 } else { 10 };
+            #[cfg(feature = "prealpha")]
+            if matches!(page, Starting | Removing | Adding) {
+                let status =
+                    crate::prealpha::manage(page, consent, _startup).unwrap_or(Status::Failed);
+                let _ = send.send((Some(status), false));
+                return;
+            }
+            let seconds = if consent.is_some() { 80 } else { 15 };
             let status = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .ok()
                 .and_then(|rt| {
                     rt.block_on(async {
-                        tokio::time::timeout(Duration::from_secs(seconds), query(consent))
+                        tokio::time::timeout(Duration::from_secs(seconds), query(page, consent))
                             .await
                             .ok()
                             .flatten()
                     })
                 });
-            let _ = send.send(status);
+            #[cfg(feature = "prealpha")]
+            let driver = matches!(status, Some(Status::Connected(_, Tls::Ready)))
+                && matches!(
+                    crate::prealpha::manage(Adding, None, false),
+                    Ok(Status::Driver(true))
+                );
+            #[cfg(not(feature = "prealpha"))]
+            let driver = false;
+            let _ = send.send((status, driver));
         });
         Self { page, reply }
     }
@@ -106,13 +131,18 @@ impl Check {
         if entering && (1.75..2.45).contains(&f.age()) {
             return false;
         }
-        let status = match self.reply.try_recv() {
+        let (status, driver) = match self.reply.try_recv() {
             Ok(reply) => reply,
             Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Disconnected) => (None, false),
         };
+        if self.page == Certificate {
+            f.driver_present = driver;
+        }
         let page = resolve(f, status);
-        if entering && f.age() < 1.75 {
+        if page == Welcome {
+            f.restart();
+        } else if entering && f.age() < 1.75 {
             f.page = page;
             if page == Account {
                 f.done = Some(f.changed + 1.75);
@@ -127,6 +157,19 @@ impl Check {
 fn resolve(f: &mut Flow, status: Option<Status>) -> Page {
     let checking = matches!(f.page, Checking | Certificate);
     let (identity, tls) = match status {
+        Some(Status::Started) => return Sunrise,
+        Some(Status::Removed) => return Welcome,
+        Some(Status::Failed) if f.page == Removing => return RemoveError,
+        Some(Status::Failed) => return StartError,
+        Some(Status::Driver(found)) => return if found { Ready } else { DriverHelp },
+        Some(Status::Hosts(id, hosts)) => {
+            if Some(&id) != f.identity.as_ref() {
+                return Changed;
+            }
+            f.hosts = hosts;
+            f.selected = 0;
+            return if f.hosts.is_empty() { Empty } else { Found };
+        }
         None => return HostError,
         Some(Status::Unavailable) => return NetworkError,
         Some(Status::Missing) if !checking => return Download,
@@ -144,6 +187,7 @@ fn resolve(f: &mut Flow, status: Option<Status>) -> Page {
     match tls {
         Tls::Disabled => Https,
         Tls::Available => Confirm,
+        Tls::Ready if cfg!(feature = "prealpha") => Locked,
         Tls::Ready => Verified,
         Tls::Blocked => Blocked,
         Tls::Failed => CertError,
@@ -170,7 +214,7 @@ mod tests {
             page: Checking,
             reply,
         };
-        send.send(Some(Status::Connected(id.clone(), Tls::Available)))
+        send.send((Some(Status::Connected(id.clone(), Tls::Available)), false))
             .unwrap();
         f.tick(0.7);
         assert!(!check.poll(&mut f));

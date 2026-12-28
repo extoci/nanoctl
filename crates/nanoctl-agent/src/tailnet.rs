@@ -225,17 +225,22 @@ impl CliTailnet {
         Ok(identity)
     }
 
+    fn process(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.path);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        cmd.kill_on_drop(true);
+        cmd
+    }
+
     pub(crate) async fn local_status(&self) -> Result<Value> {
         self.command(&["status", "--json", "--peers=false"]).await
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Value> {
+    pub(crate) async fn command(&self, args: &[&str]) -> Result<Value> {
         let output = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::process::Command::new(&self.path)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
+            self.process().args(args).kill_on_drop(true).output(),
         )
         .await
         .context("tailscale CLI timed out")??;
@@ -266,7 +271,7 @@ impl Tailnet for CliTailnet {
             crate::tls::validate_dns_name(dns)?;
             let output = tokio::time::timeout(
                 Duration::from_secs(60),
-                tokio::process::Command::new(&self.path)
+                self.process()
                     .arg("cert")
                     .arg("--cert-file")
                     .arg(cert)

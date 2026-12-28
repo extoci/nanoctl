@@ -1,4 +1,4 @@
-//! Shared by the host and Rune. Never send peer lists, auth URLs or keys.
+//! Shared by the host and Rune. Only return verified host names, never raw Tailscale records or keys.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,4 +22,12 @@ pub enum Status {
     SignedOut,
     Unavailable,
     Connected(Account, Https),
+    Hosts(Account, Vec<String>),
+    Driver(bool),
+    Started,
+    Removed,
+    Failed,
 }
+
+#[cfg(feature = "prealpha")]
+pub const TEST_PORT: u16 = 17337;

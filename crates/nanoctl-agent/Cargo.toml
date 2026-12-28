@@ -6,6 +6,7 @@ license = "MIT"
 description = "Headless nanoctl remote desktop agent"
 
 [features]
+prealpha = ["media"]
 default = []
 capture = [
   "dep:apple-cf",

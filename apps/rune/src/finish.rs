@@ -31,7 +31,7 @@ fn panes(r: f32, t: f32, ink: Color) -> Shape {
 
 fn label(
     key: &'static str,
-    copy: &'static str,
+    copy: &str,
     x: f32,
     y: f32,
     width: f32,
@@ -47,7 +47,10 @@ fn label(
         .absolute(x, y + 14. * (1. - enter.eval(unit(age / 0.7))))
         .opacity(enter.eval(unit(age / 0.6)))
         .child(
-            text(copy)
+            text(copy.to_owned())
+                .max_w(width)
+                .max_lines(1)
+                .help_when_truncated(copy)
                 .font(TextStyle::new(size, weight).tracking(if size > 24. { -1.15 } else { -0.14 }))
                 .color(ink),
         )
@@ -55,6 +58,10 @@ fn label(
 
 pub fn render(mut root: El, w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
     let time = f.age();
+    let live = f
+        .identity
+        .as_ref()
+        .filter(|_| matches!(f.preview, crate::flow::Preview::Live));
     let scale = (w / 640.).max(h / 360.);
     let (dx, dy) = (98. * scale, -76. * scale);
     let land = time - 3.5;
@@ -115,7 +122,8 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
             ))
             .child(label(
                 "name",
-                "Office PC",
+                live.and_then(|id| id.dns.split('.').next())
+                    .unwrap_or("Office PC"),
                 left,
                 top + height + 18.,
                 width,
@@ -185,23 +193,62 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
                 .opacity(enter.eval(unit((reveal - 0.16) / 0.6))),
         );
         let hint = top + height + if compact { 87. } else { 107. };
-        let hint_text = if w >= 620. {
-            "Install nanoctl on another computer connected to your Tailnet and it’ll show up here."
-        } else {
-            "Install nanoctl on another computer connected to\nyour Tailnet and it’ll show up here."
-        };
-        for (i, line) in hint_text.lines().enumerate() {
-            root = root.child(label(
-                if i == 0 { "hint" } else { "hint2" },
-                line,
-                0.,
-                hint + 20. * i as f32,
-                w,
-                14.,
-                400.,
-                muted,
-                reveal - 0.32,
-            ));
+        #[cfg(feature = "prealpha")]
+        if let Some(id) = live {
+            let url = format!("https://{}:{}/", id.dns, crate::protocol::TEST_PORT);
+            root = root.child(
+                el().key("copy-url")
+                    .absolute(0., hint - 8.)
+                    .size(w, 50.)
+                    .center()
+                    .cursor(rune::Cursor::Pointer)
+                    .focusable(true)
+                    .role("button")
+                    .label("Copy address")
+                    .opacity(unit((reveal - 0.32) / 0.6))
+                    .child(
+                        rune::col()
+                            .gap(5.)
+                            .center()
+                            .child(
+                                text(url.clone())
+                                    .max_w(w - 30.)
+                                    .max_lines(1)
+                                    .help_when_truncated(url.clone())
+                                    .font(TextStyle::new(14., 400.).mono())
+                                    .color(white),
+                            )
+                            .child(
+                                text(if f.copied { "Copied" } else { "Copy address" })
+                                    .font(TextStyle::new(13., 400.))
+                                    .color(muted),
+                            ),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        tx.copy(url.clone());
+                        s.flow.copied = true;
+                    }),
+            );
+        }
+        if live.is_none() {
+            let hint_text = if w >= 620. {
+                "Install nanoctl on another computer connected to your Tailnet and it’ll show up here."
+            } else {
+                "Install nanoctl on another computer connected to\nyour Tailnet and it’ll show up here."
+            };
+            for (i, line) in hint_text.lines().enumerate() {
+                root = root.child(label(
+                    if i == 0 { "hint" } else { "hint2" },
+                    line,
+                    0.,
+                    hint + 20. * i as f32,
+                    w,
+                    14.,
+                    400.,
+                    muted,
+                    reveal - 0.32,
+                ));
+            }
         }
         root = root
             .child(
@@ -215,7 +262,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
             .child(
                 el().key("Replay")
                     .role("button")
-                    .label("Replay")
+                    .label(if live.is_some() { "Setup" } else { "Replay" })
                     .focusable(true)
                     .size(72., 30.)
                     .radius(8.)
@@ -223,7 +270,11 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
                     .hover_fill(Color::srgba(0xffffff1a))
                     .absolute(w - 92., 8.)
                     .opacity(unit(reveal / 0.5))
-                    .child(text("Replay").font(TextStyle::new(14., 400.)).color(muted))
+                    .child(
+                        text(if live.is_some() { "Setup" } else { "Replay" })
+                            .font(TextStyle::new(14., 400.))
+                            .color(muted),
+                    )
                     .on_press(|s: &mut State| s.flow.restart()),
             );
     }
