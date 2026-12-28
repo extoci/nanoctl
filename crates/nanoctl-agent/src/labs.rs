@@ -333,6 +333,52 @@ fn status(state: &State, id: &str) -> &'static str {
     }
 }
 
+/// The Elements for the settings screen, with the ones that are switched on.
+#[cfg(feature = "prealpha")]
+pub fn list() -> Result<Vec<crate::setup_protocol::Lab>> {
+    list_at(&crate::prealpha::root().join("labs.toml"))
+}
+
+#[cfg(feature = "prealpha")]
+fn list_at(path: &Path) -> Result<Vec<crate::setup_protocol::Lab>> {
+    let state = State::load(path)?;
+    Ok(offered()
+        .map(|e| crate::setup_protocol::Lab {
+            id: e.id.into(),
+            title: e.title.into(),
+            description: e.description.into(),
+            tradeoff: e.tradeoff.into(),
+            on: state.applied.contains(e.id),
+        })
+        .collect())
+}
+
+/// The pre-alpha always serves the web viewer, so its Element would do nothing.
+#[cfg(feature = "prealpha")]
+fn offered() -> impl Iterator<Item = &'static Element> {
+    ELEMENTS.iter().filter(|e| e.id != "web-viewer")
+}
+
+/// Replace the selection. The host reads it the next time it starts.
+#[cfg(feature = "prealpha")]
+pub fn choose(ids: &[String]) -> Result<()> {
+    choose_at(&crate::prealpha::root().join("labs.toml"), ids)
+}
+
+#[cfg(feature = "prealpha")]
+fn choose_at(path: &Path, ids: &[String]) -> Result<()> {
+    let mut state = State::load(path)?;
+    let mut selection = Selection::new();
+    for id in ids {
+        ensure!(offered().any(|e| e.id == id), "Unknown Element '{id}'");
+        set(&mut selection, id, true)?;
+    }
+    state.pending.clone_from(&selection);
+    state.applied = selection;
+    state.show_notice = false;
+    state.save(path)
+}
+
 pub async fn run(action: Option<Action>) -> Result<()> {
     let path = crate::config::AgentConfig::default_path()?.with_file_name("labs.toml");
     if matches!(action, Some(Action::FinishUpdate)) && !path.exists() {
@@ -430,6 +476,28 @@ pub async fn run(action: Option<Action>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "prealpha")]
+    #[test]
+    fn the_settings_screen_replaces_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labs.toml");
+        let ids = |path: &Path| -> Vec<String> {
+            let labs = list_at(path).unwrap();
+            assert!(labs.iter().all(|lab| lab.id != "web-viewer"));
+            labs.into_iter().filter(|l| l.on).map(|l| l.id).collect()
+        };
+        assert!(ids(&path).is_empty());
+        let Some(first) = offered().next() else {
+            return;
+        };
+        choose_at(&path, &[first.id.into()]).unwrap();
+        assert_eq!(ids(&path), [first.id]);
+        assert!(choose_at(&path, &["nonsense".into()]).is_err());
+        assert_eq!(ids(&path), [first.id]);
+        choose_at(&path, &[]).unwrap();
+        assert!(ids(&path).is_empty());
+    }
 
     #[test]
     fn update_ignores_applied_and_pending_elements_without_breaking_rollback() {

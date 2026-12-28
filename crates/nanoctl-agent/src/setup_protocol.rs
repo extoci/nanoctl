@@ -39,5 +39,15 @@ pub enum Status {
     Failed,
 }
 
+/// One Labs Element, as the settings screen shows it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Lab {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub tradeoff: String,
+    pub on: bool,
+}
+
 #[cfg(feature = "prealpha")]
 pub const TEST_PORT: u16 = 17337;

@@ -50,6 +50,42 @@ pub async fn run() -> Result<()> {
             };
             println!("{}", serde_json::to_string(&status)?);
         }
+        Some("labs") => {
+            if args.get(1).map(String::as_str) == Some("--choose") {
+                let ids: Vec<String> = serde_json::from_reader(std::io::stdin().lock())?;
+                crate::labs::choose(&ids)?;
+            }
+            println!("{}", serde_json::to_string(&crate::labs::list()?)?);
+        }
+        // What `nanoctl debug` prints, for this computer or one it can control.
+        Some("report") => match args.get(1) {
+            Some(base) => print!("{}", remote_report(base).await?),
+            None => print!(
+                "{}",
+                crate::diagnostics::report(
+                    &config,
+                    None,
+                    crate::diagnostics::REPORT_LOG_LINES
+                )
+                .await
+            ),
+        },
+        // `--dangerously-log-everything` until the app closes this end of the pipe.
+        Some("record") => {
+            let switch = crate::recording::Switch::hold()?;
+            tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
+                .await??;
+            println!("{}", switch.collect().await?.display());
+        }
+        Some("send-recording") => {
+            let [_, base, id, file] = args.as_slice() else {
+                bail!("missing recording");
+            };
+            let file = PathBuf::from(file);
+            let sent = crate::recording::send(base, id.parse()?, &file).await;
+            let _ = std::fs::remove_file(file);
+            sent?;
+        }
         Some("stop") => {
             crate::service_control::request_stop().await?;
         }
@@ -147,6 +183,24 @@ async fn find(config: &AgentConfig) -> Result<crate::setup_protocol::Status> {
         },
         computers,
     ))
+}
+
+async fn remote_report(base: &str) -> Result<String> {
+    let text = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?
+        .get(format!("{base}/v1/debug"))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    if !text.starts_with("# nanoctl debug report") {
+        bail!("not a report");
+    }
+    Ok(text)
 }
 
 async fn answers(dns: &str, ip: std::net::IpAddr, port: u16) -> bool {
