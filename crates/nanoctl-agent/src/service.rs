@@ -18,6 +18,12 @@ pub async fn run(
     .await
 }
 
+// The per-user GUI host has no console to receive Ctrl+C.
+#[cfg(feature = "prealpha")]
+pub(crate) async fn run_prealpha(config: AgentConfig, control: ServiceControl) -> Result<()> {
+    run_until(config, None, None, None, wait_for_stop_request(&control)).await
+}
+
 pub(crate) async fn wait_for_stop_request(control: &ServiceControl) -> Result<&'static str> {
     control.wait_for_stop_request().await?;
     Ok("stop request")

@@ -21,7 +21,7 @@ impl Preview {
     // treats the end of a timer as proof that the operation succeeded.
     fn result(self, page: Page) -> Option<(f32, Page)> {
         Some(match (self, page) {
-            (Self::Live, Checking | Certificate) => return None,
+            (Self::Live, _) => return None,
             (Self::ExistingHost, Checking) => (0., Enabled),
             (Self::AlreadyEnabled(delay), Checking) => (delay, Enabled),
             (_, Installing) => (2.8, Fresh),
@@ -41,6 +41,12 @@ pub enum Page {
     #[default]
     Welcome,
     Probe,
+    Starting,
+    StartError,
+    Removing,
+    RemoveError,
+    DriverHelp,
+    Found,
     Download,
     Login,
     HostError,
@@ -79,7 +85,16 @@ impl Page {
     pub fn busy(self) -> bool {
         matches!(
             self,
-            Probe | Installing | Browser | Checking | Enable | Certificate | Adding | Finding
+            Starting
+                | Removing
+                | Probe
+                | Installing
+                | Browser
+                | Checking
+                | Enable
+                | Certificate
+                | Adding
+                | Finding
         )
     }
     pub fn account(self) -> bool {
@@ -108,6 +123,11 @@ pub struct Flow {
     pub base: Page,
     pub laptop: bool,
     pub identity: Option<crate::protocol::Account>,
+    pub hosts: Vec<String>,
+    pub selected: usize,
+    pub confirm_remove: bool,
+    pub copied: bool,
+    pub driver_present: bool,
     pub switched: bool,
     pub startup_off: bool,
     switched_at: f32,
@@ -213,7 +233,7 @@ impl Flow {
                 }
                 self.clear_at = None;
             }
-            Finding | Browser if self.missed_at.is_some() => {
+            Finding | Browser | SwitchHelp if self.missed_at.is_some() => {
                 self.clear_at.get_or_insert(at + 0.23);
             }
             Checking => {
@@ -331,15 +351,54 @@ impl State {
             }
             f.restart();
         }
-        if matches!(f.preview, Preview::Live) && !f.laptop && f.page != Welcome {
+        if label == "Cancel" && f.confirm_remove {
+            f.confirm_remove = false;
+            return;
+        }
+        if label == "Remove" && f.confirm_remove {
+            f.confirm_remove = false;
+            f.go(Removing);
+            f.previous = Removing;
+            f.zoom_start = f.time - 3.;
+            self.check = Some(crate::setup::Check::start(Removing, None, false));
+            return;
+        }
+        if matches!(f.preview, Preview::Live) && f.page != Welcome {
             let next = match (f.page, label) {
                 (_, "Back") => {
                     f.back();
                     return;
                 }
-                (Account, "Switch account") => Warn,
+                (Account | Empty | Found, "Switch account") => Warn,
+                (Warn, "Cancel") => f.base,
+                (Found, "Next") => {
+                    f.selected = (f.selected + 1) % f.hosts.len();
+                    return;
+                }
+                (Account, "Continue") if f.laptop => {
+                    #[cfg(target_os = "macos")]
+                    if !rune::is_headless() {
+                        if let (Ok(address), Some(wake)) =
+                            (std::env::var("NANOCTL_RUNE_HOST"), self.wake.clone())
+                        {
+                            self.stream = Some(crate::stream::Stream::connect(&address, wake));
+                            return;
+                        }
+                    }
+                    Finding
+                }
+                (Empty, "Try again") => Finding,
+                (Locked, "Continue") if f.driver_present => DriverPresent,
+                (Locked, "Continue") => Controller,
+                (Controller, "Get driver") => DriverHelp,
+                (DriverHelp, "Check again") => Adding,
+                (Controller | DriverHelp, "Not now") | (Ready | DriverPresent, "Continue") => {
+                    Startup
+                }
+                (Startup, "Continue") | (StartError, "Retry") => Starting,
+                (RemoveError, "Retry") => Removing,
                 (Warn, "Switch") => SwitchHelp,
-                (Warn, "Cancel") => Account,
+
                 (Account, "Continue") => Checking,
                 (Https, "Open Tailscale") => DnsHelp,
                 (Confirm | CertError, "Get certificate") if !rune::is_headless() => Certificate,
@@ -348,13 +407,16 @@ impl State {
                 _ => return,
             };
             f.go(next);
-            if matches!(next, Probe | Checking | Certificate) {
-                let consent = if next == Certificate {
+            if matches!(
+                next,
+                Probe | Checking | Certificate | Starting | Adding | Finding | Removing
+            ) {
+                let consent = if matches!(next, Certificate | Starting) {
                     f.identity.clone()
                 } else {
                     None
                 };
-                self.check = Some(crate::setup::Check::start(next, consent));
+                self.check = Some(crate::setup::Check::start(next, consent, !f.startup_off));
             }
             return;
         }
@@ -362,8 +424,8 @@ impl State {
             (Welcome, _) if welcome => {
                 f.laptop = label == "Connect to my computer";
                 f.go(match f.preview {
-                    Preview::Live if !f.laptop => {
-                        self.check = Some(crate::setup::Check::start(Probe, None));
+                    Preview::Live => {
+                        self.check = Some(crate::setup::Check::start(Probe, None, false));
                         Probe
                     }
                     Preview::Missing => Missing,

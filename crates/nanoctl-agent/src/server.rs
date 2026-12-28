@@ -331,7 +331,8 @@ impl ServerState {
         crate::codec::set_host_preference(config.quality.codec);
         Arc::new(Self {
             #[cfg(feature = "web-viewer")]
-            web_viewer: crate::labs::active().contains(crate::labs::WEB_VIEWER),
+            web_viewer: cfg!(feature = "prealpha")
+                || crate::labs::active().contains(crate::labs::WEB_VIEWER),
             hosts: Mutex::new(PeerCache::default()),
             hosts_refresh: Mutex::new(()),
             peer_probe_slots: Arc::new(Semaphore::new(MAX_IP_PROBES)),
@@ -511,6 +512,10 @@ impl ServerState {
                 }
             }
         };
+        #[cfg(feature = "prealpha")]
+        if identity.login.is_empty() || identity.login != node.owner || !identity.tags.is_empty() {
+            bail!("pre-alpha requires the host account");
+        }
         let label = format!("identity={} tags={:?}", identity.login, identity.tags);
         if !valid_host(headers, &node, peer.ip().is_loopback()) {
             bail!("{label}: invalid Host");
@@ -1686,7 +1691,17 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             break;
         }
         let mut wanted = HashSet::new();
-        match state.tailnet.status().await {
+        let status = state.tailnet.status().await;
+        #[cfg(feature = "prealpha")]
+        let status = status.and_then(|node| {
+            let account = crate::prealpha::confirmed()?;
+            anyhow::ensure!(
+                account.login == node.owner && account.dns == node.dns_name,
+                "Tailscale account changed"
+            );
+            Ok(node)
+        });
+        match status {
             Ok(node) => {
                 waiting_for_tailscale = false;
                 // Bind IPv4 tailnet addresses only; UDP media transport already requires
@@ -1742,6 +1757,11 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 }
             }
         }
+        #[cfg(feature = "prealpha")]
+        if tls_config.is_none() {
+            wanted.clear();
+        }
+        #[cfg(not(feature = "prealpha"))]
         if state.config.tailnet.serve_loopback || dev_user().is_some() {
             wanted.insert("127.0.0.1".parse().unwrap());
         }
@@ -1838,6 +1858,15 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             .then(|| crate::tls::viewer_url(&node, state.config.tailnet.port, tls_config.is_some()))
             .flatten();
         if url != announced_url {
+            #[cfg(feature = "prealpha")]
+            {
+                let ready = crate::prealpha::root().join("listening");
+                if let Some(url) = &url {
+                    std::fs::write(ready, url)?;
+                } else {
+                    let _ = std::fs::remove_file(ready);
+                }
+            }
             if let Some(url) = &url {
                 tracing::info!(target: "nanoctl::status", "Open on a device connected to Tailscale: {url}");
             }

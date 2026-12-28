@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "prealpha"), windows_subsystem = "windows")]
+
 #[cfg(target_os = "macos")]
 mod stream;
 #[cfg(target_os = "macos")]
@@ -53,6 +55,8 @@ use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 mod finish;
 mod flow;
 mod panel;
+#[cfg(feature = "prealpha")]
+mod prealpha;
 #[path = "../../../crates/nanoctl-agent/src/setup_protocol.rs"]
 mod protocol;
 mod setup;
@@ -64,6 +68,8 @@ struct State {
     stream: Option<stream::Stream>,
     #[cfg(target_os = "macos")]
     wake: Option<rune::Waker>,
+    #[cfg(feature = "prealpha")]
+    launched: bool,
     check: Option<setup::Check>,
     morph: art::Morph,
     flow: Flow,
@@ -82,6 +88,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
     if let Some(stream) = &mut s.stream {
         return stream.poll();
+    }
+    #[cfg(feature = "prealpha")]
+    if !s.launched {
+        s.launched = true;
+        if !rune::is_headless()
+            && matches!(s.flow.preview, flow::Preview::Live)
+            && s.flow.page == Page::Welcome
+        {
+            prealpha::resume(s);
+        }
     }
     let mut moving = s.flow.tick(now as f32);
     if let Some(check) = &s.check {
@@ -117,13 +133,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let still = cx.system_reduced_motion().then(|| s.flow.still());
     let f = still.as_ref().unwrap_or(&s.flow);
-    if f.page == Page::Sunrise {
-        return finish::render(root, w, h, f, &s.morph);
+    let body = if f.page == Page::Sunrise {
+        finish::render(root, w, h, f, &s.morph)
+    } else {
+        let root = root
+            .child(art::computers(w, h, f.zoom(), f.laptop))
+            .child(art::symbols(w, h, f, &s.morph));
+        panel::render(root, w, h, f, still.is_some())
+    };
+    #[cfg(feature = "prealpha")]
+    if matches!(f.preview, flow::Preview::Live) && !rune::is_headless() {
+        return prealpha::controls(body, w, h, f);
     }
-    let root = root
-        .child(art::computers(w, h, f.zoom(), f.laptop))
-        .child(art::symbols(w, h, f, &s.morph));
-    panel::render(root, w, h, f, still.is_some())
+    body
 }
 
 fn preview_check(s: &mut State, delay: f32) {

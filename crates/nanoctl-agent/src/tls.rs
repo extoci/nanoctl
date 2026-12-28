@@ -90,13 +90,17 @@ fn private(path: &Path, directory: bool) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("whoami").output()?;
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("whoami")
+            .creation_flags(0x08000000)
+            .output()?;
         if !output.status.success() {
             bail!("cannot determine TLS file owner");
         }
         let user = String::from_utf8(output.stdout)?.trim().to_owned();
         let grant = format!("{user}:{}", if directory { "(OI)(CI)F" } else { "F" });
         let status = std::process::Command::new("icacls")
+            .creation_flags(0x08000000)
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &grant])
             .output()?;

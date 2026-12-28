@@ -40,6 +40,15 @@ pub fn button(label: &'static str, primary: bool, welcome: bool) -> El {
             s.flow.time = tx.clock() as f32;
             if !rune::is_headless() {
                 match (s.flow.page, label) {
+                    (Controller, "Get driver") => {
+                        let _ = tx.open_url("https://github.com/nefarius/ViGEmBus/releases/latest");
+                    }
+                    (Found, "Open") => {
+                        if let Some(url) = s.flow.hosts.get(s.flow.selected) {
+                            let _ = tx.open_url(url);
+                        }
+                        return;
+                    }
                     (Download, "Get Tailscale") => {
                         let _ = tx.open_url("https://tailscale.com/download");
                         return;
@@ -55,15 +64,15 @@ pub fn button(label: &'static str, primary: bool, welcome: bool) -> El {
 }
 
 fn account(f: &Flow, w: f32) -> El {
-    let login = f
-        .identity
-        .as_ref()
-        .map(|id| id.login.as_str())
-        .unwrap_or(if f.switched {
+    let login = f.identity.as_ref().map(|id| id.login.as_str()).unwrap_or(
+        if matches!(f.preview, flow::Preview::Live) {
+            "Account unavailable"
+        } else if f.switched {
             "sam@example.com"
         } else {
             "alex@example.com"
-        });
+        },
+    );
     let initial = login
         .chars()
         .next()
@@ -150,6 +159,37 @@ fn copy(
             "Lightweight, fast remote control and gaming.",
             "Set up this computer",
             "Connect to my computer",
+        ),
+        Starting => (
+            "Starting nanoctl",
+            "Waiting for the secure connection.",
+            "",
+            "",
+        ),
+        StartError => (
+            "Couldn’t start nanoctl",
+            "Check Tailscale and make sure port 17337 is free.",
+            "",
+            "Retry",
+        ),
+        Removing => ("Removing pre-alpha", "Stopping the test host.", "", ""),
+        RemoveError => (
+            "Couldn’t remove it",
+            "Close any other pre-alpha windows and retry.",
+            "",
+            "Retry",
+        ),
+        DriverHelp => (
+            "Install ViGEmBus",
+            "Run the driver installer from the release page,\nthen check again.",
+            "Not now",
+            "Check again",
+        ),
+        Found => (
+            "Your computers",
+            "Open this host in your browser.",
+            "Next",
+            "Open",
         ),
         Probe => ("Checking Tailscale", "One second.", "", ""),
         Download => (
@@ -338,7 +378,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
         0.
     };
     let (page, elapsed, leaving) = if f.page == Sunrise {
-        (Startup, age, true)
+        (f.previous, age, true)
     } else if f.exit.is_some() {
         if f.unlock_age() < 1.05 {
             (f.page, age, true)
@@ -360,7 +400,21 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     };
     let welcome = page == Welcome;
     let narrow = w <= 520.;
-    let (heading, description, first, second) = copy(page, f.startup_off, w);
+    let (heading, description, first, second) = match page {
+        Controller if matches!(f.preview, flow::Preview::Live) => (
+            "Playing with a controller?",
+            "ViGEmBus lets games use your controller.\nGet the driver from its release page.",
+            "Not now",
+            "Get driver",
+        ),
+        Found if f.hosts.len() == 1 => (
+            "Your computer",
+            "Open this host in your browser.",
+            "",
+            "Open",
+        ),
+        _ => copy(page, f.startup_off, w),
+    };
     let title_size = if narrow { 28. } else { 38. };
     let title = text(heading)
         .font(TextStyle::new(title_size, 400.).tracking(-0.036 * title_size))
@@ -397,6 +451,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
         sub = sub.child(
             text("Why Tailscale?")
                 .key("why")
+                .cursor(rune::Cursor::Pointer)
                 .decorations(vec![rune::Span::new(0, 14).underline(C::srgba(0xffffff66))])
                 .role("link")
                 .focusable(true)
@@ -420,7 +475,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     }
     let bottom = h - if narrow { 24. } else { 42. };
     let buttons_y = bottom - if stacked { 94. } else { 42. };
-    let show_dns = matches!(page, Confirm | CertError);
+    let show_dns = matches!(page, Confirm | CertError | Found);
     let extra = if page.account() || show_dns {
         56.
     } else if page == Startup {
@@ -463,11 +518,16 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
         layer("account", account(f, w), buttons_y - 64., 3.);
     }
     if let Some(id) = f.identity.as_ref().filter(|_| show_dns) {
-        let name = text(id.dns.clone())
+        let dns = if page == Found {
+            f.hosts.get(f.selected).unwrap_or(&id.dns)
+        } else {
+            &id.dns
+        };
+        let name = text(dns.clone())
             .font(TextStyle::new(14., 400.).mono())
             .max_w(w - 40.)
             .max_lines(1)
-            .help_when_truncated(id.dns.clone())
+            .help_when_truncated(dns.clone())
             .color(C::WHITE);
         layer("dns", name, buttons_y - 54., 3.);
     }
@@ -485,7 +545,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     };
     let progress = Easing::cubic(0.25, 0.1, 0.25, 1.).eval((back_age / 0.3).clamp(0., 1.));
     let back_alpha = if hiding_back { 1. - progress } else { progress };
-    if !welcome && back_alpha > 0. {
+    if !welcome && !matches!(f.page, Starting | Removing) && back_alpha > 0. {
         root = root.child(
             el().key(if matches!(page, Changed | Verified) {
                 "back-arrow"

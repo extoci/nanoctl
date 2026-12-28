@@ -78,6 +78,10 @@ impl FlightRecorderConfig {
 }
 
 pub fn default_dir() -> Option<PathBuf> {
+    #[cfg(feature = "prealpha")]
+    if cfg!(feature = "prealpha") {
+        return Some(crate::prealpha::root().join("logs/flight-recorder"));
+    }
     ProjectDirs::from("dev", "nanoctl", "nanoctl").map(|project| {
         project
             .data_local_dir()

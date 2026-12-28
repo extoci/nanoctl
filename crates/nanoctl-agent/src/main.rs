@@ -212,6 +212,8 @@ mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
+#[cfg(feature = "prealpha")]
+mod prealpha;
 mod recording;
 mod self_update;
 #[cfg(any(feature = "media", test))]
@@ -1174,6 +1176,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("cannot initialize async runtime")?;
+    #[cfg(feature = "prealpha")]
+    if cfg!(feature = "prealpha") {
+        return runtime.block_on(prealpha::run());
+    }
     runtime.block_on(async_main())?;
     if service_control::take_restart() {
         drop(runtime);

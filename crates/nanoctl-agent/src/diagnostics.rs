@@ -26,6 +26,10 @@ const LOG_LIMIT: u64 = 2 * 1024 * 1024;
 pub const REPORT_LOG_LINES: usize = 400;
 
 pub fn log_path() -> Option<PathBuf> {
+    #[cfg(feature = "prealpha")]
+    if cfg!(feature = "prealpha") {
+        return Some(crate::prealpha::root().join("logs/diagnostics.log"));
+    }
     ProjectDirs::from("dev", "nanoctl", "nanoctl").map(|project| {
         project
             .data_local_dir()
@@ -35,6 +39,10 @@ pub fn log_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn logs_directory() -> Option<PathBuf> {
+    #[cfg(feature = "prealpha")]
+    if cfg!(feature = "prealpha") {
+        return Some(crate::prealpha::root().join("logs"));
+    }
     ProjectDirs::from("dev", "nanoctl", "nanoctl")
         .map(|project| project.data_local_dir().join("logs"))
 }
