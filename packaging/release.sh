@@ -1,0 +1,38 @@
+#!/bin/sh
+# Build the one download for this computer's system, with its checksum, into a folder.
+# Run it on a Mac or in Git Bash on Windows.
+set -eu
+ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+OUT=${1:-"$ROOT/dist"}
+mkdir -p "$OUT"
+OUT=$(CDPATH='' cd -- "$OUT" && pwd)
+
+case "$(uname -s)" in
+  Darwin)
+    asset=nanoctl-macos-arm64.zip
+    "$ROOT/packaging/macos/build-app.sh" "$ROOT/target/app/Nanoctl.app"
+    ditto -c -k --sequesterRsrc --keepParent "$ROOT/target/app/Nanoctl.app" "$OUT/$asset"
+    ;;
+  MINGW* | MSYS*)
+    asset=nanoctl-windows-x64.exe
+    # The window has its own toolchain file, which only counts from inside its folder.
+    (cd "$ROOT/apps/nanoctl" && cargo build --release --locked)
+    NANOCTL_APP=$(cygpath -m "$ROOT/apps/nanoctl/target/release/nanoctl-app.exe") \
+      cargo build --release --locked --features media \
+      --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
+    cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl.exe" "$OUT/$asset"
+    "$OUT/$asset" --version
+    ;;
+  *)
+    printf 'Releases are built on macOS and Windows.\n' >&2
+    exit 1
+    ;;
+esac
+
+cd "$OUT"
+if command -v sha256sum >/dev/null; then
+  sha256sum "$asset" >"$asset.sha256"
+else
+  shasum -a 256 "$asset" >"$asset.sha256"
+fi
+printf '%s\n' "$OUT/$asset"

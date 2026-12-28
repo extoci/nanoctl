@@ -652,7 +652,7 @@ async function compareCommand(options: CliOptions): Promise<void> {
   const environment = await environmentMetadata(repo);
   environment.build.features = [
     ...(options.suites.includes("rust-transport") ? ["nanoctl-agent:udp"] : []),
-    ...(options.suites.includes("desktop-video") ? ["nanoctl-desktop:default"] : []),
+    ...(options.suites.includes("desktop-video") ? ["nanoctl-app:default"] : []),
     ...(options.suites.includes("windows-input") ? ["nanoctl-agent:media"] : []),
   ];
   const instrumentation = {
