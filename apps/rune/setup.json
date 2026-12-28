@@ -1,0 +1,10 @@
+[
+  {"t": 2.4, "type": "tap", "key": "Set up this computer", "hold": 0.07},
+  {"t": 5.3, "type": "tap", "key": "Continue", "hold": 0.07},
+  {"t": 8.9, "type": "tap", "key": "Open Tailscale", "hold": 0.07},
+  {"t": 15.1, "type": "tap", "key": "Continue", "hold": 0.07},
+  {"t": 16.5, "type": "tap", "key": "Add it", "hold": 0.07},
+  {"t": 20.7, "type": "tap", "key": "Continue", "hold": 0.07},
+  {"t": 22.0, "type": "tap", "key": "startup", "hold": 0.07},
+  {"t": 22.6, "type": "tap", "key": "Continue", "hold": 0.07}
+]

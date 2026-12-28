@@ -1,0 +1,51 @@
+[package]
+name = "nanoctl-rune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "f2825b95eecbb05acb5a167ea7f88352b65151f1" }
+
+[profile.dev]
+debug = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1.0"
+async-channel = "2.5"
+base64 = "0.22"
+bytes = "1"
+cpal = "0.16"
+directories = "6.0"
+futures-util = "=0.3.32"
+libc = "0.2"
+opus = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.49", features = [
+  "macros",
+  "rt-multi-thread",
+  "time",
+  "net",
+  "process",
+  "sync",
+] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+url = "2.5"
+gilrs = "0.11"
+hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
+smallvec = "1"
+socket2 = "0.6"
+memchr = "2"
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSEvent",
+  "block2",
+  "objc2-core-foundation",
+] }
+core-foundation = "=0.10.0"
+core-video = "=0.4.3"
