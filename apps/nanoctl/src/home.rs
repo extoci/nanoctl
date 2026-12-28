@@ -664,15 +664,17 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State, age: f32, skip_mark: bool
     } else {
         tiles(root, w, s, &list, desk, age, skip_mark)
     };
-    let (fade, _) = reveal(age, 0);
-    root = root.child(
-        text("nanoctl")
-            .key("brand")
-            .font(TextStyle::new(14., 400.).mono())
-            .color(white())
-            .absolute(20., 14.)
-            .opacity(fade),
-    );
+    if !cfg!(target_os = "macos") {
+        let (fade, _) = reveal(age, 0);
+        root = root.child(
+            text("nanoctl")
+                .key("brand")
+                .font(TextStyle::new(14., 400.).mono())
+                .color(white())
+                .absolute(20., 14.)
+                .opacity(fade),
+        );
+    }
     let (fade, slide) = reveal(age, list.len().min(4) + 2);
     root = root.child(field(w, s).absolute(0., h - 62. + slide).opacity(fade));
     if let Some(error) = &s.home.error {

@@ -48,6 +48,13 @@ impl Toast {
         }
     }
 
+    pub fn moving(&self) -> bool {
+        !self.reduced
+            && (!self.still
+                || self.leaving.is_some()
+                || self.tint != if self.hover { 1. } else { 0. })
+    }
+
     pub fn click(&mut self, down: bool) -> bool {
         let clicked = self.pressed && self.hover && !down;
         self.pressed = down && self.hover;

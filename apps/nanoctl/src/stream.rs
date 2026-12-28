@@ -22,6 +22,8 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug)]
 pub enum Update {
+    Cursor(Option<[f32; 2]>, Option<crate::protocol::CursorImage>),
+    ActiveCodec(&'static str),
     EncoderNotice(Option<&'static str>),
     /// The other computer answered and says what it is.
     Host {
@@ -595,6 +597,8 @@ async fn run(
                 out.send(Update::Dropped(reason));
             }
             Event::ClipboardText(text) => out.send(Update::Clipboard(text)),
+            Event::Cursor(pos, image) => out.send(Update::Cursor(pos, image)),
+            Event::ActiveCodec(codec) => out.send(Update::ActiveCodec(codec)),
             Event::EncoderNotice(notice) => out.send(Update::EncoderNotice(notice)),
             Event::Stats(stats) => {
                 let here = here.take_ms();

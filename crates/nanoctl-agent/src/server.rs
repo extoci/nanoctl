@@ -104,6 +104,8 @@ fn parse_resume_token(query: Option<&str>) -> Option<String> {
 #[derive(Debug)]
 #[cfg_attr(not(feature = "udp"), allow(dead_code))]
 struct UdpOffer {
+    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    cursor: bool,
     #[cfg_attr(not(feature = "svt-av1"), allow(dead_code))]
     software_av1: bool,
     codecs: Vec<String>,
@@ -142,11 +144,13 @@ fn query_decode(value: &str) -> String {
 
 fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
     let mut enabled = false;
+    let mut cursor = false;
     let mut software_av1 = false;
     let mut codecs = Vec::new();
     let mut audio = true;
     for (key, value) in query?.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
+            "cursor" => cursor = value == "1",
             "softwareAv1" => software_av1 = value == "1",
             "udp" => enabled = matches!(value, "1" | "true"),
             "codecs" => {
@@ -162,6 +166,7 @@ fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
         }
     }
     (enabled && !codecs.is_empty()).then_some(UdpOffer {
+        cursor,
         codecs,
         audio,
         software_av1,
@@ -1172,6 +1177,11 @@ async fn session(
         .pointer("/capabilities/systemAudio")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    #[cfg(all(windows, feature = "media"))]
+    let mut cursor = udp_offer
+        .as_ref()
+        .filter(|o| o.cursor)
+        .map(|_| crate::remote_cursor::Cursor::default());
     #[cfg(feature = "udp")]
     if let Some(offer) = udp_offer {
         match start_udp_session(
@@ -1258,8 +1268,28 @@ async fn session(
         });
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    #[cfg(all(windows, feature = "media"))]
+    let mut pointer_tick = tokio::time::interval(Duration::from_millis(8));
+    #[cfg(all(windows, feature = "media"))]
+    pointer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reason = loop {
+        #[cfg(all(windows, feature = "media"))]
+        let track_pointer = cursor.is_some() && socket.is_some() && media.is_some();
         tokio::select! {
+            _ = async {
+                #[cfg(all(windows,feature="media"))]
+                if track_pointer {
+                    pointer_tick.tick().await;
+                    return;
+                }
+                std::future::pending::<()>().await
+            } => {
+                #[cfg(all(windows,feature="media"))]
+                if let (Some(c),Some(pipeline),Some(ws))=(&mut cursor,&media,socket.as_mut())
+                    && let Some(message)=c.sample(&pipeline.stats) {
+                    let _=send(ws,message).await;
+                }
+            }
             _ = stop.changed() => { break stop.borrow().clone(); }
             _ = web_paths.join_next(), if browser_session => { break "web-closed".into(); }
             Some(req) = resume_rx.recv() => {
@@ -1283,6 +1313,8 @@ async fn session(
                     }
                     #[cfg(feature = "svt-av1")]
                     { cpu_reported = false; }
+                    #[cfg(all(windows,feature="media"))]
+                    if let Some(c)=&mut cursor {*c=Default::default();}
                     socket = Some(req.socket);
                     let _ = req.reply.send(Ok(()));
                     tracing::info!(

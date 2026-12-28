@@ -214,6 +214,8 @@ mod nvenc_encoder;
 mod pixel_format;
 mod platform;
 mod recording;
+#[cfg(all(windows, feature = "media"))]
+mod remote_cursor;
 mod self_update;
 #[cfg(any(feature = "media", test))]
 mod sequenced_input;

@@ -98,8 +98,18 @@ fn spawn_background_update(
 ) {
     tokio::spawn(run_background_update_when_due(
         shutdown,
-        std::time::Duration::from_secs(20),
-        move || crate::self_update::run_background_update(log_file, update_channel),
+        std::time::Duration::from_secs(3),
+        move || async move {
+            // Wi-Fi may still be connecting when Windows starts the sign-in task.
+            if let Err(error) =
+                crate::self_update::run_background_update(log_file.clone(), update_channel).await
+            {
+                tracing::warn!(%error, "Startup update failed, retrying in one minute");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                return crate::self_update::run_background_update(log_file, update_channel).await;
+            }
+            Ok(())
+        },
     ));
 }
 
