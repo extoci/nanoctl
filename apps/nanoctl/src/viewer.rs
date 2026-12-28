@@ -1207,7 +1207,7 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
         && v.live()
         && let Some(stats) = &v.stats
     {
-        let narrow = room < 650.;
+        let narrow = room < 720.;
         let label = if narrow {
             stats.replacen(" · RTT", "\nRTT", 1)
         } else {

@@ -83,6 +83,7 @@ pub enum Event {
         frame: SendFrame,
     },
     Stats(StreamStats),
+    Route(crate::protocol::Route),
     Log(String),
     Closed {
         generation: u64,
@@ -1649,6 +1650,7 @@ async fn connect_once_with_direct_udp(
                         }
                         ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                         ServerMessage::Hello { .. }
+                        | ServerMessage::Route { .. }
                         | ServerMessage::Clipboard { .. }
                         | ServerMessage::Cursor { .. }
                         | ServerMessage::Av1Encoder { .. }
@@ -2173,6 +2175,9 @@ async fn connect_once_with_direct_udp(
                                         let _ = feedback_tx.try_send(feedback);
                                     }
                                 }
+                            }
+                            ServerMessage::Route { route } => {
+                                let _ = events.try_send(Event::Route(route));
                             }
                             ServerMessage::Cursor { position, image } => {
                                 let _ = events.send(Event::Cursor(position, image)).await;

@@ -486,7 +486,7 @@ async fn run(
     here: Arc<Here>,
 ) {
     use crate::{
-        protocol::HostSettings,
+        protocol::{HostSettings, Route},
         session::{self, AppEvent, Event},
     };
     let endpoint = match reachable(&address).await {
@@ -511,6 +511,8 @@ async fn run(
     let mut backend = "";
     #[cfg(not(windows))]
     let backend = "";
+    let mut next_probe = None;
+    let mut last_route = None;
     let mut records = false;
     let mut host_notes = serde_json::Value::Null;
     while let Ok(event) = incoming.recv().await {
@@ -563,6 +565,8 @@ async fn run(
                 }
             }
             Event::Host(host) => {
+                next_probe = host.capabilities.route.then(Instant::now);
+                last_route = None;
                 records = host.capabilities.liveRecording == Some(true);
                 recorder::remember("The other computer answered");
                 host_notes = json!({"platform": host.platform, "version": host.version,
@@ -624,12 +628,30 @@ async fn run(
             Event::Cursor(pos, image) => out.send(Update::Cursor(pos, image)),
             Event::ActiveCodec(codec) => out.send(Update::ActiveCodec(codec)),
             Event::EncoderNotice(notice) => out.send(Update::EncoderNotice(notice)),
+            Event::Route(route) => last_route = Some((Instant::now(), route)),
             Event::Stats(stats) => {
+                let now = Instant::now();
+                if next_probe.is_some_and(|due| now >= due)
+                    && (recorder::on() || choices.lock().unwrap().show_stats)
+                {
+                    handle.send_control(r#"{"type":"route"}"#.into());
+                    next_probe = Some(now + Duration::from_secs(10));
+                }
+                // Hosts can lose sight of the path when the network changes.
+                let route = last_route
+                    .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(20))
+                    .map(|(_, route)| route);
+                let path = match route {
+                    Some(Route::Local) => " · Local",
+                    Some(Route::Direct) => " · Direct",
+                    Some(Route::Relay) => " · Relay",
+                    None => "",
+                };
                 let here = here.take_ms();
                 let dimensions = size.load(Ordering::Relaxed);
                 recorder::note("stream.stats", || {
                     json!({"width": dimensions >> 32, "height": dimensions as u32,
-                        "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here,
+                        "route": route, "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here,
                         "loss_percent": stats.packet_loss_percent, "codec": stats.codec})
                 });
                 if let Some(rtt) = stats.rtt_ms {
@@ -643,7 +665,7 @@ async fn run(
                 };
                 let draw = here.map_or(String::new(), |n| format!(" · draw {n} ms"));
                 out.send(Update::Stats(format!(
-                    "{resolution}{} fps · {}{backend} · {:.1} Mbps · RTT {} · {:.1}% loss{draw}",
+                    "{resolution}{} fps · {}{backend} · {:.1} Mbps · RTT {} · {:.1}% loss{draw}{path}",
                     stats.fps,
                     stats.codec,
                     f64::from(stats.bitrate_kbps) / 1000.,

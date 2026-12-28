@@ -89,6 +89,8 @@ pub struct AudioOutput {
 pub struct Capabilities {
     pub protocolVersion: u8,
     #[serde(default)]
+    pub route: bool,
+    #[serde(default)]
     pub codecs: Vec<String>,
     #[serde(default)]
     pub systemAudio: Option<bool>,
@@ -181,6 +183,14 @@ pub struct CursorImage {
     pub rgba: String,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    Local,
+    Direct,
+    Relay,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code, non_snake_case)]
@@ -192,6 +202,8 @@ pub enum ServerMessage {
         #[serde(default)]
         udp: Option<Box<UdpReadyInfo>>,
     },
+    #[serde(rename = "route")]
+    Route { route: Route },
     #[serde(rename = "udp-ready")]
     UdpReady {
         address: String,
@@ -810,6 +822,17 @@ pub fn encode_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_reports_only_the_path_kind() {
+        let reply = r#"{"type":"route","route":"relay","relay":"private-name"}"#;
+        let ServerMessage::Route { route } = serde_json::from_str(reply).unwrap() else {
+            panic!("expected a route");
+        };
+        assert_eq!(serde_json::to_value(route).unwrap(), "relay");
+        let old: Capabilities = serde_json::from_str(r#"{"protocolVersion":1}"#).unwrap();
+        assert!(!old.route);
+    }
 
     #[test]
     fn startup_receipts_cover_only_contiguous_video() {
