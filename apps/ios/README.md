@@ -21,7 +21,7 @@ error.
 
 ### Option 2: Sideload the unsigned `.ipa`
 
-Download `Nanoctl-ios-unsigned.ipa` from
+Download `nanoctl-ios.ipa` from
 [Releases](https://github.com/extoci/nanoctl/releases/latest) and sign/install
 it with AltStore, SideStore, Sideloadly, or your own signing workflow.
 
