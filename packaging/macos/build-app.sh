@@ -31,8 +31,12 @@ make_icon icon_256x256@2x.png 512
 make_icon icon_512x512.png 512
 make_icon icon_512x512@2x.png 1024
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Nanoctl.icns"
-cargo build --release --locked --features media \
-  --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
+(
+    . "$ROOT/packaging/build-svt.sh"
+    build_svt
+    cargo build --release --locked --features svt-av1 \
+      --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
+)
 cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl" "$APP/Contents/MacOS/nanoctl"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

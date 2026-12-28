@@ -330,6 +330,7 @@ impl SendRateWindow {
 
 #[derive(Default)]
 pub struct PipelineStats {
+    pub software_av1: AtomicBool,
     send_window: Mutex<SendRateWindow>,
     pub send_kbps: AtomicU32,
     #[cfg(target_os = "linux")]
@@ -3008,7 +3009,7 @@ impl EncoderBackend {
         let mut backend = Self {
             active: None,
             remaining_hardware: if matches!(preference, EncoderPreference::Software)
-                && settings.codec == VideoCodec::H264
+                && matches!(settings.codec, VideoCodec::H264 | VideoCodec::Av1)
             {
                 &[]
             } else {
@@ -4342,6 +4343,14 @@ fn should_probe_svt(
         && !available.contains(&VideoCodec::Av1)
 }
 
+#[cfg(feature = "svt-av1")]
+pub(crate) fn probe_software_av1() -> Result<()> {
+    native_encoder_owner::probe("svt-av1", || {
+        let mut encoder = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (1_280, 720))?;
+        warm_encoder_probe(&mut encoder, VideoCodec::Av1)
+    })
+}
+
 /// Warms each advanced codec with a validated initial access unit on its native owner.
 /// H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
@@ -4385,10 +4394,7 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     }
     #[cfg(feature = "svt-av1")]
     if should_probe_svt(preference, crate::codec::host_preference(), &codecs) {
-        let probe = native_encoder_owner::probe("svt-av1", || {
-            let mut encoder = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (1_280, 720))?;
-            warm_encoder_probe(&mut encoder, VideoCodec::Av1)
-        });
+        let probe = probe_software_av1();
         match probe {
             Ok(()) => {
                 tracing::info!(
@@ -6344,6 +6350,12 @@ fn spawn_video_inner(
                     };
                     // Media Foundation already inspected and stripped the output
                     // while repairing its cached sequence headers.
+                    if quality.codec == VideoCodec::Av1 && !frame.bytes.is_empty() {
+                        producer_stats.software_av1.store(
+                            encoder.encoder.id() == "software-svt-av1",
+                            Ordering::Relaxed,
+                        );
+                    }
                     let frame_is_idr = !frame.bytes.is_empty()
                         && encoder.encoder.last_frame_is_keyframe().unwrap_or_else(|| {
                             crate::codec::prepare_access_unit(quality.codec, &mut frame.bytes)

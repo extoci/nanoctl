@@ -1,13 +1,13 @@
-/* SVT-AV1 encoder shim: compiles against the EbSvtAv1Enc headers but resolves
-   every library symbol at runtime through dlopen/LoadLibrary, so nanoctl never
-   hard-depends on libSvtAv1Enc being installed. Only scalar values and opaque
+/* Releases link SVT-AV1 statically. Developer builds may use dlopen/LoadLibrary. Only scalar values and opaque
    pointers cross the Rust/C ABI; all SVT-AV1 structs stay inside this file. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <EbSvtAv1Enc.h>
 
-#ifdef _WIN32
+#ifdef NANO_SVT_STATIC
+typedef void *Library;
+#elif defined(_WIN32)
 #include <windows.h>
 typedef HMODULE Library;
 static Library load(const char *name) {
@@ -104,7 +104,9 @@ void nano_svt_av1_close(NanoSvtAv1 *context) {
     }
     free_input(context);
     free(context->output);
+#ifndef NANO_SVT_STATIC
     if (context->library) unload(context->library);
+#endif
     free(context);
 }
 
@@ -190,6 +192,17 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     context->fps = fps;
     context->preset = preset;
 
+#ifdef NANO_SVT_STATIC
+    (void)library;
+    context->init_handle = svt_av1_enc_init_handle;
+    context->set_parameter = svt_av1_enc_set_parameter;
+    context->init = svt_av1_enc_init;
+    context->send_picture = svt_av1_enc_send_picture;
+    context->get_packet = svt_av1_enc_get_packet;
+    context->release_out_buffer = svt_av1_enc_release_out_buffer;
+    context->deinit = svt_av1_enc_deinit;
+    context->deinit_handle = svt_av1_enc_deinit_handle;
+#else
     if (library) {
 #ifdef _WIN32
         context->library = LoadLibraryExW(library, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -235,6 +248,7 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     RESOLVE(release_out_buffer, "svt_av1_enc_release_out_buffer");
     RESOLVE(deinit, "svt_av1_enc_deinit");
     RESOLVE(deinit_handle, "svt_av1_enc_deinit_handle");
+#endif
 
     memset(&context->config, 0, sizeof(context->config));
     if (context->init_handle(&context->handle, &context->config) != EB_ErrorNone) goto fail;

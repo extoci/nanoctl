@@ -179,7 +179,15 @@ pub(crate) fn spawn_media_udp(
             max_width: config.quality.max_width,
             max_height: config.quality.max_height,
             latency_mode: config.quality.latency_mode,
-            encoder_preference: config.quality.encoder,
+            // An automatic AV1 offer only permits hardware. A failed GPU must not
+            // silently move an ordinary Auto session onto the CPU.
+            encoder_preference: if session.video_codec() == crate::codec::VideoCodec::Av1
+                && !session.allow_software_av1
+            {
+                crate::config::EncoderPreference::Hardware
+            } else {
+                config.quality.encoder
+            },
             codec: session.video_codec(),
             h264_high: session.h264_high(),
             h264_cabac: session.h264_cabac(),

@@ -17,9 +17,13 @@ case "$(uname -s)" in
     asset=nanoctl-windows-x64.exe
     # The window has its own toolchain file, which only counts from inside its folder.
     (cd "$ROOT/apps/nanoctl" && cargo build --release --locked)
-    NANOCTL_APP=$(cygpath -m "$ROOT/apps/nanoctl/target/release/nanoctl-app.exe") \
-      cargo build --release --locked --features media \
-      --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
+    (
+        . "$ROOT/packaging/build-svt.sh"
+        build_svt
+        NANOCTL_APP=$(cygpath -m "$ROOT/apps/nanoctl/target/release/nanoctl-app.exe") \
+          cargo build --release --locked --features svt-av1 \
+          --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
+    )
     cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl.exe" "$OUT/$asset"
     "$OUT/$asset" --version
     ;;

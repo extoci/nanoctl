@@ -1139,6 +1139,11 @@ fn append_diagnostic(log_file: Option<&Path>, message: std::fmt::Arguments<'_>) 
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "svt-av1")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--svt-notices")) {
+        print!("{}", include_str!("svt-notices.txt"));
+        return Ok(());
+    }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)

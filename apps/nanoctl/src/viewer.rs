@@ -123,6 +123,7 @@ pub struct Viewer {
     /// The size last drawn, to place the pointer on the picture.
     window: Cell<(f32, f32)>,
     stats: Option<String>,
+    encoder_notice: Option<(&'static str, f32)>,
     full_screen: bool,
     sent_clipboard: Option<String>,
     #[cfg(any(target_os = "macos", windows))]
@@ -358,6 +359,7 @@ impl Viewer {
             did: None,
             window: Cell::default(),
             stats: None,
+            encoder_notice: None,
             full_screen: false,
             sent_clipboard: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -374,6 +376,7 @@ impl Viewer {
         ));
         // The tile is already full size, so only the wait starts over.
         self.opened = now - GROW;
+        self.encoder_notice = None;
         self.stage = Stage::Connecting;
         self.seen = false;
         self.dropped = None;
@@ -561,6 +564,9 @@ impl Viewer {
                     self.dropped = Some(reason);
                 }
                 Update::Ended(reason) => self.stop(&reason, now),
+                Update::EncoderNotice(notice) => {
+                    self.encoder_notice = notice.map(|text| (text, now + 5.));
+                }
                 Update::Stats(line) => self.stats = Some(line),
                 Update::Outputs(outputs, chosen) => {
                     self.outputs = outputs;
@@ -598,6 +604,13 @@ impl Viewer {
             let theirs = report.unwrap_or_else(|| "The other computer sent no report.".into());
             self.copied = Some(format!("{}\n\n# Host\n\n{theirs}", self.ours()));
             self.did = Some(("report", now));
+        }
+        if let Some((_, until)) = &mut self.encoder_notice
+            && *until > 0.
+            && now >= *until
+        {
+            *until = 0.;
+            changed = true;
         }
         if self.did.is_some_and(|(_, at)| now - at > 2.) {
             self.did = None;
@@ -661,7 +674,11 @@ impl Viewer {
         let watching = self.report.is_some()
             || self.did.is_some()
             || matches!(self.log.0, Log::Starting | Log::Saving);
-        paste.or(watching.then_some(0.2))
+        let until = self
+            .encoder_notice
+            .map(|(_, at)| at - now)
+            .filter(|delay| *delay > 0.);
+        paste.or(watching.then_some(0.2)).or(until)
     }
 
     pub fn done(&self, now: f32) -> bool {
@@ -1044,6 +1061,22 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
             root = root.child(panel(w - PANEL * out, h, v));
         }
     }
+    if v.live()
+        && room >= 320.
+        && let Some((notice, until)) = v.encoder_notice
+        && now < until
+    {
+        root = root.child(
+            el().key("encoder-notice")
+                .absolute(14., 14.)
+                .px(10.)
+                .h(30.)
+                .center()
+                .radius(7.)
+                .fill(Color::srgba(0x0b0c10e6))
+                .child(line(notice, 13., 400., 0xffd18a)),
+        );
+    }
     if v.choices.show_stats
         && v.live()
         && let Some(stats) = &v.stats
@@ -1284,6 +1317,9 @@ fn panel(x: f32, h: f32, v: &Viewer) -> El {
 fn picture(v: &Viewer) -> El {
     let p = &v.choices.picture;
     let mut body = col().w(WIDE).gap(2.);
+    if let Some((notice, _)) = v.encoder_notice {
+        body = body.child(hint(notice));
+    }
     for (i, (name, about)) in PRESETS
         .iter()
         .map(|p| p.0)
@@ -1337,7 +1373,9 @@ fn picture(v: &Viewer) -> El {
                 }
             },
         ))
-        .child(hint("Changing the format reconnects. If unavailable, Auto takes over."))
+        .child(hint(
+            "Changing the format reconnects. AV1 can use the host CPU if hardware encoding fails.",
+        ))
 }
 
 fn screens(v: &Viewer) -> El {

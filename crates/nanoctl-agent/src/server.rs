@@ -104,6 +104,8 @@ fn parse_resume_token(query: Option<&str>) -> Option<String> {
 #[derive(Debug)]
 #[cfg_attr(not(feature = "udp"), allow(dead_code))]
 struct UdpOffer {
+    #[cfg_attr(not(feature = "svt-av1"), allow(dead_code))]
+    software_av1: bool,
     codecs: Vec<String>,
     audio: bool,
 }
@@ -140,10 +142,12 @@ fn query_decode(value: &str) -> String {
 
 fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
     let mut enabled = false;
+    let mut software_av1 = false;
     let mut codecs = Vec::new();
     let mut audio = true;
     for (key, value) in query?.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
+            "softwareAv1" => software_av1 = value == "1",
             "udp" => enabled = matches!(value, "1" | "true"),
             "codecs" => {
                 codecs = query_decode(value)
@@ -157,7 +161,11 @@ fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
             _ => {}
         }
     }
-    (enabled && !codecs.is_empty()).then_some(UdpOffer { codecs, audio })
+    (enabled && !codecs.is_empty()).then_some(UdpOffer {
+        codecs,
+        audio,
+        software_av1,
+    })
 }
 
 #[cfg(feature = "udp")]
@@ -171,10 +179,12 @@ async fn select_udp_bind_ip(state: &Arc<ServerState>) -> Result<std::net::IpAddr
 }
 
 #[cfg(feature = "udp")]
+#[allow(clippy::too_many_arguments)]
 async fn start_udp_session(
     state: &Arc<ServerState>,
     control: bool,
     codecs: &[String],
+    software_av1: bool,
     wants_audio: bool,
     host_system_audio: bool,
     outgoing: mpsc::Sender<Value>,
@@ -183,9 +193,20 @@ async fn start_udp_session(
     let bind_ip = select_udp_bind_ip(state).await?;
     #[cfg(feature = "media")]
     crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
-    let session = crate::udp_transport::UdpHostSession::start(
+    let codec = if software_av1 && codecs.iter().any(|id| id.eq_ignore_ascii_case("av1")) {
+        crate::codec::VideoCodec::Av1
+    } else {
+        crate::udp_transport::negotiate_codec(codecs)?
+    };
+    let allow_software_av1 = software_av1
+        || matches!(
+            state.config.quality.codec,
+            crate::config::CodecPreference::Av1
+        );
+    let session = crate::udp_transport::UdpHostSession::start_selected(
         bind_ip,
-        codecs,
+        codec,
+        allow_software_av1,
         wants_audio,
         state.config.features.remote_input && control,
         state.config.features.clipboard && state.config.features.remote_input && control,
@@ -1115,7 +1136,37 @@ async fn session(
     #[cfg(all(feature = "media", feature = "udp"))]
     let mut gate_prestart_media = false;
 
-    let info = state.info(&identity, control).await;
+    #[allow(unused_mut)]
+    let mut info = state.info(&identity, control).await;
+    // The viewer must explicitly opt in. Never add CPU AV1 to global capabilities.
+    #[cfg(feature = "svt-av1")]
+    let software_av1 = if control
+        && udp_offer.as_ref().is_some_and(|offer| {
+            offer.software_av1 && offer.codecs.first().is_some_and(|c| c == "av1")
+        })
+        && state.config.quality.encoder != crate::config::EncoderPreference::Hardware
+        && matches!(
+            state.config.quality.codec,
+            crate::config::CodecPreference::Auto | crate::config::CodecPreference::Av1
+        ) {
+        if crate::codec::host_codecs().contains(&crate::codec::VideoCodec::Av1) {
+            true
+        } else if matches!(
+            tokio::task::spawn_blocking(crate::media::probe_software_av1).await,
+            Ok(Ok(()))
+        ) {
+            if let Some(codecs) = info["capabilities"]["codecs"].as_array_mut() {
+                codecs.push(json!("av1"));
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(all(feature = "udp", not(feature = "svt-av1")))]
+    let software_av1 = false;
     #[cfg(feature = "udp")]
     let host_system_audio = info
         .pointer("/capabilities/systemAudio")
@@ -1127,6 +1178,7 @@ async fn session(
             &state,
             control,
             &offer.codecs,
+            software_av1,
             offer.audio,
             host_system_audio,
             outgoing.clone(),
@@ -1164,6 +1216,8 @@ async fn session(
     log_tailscale_path(state.tailnet.clone());
     let mut phone_link: Option<crate::recording::PhoneLink> = None;
     let mut recording_sent = None;
+    #[cfg(feature = "svt-av1")]
+    let mut cpu_reported = false;
     #[cfg(all(feature = "media", feature = "udp"))]
     let mut prestart_connection = if gate_prestart_media {
         udp_session.as_ref().map(|udp| udp.connection_state())
@@ -1227,6 +1281,8 @@ async fn session(
                     if let Some(message) = update.and_then(|update| update.message(reports_display_selection)) {
                         let _ = send(&mut req.socket, message).await;
                     }
+                    #[cfg(feature = "svt-av1")]
+                    { cpu_reported = false; }
                     socket = Some(req.socket);
                     let _ = req.reply.send(Ok(()));
                     tracing::info!(
@@ -1308,6 +1364,13 @@ async fn session(
             _ = tick.tick() => {
                 if recorder_session.is_none() {
                     recorder_session = crate::flight_recorder::set_session_id(&id);
+                }
+                #[cfg(feature = "svt-av1")]
+                if software_av1 && let Some(pipeline) = &media && let Some(ws) = socket.as_mut() {
+                    let cpu = pipeline.stats.software_av1.load(std::sync::atomic::Ordering::Relaxed);
+                    if cpu != cpu_reported && send(ws, json!({"type":"av1-encoder","software":cpu})).await.is_ok() {
+                        cpu_reported = cpu;
+                    }
                 }
                 // Resend after a resume too, because the change can happen
                 // while the control socket is detached.
@@ -1487,6 +1550,7 @@ async fn session(
                         &state,
                         control,
                         &codecs,
+                        software_av1,
                         wants_audio,
                         host_system_audio,
                         outgoing.clone(),
@@ -2433,6 +2497,7 @@ mod tests {
             &state,
             false,
             &["unknown-codec".into(), "h264".into()],
+            false,
             true,
             false,
             outgoing.clone(),
@@ -2453,6 +2518,7 @@ mod tests {
                 &state,
                 false,
                 &["unknown-codec".into()],
+                false,
                 true,
                 false,
                 outgoing,
