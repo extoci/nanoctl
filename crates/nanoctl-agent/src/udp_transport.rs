@@ -2994,6 +2994,7 @@ pub struct UdpHostSession {
     port: u16,
     token: u64,
     codec: VideoCodec,
+    pub(crate) allow_software_av1: bool,
     audio_available: bool,
     last_activity_ms: Arc<AtomicU64>,
     roam_count: Arc<AtomicU64>,
@@ -3029,6 +3030,7 @@ pub struct UdpHostSession {
 
 #[cfg(feature = "udp")]
 impl UdpHostSession {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         bind_ip: IpAddr,
@@ -3039,10 +3041,33 @@ impl UdpHostSession {
         audio_output: Option<watch::Receiver<Option<String>>>,
         outgoing: tokio::sync::mpsc::Sender<serde_json::Value>,
     ) -> Result<Self> {
+        Self::start_selected(
+            bind_ip,
+            negotiate_codec(requested_codecs)?,
+            false,
+            client_wants_audio,
+            allow_remote_input,
+            allow_clipboard,
+            audio_output,
+            outgoing,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_selected(
+        bind_ip: IpAddr,
+        codec: VideoCodec,
+        allow_software_av1: bool,
+        client_wants_audio: bool,
+        allow_remote_input: bool,
+        allow_clipboard: bool,
+        audio_output: Option<watch::Receiver<Option<String>>>,
+        outgoing: tokio::sync::mpsc::Sender<serde_json::Value>,
+    ) -> Result<Self> {
         let socket = Arc::new(bind_udp_socket(bind_ip).await?);
         let port = socket.local_addr()?.port();
         let token: u64 = uuid::Uuid::new_v4().as_u128() as u64;
-        let codec = negotiate_codec(requested_codecs)?;
         let peer_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
         let udp_sink = Arc::new(UdpVideoSink::new(socket.clone(), peer_addr.clone(), token));
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -3578,6 +3603,7 @@ impl UdpHostSession {
             port,
             token,
             codec,
+            allow_software_av1,
             audio_available,
             last_activity_ms,
             roam_count,

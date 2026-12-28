@@ -217,6 +217,8 @@ pub enum ServerMessage {
         #[serde(default)]
         by: Option<String>,
     },
+    #[serde(rename = "av1-encoder")]
+    Av1Encoder { software: bool },
     #[serde(rename = "audio-outputs")]
     AudioOutputs {
         outputs: Vec<AudioOutput>,

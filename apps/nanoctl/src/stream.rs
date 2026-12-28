@@ -22,6 +22,7 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug)]
 pub enum Update {
+    EncoderNotice(Option<&'static str>),
     /// The other computer answered and says what it is.
     Host {
         os: String,
@@ -586,6 +587,7 @@ async fn run(
                 out.send(Update::Dropped(reason));
             }
             Event::ClipboardText(text) => out.send(Update::Clipboard(text)),
+            Event::EncoderNotice(notice) => out.send(Update::EncoderNotice(notice)),
             Event::Stats(stats) => {
                 let here = here.take_ms();
                 recorder::note("stream.stats", || {

@@ -86,7 +86,8 @@ fn build_x264() {
 #[cfg(feature = "svt-av1")]
 fn build_svt_av1() {
     println!("cargo:rerun-if-env-changed=NANOCTL_SVT_AV1_INCLUDE");
-    // libSvtAv1Enc is only dlopen'ed at runtime, so the build needs its headers alone.
+    println!("cargo:rerun-if-env-changed=NANOCTL_SVT_AV1_STATIC");
+    let archive = env::var_os("NANOCTL_SVT_AV1_STATIC").map(PathBuf::from);
     // pkg-config supplies them where it exists; NANOCTL_SVT_AV1_INCLUDE covers platforms
     // where a vendored tree is the only source of EbSvtAv1Enc.h.
     let include_paths: Vec<PathBuf> = match env::var_os("NANOCTL_SVT_AV1_INCLUDE") {
@@ -105,12 +106,20 @@ fn build_svt_av1() {
     };
     let mut build = cc::Build::new();
     build.file("src/svt_av1_shim.c");
+    if archive.is_some() {
+        build.define("NANO_SVT_STATIC", None);
+    }
     for include in include_paths {
         // svt-av1 headers live in an svt-av1/ subdirectory on most systems.
         build.include(include.join("svt-av1"));
         build.include(include);
     }
     build.compile("nanoctl_svt_av1_shim");
+    if let Some(dir) = archive {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=SvtAv1Enc");
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dl");
     }
