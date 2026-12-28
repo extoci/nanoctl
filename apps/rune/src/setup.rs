@@ -2,7 +2,7 @@
 use crate::{
     Flow,
     Page::{self, *},
-    protocol::{Account as Identity, Https as Tls, Status},
+    setup_protocol::{Account as Identity, Https as Tls, Status},
 };
 use std::{path::PathBuf, process::Stdio, sync::mpsc, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -88,6 +88,20 @@ pub struct Check {
 }
 
 impl Check {
+    /// Run one operation for the home screen, which has no page waiting on it.
+    pub fn run(
+        page: Page,
+        identity: Option<Identity>,
+        startup: bool,
+    ) -> mpsc::Receiver<Option<Status>> {
+        let (send, reply) = mpsc::channel();
+        let check = Self::start(page, identity, startup);
+        std::thread::spawn(move || {
+            let _ = send.send(check.reply.recv().ok().and_then(|(status, _)| status));
+        });
+        reply
+    }
+
     pub fn start(page: Page, identity: Option<Identity>, _startup: bool) -> Self {
         let (send, reply) = mpsc::channel();
         std::thread::spawn(move || {
@@ -172,8 +186,11 @@ fn resolve(f: &mut Flow, status: Option<Status>) -> Page {
                 return Changed;
             }
             f.hosts = hosts;
-            f.selected = 0;
-            return if f.hosts.is_empty() { Empty } else { Found };
+            return if f.hosts.iter().any(|c| c.url.is_some()) {
+                Home
+            } else {
+                Empty
+            };
         }
         None => return HostError,
         Some(Status::Unavailable) => return NetworkError,

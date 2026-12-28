@@ -1,0 +1,536 @@
+//! Windows video decoder behind the same interface as the Mac one.
+//!
+//! The graphics card decodes into its own memory and Rune draws that texture, so frames never pass
+//! through system memory. PCs without usable video hardware fall back to OpenH264 on the CPU.
+use anyhow::{Result, anyhow};
+use rune::{
+    ColorInfo,
+    native_surface::{
+        ByteFrame, Format,
+        windows::{D3d11FrameBridge, SharedTexture, adapter_luid},
+    },
+};
+use std::{
+    mem::ManuallyDrop,
+    sync::{Arc, Mutex, OnceLock, mpsc},
+};
+use windows::{
+    Win32::{
+        Foundation::{HMODULE, LUID},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
+            Direct3D11::*,
+            Dxgi::{Common::DXGI_FORMAT_NV12, CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4},
+        },
+        Media::MediaFoundation::*,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree,
+        },
+    },
+    core::Interface,
+};
+
+/// Frames waiting for the decoder. A longer queue only adds delay.
+const BACKLOG: usize = 8;
+/// Give up on the graphics card after this many failures without a single picture.
+const HARDWARE_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
+        Self::choose(host, preference, Self::Hevc.hardware())
+    }
+
+    fn choose(host: &[String], preference: Option<&str>, hevc: bool) -> Self {
+        let has = |name: &str| host.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let h264 = preference.is_some_and(|p| p.eq_ignore_ascii_case("h264"));
+        if hevc && has("hevc") && !(h264 && has("h264")) {
+            Self::Hevc
+        } else {
+            Self::H264
+        }
+    }
+
+    /// Whether this PC can decode the codec on its graphics card. H.264 always works in software.
+    pub fn hardware(self) -> bool {
+        static HEVC: OnceLock<bool> = OnceLock::new();
+        match self {
+            Self::H264 => true,
+            // Media Foundation needs its own COM apartment, so never probe on the caller's thread.
+            Self::Hevc => *HEVC.get_or_init(|| {
+                std::thread::spawn(|| Hardware::new(Self::Hevc).is_ok())
+                    .join()
+                    .unwrap_or(false)
+            }),
+        }
+    }
+}
+
+pub enum Picture {
+    Shared(SharedTexture),
+    Bytes(ByteFrame),
+}
+
+/// One picture on its way to the window. The first `take` gets it.
+#[derive(Clone)]
+pub struct SendFrame(Arc<Mutex<Option<Picture>>>);
+
+impl SendFrame {
+    fn new(picture: Picture) -> Self {
+        Self(Arc::new(Mutex::new(Some(picture))))
+    }
+    pub fn take(&self) -> Option<Picture> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+pub struct Decoder {
+    codec: Codec,
+    queue: mpsc::SyncSender<Vec<u8>>,
+    /// After a dropped frame, later ones refer to a picture we never decoded.
+    needs_key: bool,
+}
+
+impl Decoder {
+    pub fn new(codec: Codec, out: mpsc::Sender<Result<SendFrame, String>>) -> Self {
+        let (queue, packets) = mpsc::sync_channel::<Vec<u8>>(BACKLOG);
+        std::thread::Builder::new()
+            .name("video-decode".into())
+            .spawn(move || work(codec, packets, out))
+            .expect("start the video thread");
+        Self {
+            codec,
+            queue,
+            needs_key: false,
+        }
+    }
+
+    pub fn decode(&mut self, au: &[u8], key: bool, _seq: u32) -> Result<()> {
+        if self.needs_key && !key && !starts_fresh(self.codec, au) {
+            return Ok(());
+        }
+        match self.queue.try_send(au.to_vec()) {
+            Ok(()) => {
+                self.needs_key = false;
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.needs_key = true;
+                Err(anyhow!("Video decoding fell behind"))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(anyhow!("Video decoding stopped")),
+        }
+    }
+}
+
+/// Whether an Annex B access unit holds a picture that needs no earlier ones.
+fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
+    au.windows(4).any(|w| {
+        w[..3] == [0, 0, 1]
+            && match codec {
+                Codec::H264 => w[3] & 0x1f == 5,
+                Codec::Hevc => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
+            }
+    })
+}
+
+fn work(
+    codec: Codec,
+    packets: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::Sender<Result<SendFrame, String>>,
+) {
+    let mut hardware = match Hardware::new(codec) {
+        Ok(hardware) => Some(hardware),
+        Err(error) if codec == Codec::Hevc => {
+            let _ = out.send(Err(format!("{error:#}")));
+            return;
+        }
+        Err(_) => None,
+    };
+    let mut software = None;
+    let mut proven = false;
+    let mut failures = 0;
+    while let Ok(au) = packets.recv() {
+        let result = if let Some(decoder) = &mut hardware {
+            decoder.decode(&au)
+        } else {
+            decode_software(&mut software, &au)
+        };
+        match result {
+            Ok(Some(picture)) => {
+                proven = true;
+                failures = 0;
+                if out.send(Ok(SendFrame::new(picture))).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                failures += 1;
+                if hardware.is_some() {
+                    if codec == Codec::H264 && !proven && failures >= HARDWARE_ATTEMPTS {
+                        hardware = None;
+                    } else if let Some(decoder) = &mut hardware {
+                        decoder.flush();
+                    }
+                } else {
+                    software = None;
+                }
+                // The session answers an error by asking the host for a fresh picture.
+                if out.send(Err(format!("{error:#}"))).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn decode_software(
+    decoder: &mut Option<openh264::decoder::Decoder>,
+    au: &[u8],
+) -> Result<Option<Picture>> {
+    use openh264::formats::YUVSource;
+    if decoder.is_none() {
+        // Without parameter sets a new decoder can only fail.
+        if !starts_fresh(Codec::H264, au) {
+            return Ok(None);
+        }
+        *decoder = Some(openh264::decoder::Decoder::new()?);
+    }
+    let Some(yuv) = decoder.as_mut().unwrap().decode(au)? else {
+        return Ok(None);
+    };
+    let (w, h) = yuv.dimensions();
+    let (w, h) = (w & !1, h & !1);
+    let (ys, us, vs) = yuv.strides();
+    let mut luma = Vec::with_capacity(w * h);
+    for row in yuv.y().chunks(ys).take(h) {
+        luma.extend_from_slice(&row[..w]);
+    }
+    let mut chroma = Vec::with_capacity(w * h / 2);
+    for (u, v) in yuv.u().chunks(us).zip(yuv.v().chunks(vs)).take(h / 2) {
+        for (u, v) in u[..w / 2].iter().zip(&v[..w / 2]) {
+            chroma.extend_from_slice(&[*u, *v]);
+        }
+    }
+    Ok(Some(Picture::Bytes(ByteFrame::new(
+        w as u32,
+        h as u32,
+        Format::Nv12Video,
+        ColorInfo::default(),
+        [luma, chroma],
+    ))))
+}
+
+/// Media Foundation on the adapter that draws the window. Lives on one thread.
+struct Hardware {
+    transform: IMFTransform,
+    context: ID3D11DeviceContext,
+    bridge: D3d11FrameBridge,
+    /// The visible part of the decoded texture, which is padded to whole blocks.
+    crop: Option<[u32; 4]>,
+    color: ColorInfo,
+    full_range: bool,
+    clock: i64,
+    _manager: IMFDXGIDeviceManager,
+}
+
+impl Hardware {
+    fn new(codec: Codec) -> Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+            let device = device()?;
+            let profile = match codec {
+                Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+                Codec::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+            };
+            let video: ID3D11VideoDevice = device.cast()?;
+            if !video
+                .CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12)?
+                .as_bool()
+            {
+                return Err(anyhow!("This graphics card cannot decode {codec:?}"));
+            }
+            let _ = device
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true);
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.ok_or_else(|| anyhow!("No video device manager"))?;
+            manager.ResetDevice(&device, token)?;
+
+            let transform = transform(codec)?;
+            let attributes = transform.GetAttributes()?;
+            if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                return Err(anyhow!("The installed decoder does not use the graphics card"));
+            }
+            // Show each picture as soon as it is ready instead of holding some back.
+            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
+            input.SetUINT32(
+                &MF_MT_INTERLACE_MODE,
+                MFVideoInterlace_Progressive.0 as u32,
+            )?;
+            // The real size replaces this one as soon as the first picture arrives.
+            input.SetUINT64(&MF_MT_FRAME_SIZE, 1920 << 32 | 1080)?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, 60 << 32 | 1)?;
+            transform.SetInputType(0, &input, 0)?;
+            let context = device.GetImmediateContext()?;
+            // SAFETY: Rune's D3D11 types and these are both a single non-null pointer to the same
+            // COM interface. The bridge takes its own reference.
+            let bridge = D3d11FrameBridge::new(&*(&raw const device).cast())
+                .map_err(|error| anyhow!(error))?;
+            let mut this = Self {
+                transform,
+                context,
+                bridge,
+                crop: None,
+                color: ColorInfo::default(),
+                full_range: false,
+                clock: 0,
+                _manager: manager,
+            };
+            this.pick_output()?;
+            this.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            this.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            Ok(this)
+        }
+    }
+
+    unsafe fn pick_output(&mut self) -> Result<()> {
+        unsafe {
+            for i in 0.. {
+                let kind = self.transform.GetOutputAvailableType(0, i)?;
+                let format = kind.GetGUID(&MF_MT_SUBTYPE)?;
+                if format != MFVideoFormat_NV12 && format != MFVideoFormat_P010 {
+                    continue;
+                }
+                self.transform.SetOutputType(0, &kind, 0)?;
+                let size = kind.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                let mut area = [0u8; size_of::<MFVideoArea>()];
+                self.crop = Some(
+                    match kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) {
+                        Ok(()) => {
+                            let area: MFVideoArea = std::ptr::read_unaligned(area.as_ptr().cast());
+                            [
+                                area.OffsetX.value as u32 & !1,
+                                area.OffsetY.value as u32 & !1,
+                                area.Area.cx as u32 & !1,
+                                area.Area.cy as u32 & !1,
+                            ]
+                        }
+                        Err(_) => [0, 0, (size >> 32) as u32 & !1, size as u32 & !1],
+                    },
+                );
+                self.full_range = kind.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0)
+                    == MFNominalRange_0_255.0 as u32;
+                self.color = ColorInfo {
+                    matrix: if kind.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0)
+                        == MFVideoTransferMatrix_BT601.0 as u32
+                    {
+                        rune::native_surface::Matrix::Bt601
+                    } else {
+                        rune::native_surface::Matrix::Bt709
+                    },
+                    ..ColorInfo::default()
+                };
+                return Ok(());
+            }
+            unreachable!()
+        }
+    }
+
+    fn decode(&mut self, au: &[u8]) -> Result<Option<Picture>> {
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(au.len() as u32)?;
+            let mut target = std::ptr::null_mut();
+            buffer.Lock(&mut target, None, None)?;
+            std::ptr::copy_nonoverlapping(au.as_ptr(), target, au.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(au.len() as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            // The decoder only needs increasing times. Pictures are shown on arrival.
+            self.clock += 10_000;
+            sample.SetSampleTime(self.clock)?;
+            sample.SetSampleDuration(10_000)?;
+            let mut latest = None;
+            if let Err(error) = self.transform.ProcessInput(0, &sample, 0) {
+                if error.code() != MF_E_NOTACCEPTING {
+                    return Err(error.into());
+                }
+                latest = self.drain()?;
+                self.transform.ProcessInput(0, &sample, 0)?;
+            }
+            Ok(self.drain()?.or(latest))
+        }
+    }
+
+    /// Take every finished picture and keep the newest.
+    unsafe fn drain(&mut self) -> Result<Option<Picture>> {
+        let mut latest = None;
+        loop {
+            let mut output = [MFT_OUTPUT_DATA_BUFFER::default()];
+            let mut status = 0;
+            let result = unsafe { self.transform.ProcessOutput(0, &mut output, &mut status) };
+            let [output] = output;
+            let sample = ManuallyDrop::into_inner(output.pSample);
+            drop(ManuallyDrop::into_inner(output.pEvents));
+            match result {
+                Ok(()) => latest = sample.or(latest),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // Copy out what the old size produced before the decoder drops it.
+                    unsafe { self.pick_output()? };
+                    latest = None;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        latest.map(|sample| self.share(&sample)).transpose()
+    }
+
+    fn share(&mut self, sample: &IMFSample) -> Result<Picture> {
+        unsafe {
+            let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+            let mut texture: Option<ID3D11Texture2D> = None;
+            buffer.GetResource(&ID3D11Texture2D::IID, (&raw mut texture).cast())?;
+            let texture = texture.ok_or_else(|| anyhow!("The decoder returned no texture"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let [x, y, w, h] = self.crop.unwrap_or([0, 0, desc.Width, desc.Height]);
+            let (x, y) = (x.min(desc.Width - 2), y.min(desc.Height - 2));
+            let crop = [x, y, w.min(desc.Width - x), h.min(desc.Height - y)];
+            // SAFETY: see `Hardware::new`; both borrows end with this call.
+            let shared = self
+                .bridge
+                .import_slice_rect(
+                    &*(&raw const self.context).cast(),
+                    &*(&raw const texture).cast(),
+                    buffer.GetSubresourceIndex()?,
+                    crop,
+                )
+                .map_err(|error| anyhow!(error))?;
+            Ok(Picture::Shared(
+                shared
+                    .with_color(self.color)
+                    .with_full_range(self.full_range),
+            ))
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+    }
+}
+
+fn subtype(codec: Codec) -> windows::core::GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    }
+}
+
+unsafe fn transform(codec: Codec) -> Result<IMFTransform> {
+    unsafe {
+        if codec == Codec::H264
+            && let Ok(found) =
+                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+        {
+            return Ok(found);
+        }
+        let kind = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype(codec),
+        };
+        let mut list = std::ptr::null_mut();
+        let mut count = 0;
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&kind),
+            None,
+            &mut list,
+            &mut count,
+        )?;
+        let mut found = Err(anyhow!("Windows has no {codec:?} decoder installed"));
+        for i in 0..count as usize {
+            // Take each entry so its reference is released.
+            if let Some(entry) = std::ptr::read(list.add(i))
+                && found.is_err()
+                && let Ok(transform) = entry.ActivateObject()
+            {
+                found = Ok(transform);
+            }
+        }
+        CoTaskMemFree(Some(list.cast()));
+        found
+    }
+}
+
+/// A device on the adapter Rune draws with. Another adapter could not share its textures.
+unsafe fn device() -> Result<ID3D11Device> {
+    unsafe {
+        let adapter: Option<IDXGIAdapter> = adapter_luid().and_then(|(high, low)| {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|factory| {
+                    factory.EnumAdapterByLuid(LUID {
+                        LowPart: low,
+                        HighPart: high,
+                    })
+                })
+                .ok()
+        });
+        let mut device = None;
+        D3D11CreateDevice(
+            adapter.as_ref(),
+            if adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        device.ok_or_else(|| anyhow!("No graphics device"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pc_without_hevc_asks_for_h264() {
+        let host = ["hevc".to_owned(), "h264".to_owned()];
+        assert_eq!(Codec::choose(&host, None, false), Codec::H264);
+        assert_eq!(Codec::choose(&host, None, true), Codec::Hevc);
+        assert_eq!(Codec::choose(&host, Some("h264"), true), Codec::H264);
+    }
+
+    #[test]
+    fn only_a_complete_picture_restarts_the_stream() {
+        assert!(starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 1]));
+        assert!(!starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x41, 9]));
+        assert!(starts_fresh(Codec::Hevc, &[0, 0, 1, 19 << 1, 1]));
+        assert!(!starts_fresh(Codec::Hevc, &[0, 0, 1, 1 << 1, 1]));
+    }
+}

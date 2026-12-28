@@ -17,9 +17,19 @@ the ViGEmBus release page. Install it manually or select **Not now**.
 The last Continue starts a per-user background host. The power icon becomes
 the sun once the host has an HTTPS listener on its Tailscale address.
 Select **Copy address** and open the address on your other device.
-This build uses the browser viewer. **Connect to my computer** looks for
-online hosts on your own account. A published host needs its web viewer enabled
-for the browser to work.
+
+After setup, nanoctl opens on your computers. Click one to connect, or type an
+address. Only computers on your own account are listed. Right-click an address
+you added to remove it.
+
+The desktop plays inside the window. The handle on the right edge opens the
+controls beside the picture: full screen, sound, stats, game mouse, picture
+quality, screen and Disconnect. **Copy to this computer** is off by default. When on,
+text copied on the other computer also lands on this clipboard. F11 also toggles full screen. With
+Ctrl+Alt+Shift, H opens the controls, F toggles full screen, S shows stats,
+G toggles the game mouse and Q disconnects. Every other key goes to the other
+computer while the window has focus, apart from those Windows keeps for itself.
+There are no global keyboard hooks. Ctrl+V sends this computer's clipboard first.
 
 The pre-alpha uses port 17337 and stores its files in
 `%LOCALAPPDATA%\nanoctl-prealpha`. The optional sign-in entry is named
@@ -75,19 +85,9 @@ only. It cannot issue a certificate.
 **Connect to my computer** plays the laptop zoom. Continue with the sample
 account to test the empty Tailnet screen and retry animation.
 
-For a live session on macOS,
-set the host address before launch. Use the same HTTPS address as in the desktop app.
-
-```sh
-NANOCTL_RUNE_HOST=https://your-host.your-tailnet.ts.net cargo run --release
-```
-
-Click **Connect to my computer**, then **Continue** to start the session.
-Only the explicit preview uses sample accounts. The live connection uses
-your current Tailscale identity and the address above. This can take over an
-existing session. **Disconnect** ends it. The preview uses the desktop app's
-session and VideoToolbox decoder. It has no keyboard or mouse forwarding.
-Native viewing requires macOS.
+Run `cargo run -- --scene connected` for a connected desktop, or use `controls`,
+`connecting`, `reconnecting` and `taken-over` for its other states. `home`,
+`home-two`, `home-three` and `home-list` show the computer list.
 
 ## Compare latency on a Mac
 
