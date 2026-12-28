@@ -69,6 +69,7 @@ pub struct Choices {
     pub full_screen: bool,
     /// Whether the left Ctrl key is Command on a Mac.
     pub ctrl_is_cmd: bool,
+    pub cmd_is_ctrl: bool,
     /// In percent.
     pub pointer_speed: u32,
     pub scroll_speed: u32,
@@ -94,6 +95,7 @@ impl Default for Choices {
             show_stats: false,
             full_screen: false,
             ctrl_is_cmd: true,
+            cmd_is_ctrl: true,
             pointer_speed: 100,
             scroll_speed: 100,
             pads: [0; 4],
@@ -112,6 +114,7 @@ pub struct Picture {
     pub fps: Option<u32>,
     pub kbps: Option<u32>,
     pub codec: Option<String>,
+    pub resolution: Option<(u32, u32)>,
 }
 
 /// The phone app's presets.
@@ -122,7 +125,16 @@ pub const PRESETS: [(&str, Option<u32>, Option<u32>); 3] = [
 ];
 
 impl Picture {
+    #[cfg(any(target_os = "macos", windows, test))]
+    fn quality(&self) -> Vec<u8> {
+        let (width, height) = self.resolution.unzip();
+        crate::protocol::encode_quality(self.fps, self.kbps, width, height)
+    }
+
     pub fn preset(&self) -> &'static str {
+        if self.resolution.is_some() {
+            return "Custom";
+        }
         PRESETS
             .iter()
             .find(|(_, fps, kbps)| (*fps, *kbps) == (self.fps, self.kbps))
@@ -382,7 +394,7 @@ type Link = ();
 
 #[cfg(any(target_os = "macos", windows))]
 fn apply(link: &Link, new: &Choices, old: Option<&Choices>) {
-    use crate::protocol::{encode_audio, encode_display, encode_quality};
+    use crate::protocol::{encode_audio, encode_display};
     // After a reconnect everything is sent. Later only what changed.
     let changed = |same: fn(&Choices, &Choices) -> bool| old.is_none_or(|old| !same(new, old));
     crate::pointer_lock::SPEED.store(new.pointer_speed, Ordering::Relaxed);
@@ -392,8 +404,8 @@ fn apply(link: &Link, new: &Choices, old: Option<&Choices>) {
     if changed(|a, b| a.sound == b.sound) {
         link.send_input_slice(&encode_audio(new.sound));
     }
-    if changed(|a, b| (a.picture.fps, a.picture.kbps) == (b.picture.fps, b.picture.kbps)) {
-        let quality = encode_quality(new.picture.fps, new.picture.kbps, None, None);
+    if changed(|a, b| a.picture == b.picture) {
+        let quality = new.picture.quality();
         link.send_control(String::from_utf8(quality).unwrap_or_default());
     }
     if changed(|a, b| a.display == b.display)
@@ -412,42 +424,37 @@ fn apply(link: &Link, new: &Choices, old: Option<&Choices>) {
 }
 
 /// How long to keep knocking. A computer that just woke up needs a while to answer.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 const KNOCK: Duration = Duration::from_secs(20);
 
-#[cfg(any(target_os = "macos", windows))]
-const PORT: u16 = 7337;
-
-/// Wait until a computer answers, and add the port to an address without one.
-#[cfg(any(target_os = "macos", windows))]
-async fn with_port(address: &str) -> Result<String, String> {
+/// Probe the same endpoint we will use for signaling, including custom ports.
+#[cfg(any(target_os = "macos", windows, test))]
+async fn reachable(address: &str) -> Result<crate::protocol::Endpoint, String> {
     use tokio::{
         net::{TcpStream, lookup_host},
         time::{sleep, timeout},
     };
-    let bare = address.trim_start_matches("https://").trim_end_matches('/');
-    if bare
-        .rsplit_once(':')
-        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
-    {
-        return Ok(bare.into());
-    }
-    let open = |port: u16| async move {
-        match timeout(Duration::from_secs(5), TcpStream::connect((bare, port))).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err("timed out".into()),
-        }
-    };
+    let endpoint = crate::protocol::Endpoint::parse(address, false).map_err(|e| e.to_string())?;
+    let host = endpoint
+        .base
+        .host_str()
+        .ok_or("Missing host")?
+        .trim_matches(['[', ']']);
+    let port = endpoint
+        .base
+        .port_or_known_default()
+        .ok_or("Missing port")?;
     let started = Instant::now();
     loop {
-        // A name that nobody knows will not turn up by waiting.
-        let _ = lookup_host((bare, PORT))
+        let addresses = lookup_host((host, port))
             .await
-            .map_err(|error| format!("dns: {error}"))?;
-        match open(PORT).await {
-            Ok(()) => return Ok(format!("{bare}:{PORT}")),
-            Err(error) if started.elapsed() >= KNOCK => return Err(error),
+            .map_err(|e| format!("dns: {e}"))?
+            .collect::<Vec<_>>();
+        let result = timeout(Duration::from_secs(5), TcpStream::connect(&addresses[..])).await;
+        match result {
+            Ok(Ok(_)) => return Ok(endpoint),
+            Ok(Err(e)) if started.elapsed() >= KNOCK => return Err(e.to_string()),
+            Err(_) if started.elapsed() >= KNOCK => return Err("timed out".into()),
             _ => sleep(Duration::from_secs(1)).await,
         }
     }
@@ -466,14 +473,10 @@ async fn run(
     here: Arc<Here>,
 ) {
     use crate::{
-        protocol::{Endpoint, HostSettings},
+        protocol::HostSettings,
         session::{self, AppEvent, Event},
     };
-    let endpoint = match with_port(&address).await {
-        Ok(address) => Endpoint::parse(&address, false).map_err(|error| error.to_string()),
-        Err(error) => Err(error),
-    };
-    let endpoint = match endpoint {
+    let endpoint = match reachable(&address).await {
         Ok(endpoint) => endpoint,
         Err(error) => return out.send(Update::Ended(error)),
     };
@@ -491,6 +494,10 @@ async fn run(
     }
     let mut id = 0;
     let mut showing = false;
+    #[cfg(windows)]
+    let mut backend = "";
+    #[cfg(not(windows))]
+    let backend = "";
     let mut records = false;
     let mut host_notes = serde_json::Value::Null;
     while let Ok(event) = incoming.recv().await {
@@ -503,6 +510,7 @@ async fn run(
                 #[cfg(windows)]
                 {
                     let timing = frame.1;
+                    backend = if timing.hardware { " GPU" } else { " CPU" };
                     here.push(id, timing.seq, timing.arrived);
                     recorder::note("video.decode_complete", || {
                         json!({"frame_id": timing.seq, "bytes": timing.bytes,
@@ -598,13 +606,20 @@ async fn run(
                     recorder::note("udp.rtt_sample", || json!({"rtt_ms": rtt}));
                 }
                 let ms = |ms: Option<u64>| ms.map_or("–".into(), |ms| format!("{ms} ms"));
+                let dimensions = size.load(Ordering::Relaxed);
+                let resolution = if dimensions == 0 {
+                    String::new()
+                } else {
+                    format!("{}×{} ", dimensions >> 32, dimensions as u32)
+                };
+                let draw = here.map_or(String::new(), |n| format!(" · draw {n} ms"));
                 out.send(Update::Stats(format!(
-                    "{} fps · {:.1} Mbps · network {} · this PC {} · {}",
+                    "{resolution}{} fps · {}{backend} · {:.1} Mbps · RTT {} · {:.1}% loss{draw}",
                     stats.fps,
+                    stats.codec,
                     f64::from(stats.bitrate_kbps) / 1000.,
                     ms(stats.rtt_ms),
-                    ms(here),
-                    stats.codec,
+                    stats.packet_loss_percent,
                 )));
             }
             Event::AudioOutputs(outputs, chosen) => out.send(Update::Outputs(
@@ -720,7 +735,7 @@ async fn run(
         Some("a".into()),
     ));
     out.send(Update::Stats(
-        "60 fps · 18.4 Mbps · network 4 ms · this PC 9 ms · HEVC".into(),
+        "1920×1080 60 fps · HEVC GPU · 18.4 Mbps · RTT 4 ms · 0.0% loss · draw 9 ms".into(),
     ));
     out.send(Update::Showing);
     if let Some(reason) = address.strip_prefix("dropped:") {
@@ -731,6 +746,44 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_custom_port_can_come_online_during_connection() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let address = addr.to_string();
+        let attempt = reachable(&address);
+        tokio::pin!(attempt);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut attempt)
+                .await
+                .is_err()
+        );
+        let _listener = TcpListener::bind(addr).await.unwrap();
+        let endpoint = tokio::time::timeout(Duration::from_secs(5), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(endpoint.socket.port_or_known_default(), Some(addr.port()));
+    }
+
+    #[test]
+    fn clearing_the_size_limit_preserves_the_frame_limit() {
+        let mut picture = Picture {
+            fps: Some(60),
+            resolution: Some((1920, 1080)),
+            ..Picture::default()
+        };
+        let wire = |p: &Picture| serde_json::from_slice::<serde_json::Value>(&p.quality()).unwrap();
+        assert_eq!(
+            wire(&picture),
+            json!({"type":"quality","maxFps":60,"maxWidth":1920,"maxHeight":1080})
+        );
+        picture.resolution = None;
+        assert_eq!(wire(&picture), json!({"type":"quality","maxFps":60}));
+    }
 
     #[test]
     fn settings_from_the_last_version_still_load() {

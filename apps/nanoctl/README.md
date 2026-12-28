@@ -49,6 +49,17 @@ keeps for itself. There are no global keyboard hooks.
 
 Text copied on the other computer only lands here with **Copy to this computer** on.
 
+### Session controls
+
+- Press Ctrl+Alt+Shift+R to release remote keys and mouse buttons and leave game mouse mode.
+- From a Mac, left Cmd acts as Ctrl on Windows. Right Cmd sends the Windows key.
+  Turn off **Cmd works as Ctrl** under Mouse to send both Command keys unchanged.
+- Under Picture, choose a maximum stream resolution per computer. Max removes
+  the viewer limit. Selecting a picture preset also clears the resolution limit.
+- Show stats reports the received size, network round trip (RTT) and packet loss.
+  On Windows, GPU or CPU identifies the decoder. Draw measures time from
+  frame arrival through decoding and rendering on this computer.
+
 ## Look at one screen without a host
 
 `cargo run -- --scene home` opens the computer list with sample data. The other
