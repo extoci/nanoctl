@@ -30,11 +30,11 @@ enum Event {
 }
 
 fn notify(event: Event) {
-    if let Some((hwnd, tx)) = EVENTS.get() {
-        if tx.send(event).is_ok() {
-            unsafe {
-                PostMessageW(*hwnd as HWND, CHANGE, 0, 0);
-            }
+    if let Some((hwnd, tx)) = EVENTS.get()
+        && tx.send(event).is_ok()
+    {
+        unsafe {
+            PostMessageW(*hwnd as HWND, CHANGE, 0, 0);
         }
     }
 }
@@ -281,10 +281,10 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                    if let (Some(t), Some(v)) = (&mut toast, &current) {
-                        if t.click(msg.message == WM_LBUTTONDOWN) {
-                            v.disconnect();
-                        }
+                    if let (Some(t), Some(v)) = (&mut toast, &current)
+                        && t.click(msg.message == WM_LBUTTONDOWN)
+                    {
+                        v.disconnect();
                     }
                 }
                 CHANGE => {
