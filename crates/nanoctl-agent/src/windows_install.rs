@@ -9,6 +9,8 @@ use std::fs;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InstallOptions {
     pub no_service: bool,
+    /// Only put the programs in place. A computer that shares already keeps sharing.
+    pub no_start: bool,
     pub auto_update: Option<bool>,
     pub cleanup_source: bool,
     pub yes: bool,
@@ -36,6 +38,17 @@ const RUN_AGENT_PS1: &str = include_str!("../../../packaging/windows/run-agent.p
 #[cfg(windows)]
 pub(crate) fn install_root() -> Result<PathBuf> {
     Ok(windows_impl::known_folder(&windows_impl::PROGRAM_FILES)?.join("nanoctl"))
+}
+
+/// The window, built before this program and carried inside it, so one download has everything.
+#[cfg(all(windows, app_embedded))]
+static APP: Option<&[u8]> = Some(include_bytes!(env!("NANOCTL_APP")));
+#[cfg(all(windows, not(app_embedded)))]
+static APP: Option<&[u8]> = None;
+
+#[cfg(windows)]
+fn installed_app_path() -> Result<PathBuf> {
+    Ok(install_root()?.join("nanoctl-app.exe"))
 }
 
 /// Downloads wait here until they are installed.
@@ -91,6 +104,24 @@ pub(crate) fn may_start_program(path: &Path) -> bool {
 #[cfg(windows)]
 pub(crate) fn relaunch_elevated(args: &[&std::ffi::OsStr], keep_open: bool) -> Result<()> {
     windows_impl::relaunch_elevated(args, keep_open)
+}
+
+/// Run this program again with administrator rights, without a window, and wait for it.
+#[cfg(windows)]
+pub(crate) fn run_elevated(args: &[&str]) -> Result<()> {
+    windows_impl::run_elevated(args)
+}
+
+/// Start a program without this process's administrator rights.
+#[cfg(windows)]
+pub(crate) fn open_as_user(program: &Path) -> Result<()> {
+    windows_impl::open_as_user(program)
+}
+
+/// Whether someone opened this program from Explorer instead of typing its name.
+#[cfg(windows)]
+pub(crate) fn opened_from_explorer() -> bool {
+    windows_impl::opened_from_explorer()
 }
 
 #[cfg(windows)]
@@ -162,51 +193,16 @@ pub(crate) fn format_install_command(exe: &Path) -> String {
     format!("\"{}\" install", exe.display())
 }
 
+/// Someone opened the downloaded program: install it if needed, then show the window.
 #[cfg(windows)]
-fn wait_for_enter() {
-    use std::io::Write;
-
-    print!("\nPress Enter to exit...");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+pub(crate) fn open_or_install() -> Result<()> {
+    windows_impl::open_or_install()
 }
 
-#[cfg(windows)]
-pub(crate) async fn run_double_click_install(config_path: &Path) -> Result<()> {
-    let proceed = crate::service_manager::prompt_yes_no(
-        "Install nanoctl as an auto-updating background service?",
-        true,
-    )?;
-    if !proceed {
-        if let Ok(exe) = std::env::current_exe() {
-            println!(
-                "Installation cancelled. You can run {} at any time.",
-                format_install_command(&exe)
-            );
-        } else {
-            println!("Installation cancelled.");
-        }
-        wait_for_enter();
-        return Ok(());
-    }
-
-    let result = run_install(
-        InstallOptions {
-            no_service: false,
-            auto_update: Some(true),
-            cleanup_source: false,
-            yes: false,
-        },
-        None,
-        config_path,
-    )
-    .await;
-    if let Err(error) = &result {
-        eprintln!("\nInstallation failed: {error:#}");
-    }
-    wait_for_enter();
-    result
+/// Opening an old download must not replace a newer nanoctl.
+#[cfg(any(windows, test))]
+fn should_install(installed: Option<&semver::Version>, this: &semver::Version) -> bool {
+    installed.is_none_or(|installed| installed < this)
 }
 
 #[cfg(any(windows, test))]
@@ -323,8 +319,13 @@ fn is_program_file(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "nanoctl.exe" | "nanoctl.installing.exe" | "run-agent.ps1" | "run-agent.vbs"
-    ) || (name.starts_with("nanoctl.")
+        "nanoctl.exe"
+            | "nanoctl.installing.exe"
+            | "nanoctl-app.exe"
+            | "nanoctl-app.installing.exe"
+            | "run-agent.ps1"
+            | "run-agent.vbs"
+    ) || ((name.starts_with("nanoctl.") || name.starts_with("nanoctl-app."))
         && (name.ends_with(".previous.exe") || name.ends_with(".failed.exe")))
 }
 
@@ -585,6 +586,238 @@ Start-Process -FilePath {} -Verb RunAs -ArgumentList '-NoLogo -NoProfile {}-Enco
             );
         }
         Ok(())
+    }
+
+    pub(super) fn run_elevated(args: &[&str]) -> Result<()> {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            UI::{
+                Shell::{
+                    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+                },
+                WindowsAndMessaging::{GetForegroundWindow, SW_HIDE},
+            },
+        };
+        // Callers pass fixed words only.
+        anyhow::ensure!(
+            args.iter()
+                .all(|arg| !arg.is_empty() && !arg.contains([' ', '"'])),
+            "unexpected argument"
+        );
+        let exe = std::env::current_exe().context("cannot determine current executable path")?;
+        let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let verb = to_wide("runas");
+        let parameters = to_wide(&args.join(" "));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            // The prompt opens in front of the window that asked instead of in the taskbar.
+            hwnd: unsafe { GetForegroundWindow() },
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: parameters.as_ptr(),
+            nShow: SW_HIDE,
+            ..Default::default()
+        };
+        if unsafe { ShellExecuteExW(&mut info) } == 0 || info.hProcess.is_null() {
+            bail!("Windows did not get permission to change nanoctl");
+        }
+        let mut code = 1;
+        unsafe {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            GetExitCodeProcess(info.hProcess, &mut code);
+            CloseHandle(info.hProcess);
+        }
+        if code != 0 {
+            bail!("nanoctl could not finish that (exit code {code})");
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_as_user(program: &Path) -> Result<()> {
+        let mut command = if is_elevated() {
+            // Explorer already runs as the user and hands its own rights on.
+            let windows = known_folder(&SYSTEM32)?;
+            let explorer = windows.parent().unwrap_or(&windows).join("explorer.exe");
+            let mut command = Command::new(explorer);
+            command.arg(program);
+            command
+        } else {
+            Command::new(program)
+        };
+        // Without a console, the inherited handles are no longer valid.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("cannot open {}", program.display()))?;
+        Ok(())
+    }
+
+    pub(super) fn opened_from_explorer() -> bool {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleProcessList, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        let mut ids = [0; 2];
+        match unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) } {
+            // Newer Windows gives this program no console of its own (see nanoctl.manifest).
+            0 => unsafe { GetStdHandle(STD_OUTPUT_HANDLE).is_null() },
+            // Older Windows makes one for it alone.
+            count => count == 1,
+        }
+    }
+
+    /// Swap the window's program. Windows lets a running program be renamed, not overwritten.
+    fn replace_app(candidate: &Path, app: &Path, transaction_id: &str) -> Result<()> {
+        let folder = app.parent().unwrap_or(Path::new(""));
+        for old in fs::read_dir(folder)?.flatten() {
+            let name = old.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("nanoctl-app.") && name.ends_with(".previous.exe") {
+                let _ = fs::remove_file(old.path());
+            }
+        }
+        let previous = folder.join(format!("nanoctl-app.{transaction_id}.previous.exe"));
+        if app.is_file() {
+            rename_with_retry(app, &previous)?;
+        }
+        if let Err(error) = rename_with_retry(candidate, app) {
+            let _ = fs::rename(&previous, app);
+            return Err(error);
+        }
+        // Still open when the window is. The next install removes it then.
+        let _ = fs::remove_file(&previous);
+        Ok(())
+    }
+
+    fn create_shortcut(app: &Path) -> Result<()> {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+$folder = [Environment]::GetFolderPath('CommonPrograms')\n\
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $folder 'nanoctl.lnk'))\n\
+$link.TargetPath = {}\n\
+$link.Description = 'Remote desktop over Tailscale'\n\
+$link.Save()\n",
+            powershell_single_quoted(&app.display().to_string())
+        );
+        let output = run_powershell(&script)?;
+        if !output.status.success() {
+            return Err(powershell_error("cannot create the shortcut", &output));
+        }
+        Ok(())
+    }
+
+    fn remove_shortcut() {
+        let _ = run_powershell(
+            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'nanoctl.lnk')",
+        );
+    }
+
+    /// The version of the installed program, if there is one that works.
+    fn installed_version() -> Option<semver::Version> {
+        let output = Command::new(installed_binary_path().ok()?)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("nanoctl "))
+            .and_then(|version| version.trim().parse().ok())
+    }
+
+    pub(super) fn open_or_install() -> Result<()> {
+        use windows_sys::Win32::{
+            System::Console::FreeConsole,
+            UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        };
+        unsafe { FreeConsole() };
+        let result = (|| {
+            let app = installed_app_path()?;
+            if is_running_outside_install_root()
+                && should_install(
+                    installed_version().filter(|_| app.is_file()).as_ref(),
+                    &env!("CARGO_PKG_VERSION").parse()?,
+                )
+            {
+                let _progress = Progress::show();
+                run_elevated(&["install", "--yes", "--no-start"])?;
+            }
+            open_as_user(&app)
+        })();
+        if let Err(error) = &result {
+            let text = to_wide(&format!(
+                "nanoctl could not be installed or opened.\n\n{error:#}.\n\nOpen the file again to retry."
+            ));
+            let title = to_wide("nanoctl");
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+        }
+        result
+    }
+
+    /// The small progress window that Windows uses for copying files.
+    #[cfg(feature = "media")]
+    struct Progress(windows::Win32::UI::Shell::IProgressDialog);
+
+    #[cfg(feature = "media")]
+    impl Progress {
+        fn show() -> Option<Self> {
+            use windows::{
+                Win32::{
+                    System::Com::{
+                        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                        CoInitializeEx,
+                    },
+                    UI::Shell::{
+                        IProgressDialog, PROGDLG_MARQUEEPROGRESS, PROGDLG_NOCANCEL,
+                        PROGDLG_NOMINIMIZE, PROGDLG_NOTIME,
+                    },
+                },
+                core::{GUID, w},
+            };
+            const PROGRESS_DIALOG: GUID = GUID::from_u128(0xf8383852_fcd3_11d1_a6b9_006097df5bd4);
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+                let dialog: IProgressDialog =
+                    CoCreateInstance(&PROGRESS_DIALOG, None, CLSCTX_INPROC_SERVER).ok()?;
+                dialog.SetTitle(w!("nanoctl")).ok()?;
+                dialog
+                    .SetLine(1, w!("Installing nanoctl"), false, None)
+                    .ok()?;
+                let style = PROGDLG_MARQUEEPROGRESS
+                    | PROGDLG_NOCANCEL
+                    | PROGDLG_NOMINIMIZE
+                    | PROGDLG_NOTIME;
+                dialog.StartProgressDialog(None, None, style, None).ok()?;
+                Some(Self(dialog))
+            }
+        }
+    }
+
+    #[cfg(feature = "media")]
+    impl Drop for Progress {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.StopProgressDialog() };
+        }
+    }
+
+    #[cfg(not(feature = "media"))]
+    struct Progress;
+    #[cfg(not(feature = "media"))]
+    impl Progress {
+        fn show() -> Option<Self> {
+            None
+        }
     }
 
     struct RegKey(isize);
@@ -1037,7 +1270,7 @@ if ($task) {
             r#"
 $ErrorActionPreference = 'Stop'
 $targets = @({quoted_paths})
-$procs = @(Get-Process -Name nanoctl -ErrorAction SilentlyContinue | Where-Object {{
+$procs = @(Get-Process -Name nanoctl, nanoctl-app -ErrorAction SilentlyContinue | Where-Object {{
   $_.Id -ne {self_pid} -and $_.Path -and ($targets -contains ([IO.Path]::GetFullPath($_.Path).TrimEnd('\').ToLowerInvariant()))
 }})
 foreach ($p in $procs) {{
@@ -1177,12 +1410,17 @@ if (Get-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\' -ErrorAction Silen
         Ok(())
     }
 
-    fn restore_task_xml(xml: &str) -> Result<()> {
+    fn restore_task_xml(xml: &str, start: bool) -> Result<()> {
+        let start = if start {
+            "Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n"
+        } else {
+            ""
+        };
         let script = format!(
             "$ErrorActionPreference = 'Stop'\n\
 $xml = {xml_literal}\n\
 Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -Xml $xml -Force | Out-Null\n\
-Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n",
+{start}",
             xml_literal = powershell_single_quoted(xml),
         );
         let output = run_powershell(&script)?;
@@ -1266,6 +1504,10 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
                 failure_log_tail(log_path)
             );
         }
+        check_health(binary_path, config_path, log_path)
+    }
+
+    fn check_health(binary_path: &Path, config_path: &Path, log_path: &Path) -> Result<()> {
         let health = Command::new(binary_path)
             .arg("--config")
             .arg(config_path)
@@ -1425,10 +1667,15 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
         let existing_config = crate::config::AgentConfig::load_or_default(&config_path)?;
         existing_config.validate()?;
 
+        let was_running = crate::service_control::service_is_running_default()?;
+        let was_shared = existing_task.exists && (was_running || existing_task.sign_in_enabled);
+        // An update, or opening the download again, must not start sharing by itself.
+        let leave_stopped =
+            !was_shared && (options.no_start || crate::service_manager::env_flag("NANOCTL_UPDATE"));
         let env_service = crate::service_manager::env_preference("NANOCTL_SERVICE")?;
         let env_auto_update = crate::service_manager::env_preference("NANOCTL_AUTO_UPDATE")?;
         let sign_in_enabled = resolve_sign_in_enabled(
-            options.no_service,
+            options.no_service || (options.no_start && leave_stopped),
             env_service,
             existing_task
                 .exists
@@ -1445,7 +1692,18 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             .with_context(|| format!("cannot create {}", data_root.display()))?;
         set_owner_protected_acl(&data_root, &log_path, &existing_task.current_user_sid)?;
 
-        let mut stop_paths = vec![binary_path.clone(), data_root.join("nanoctl.exe")];
+        let app_path = installed_app_path()?;
+        let app_candidate = install_root.join("nanoctl-app.installing.exe");
+        if let Some(app) = APP {
+            // Written before anything stops, so a full disk leaves the old version running.
+            fs::write(&app_candidate, app)
+                .with_context(|| format!("cannot write {}", app_candidate.display()))?;
+        }
+
+        let mut stop_paths = vec![data_root.join("nanoctl.exe")];
+        if !running_from_installed {
+            stop_paths.push(binary_path.clone());
+        }
         if let Some(ref legacy_bin) = legacy_binary_path {
             stop_paths.push(legacy_bin.clone());
         }
@@ -1495,15 +1753,18 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             })?;
             task_replaced = true;
 
-            start_and_verify_agent(
-                &ready_path,
-                &binary_path,
-                &config_path,
-                &log_path,
-                &transaction_id,
-            )
-            .await?;
-
+            if leave_stopped {
+                check_health(&binary_path, &config_path, &log_path)?;
+            } else {
+                start_and_verify_agent(
+                    &ready_path,
+                    &binary_path,
+                    &config_path,
+                    &log_path,
+                    &transaction_id,
+                )
+                .await?;
+            }
             Ok(())
         }
         .await;
@@ -1519,16 +1780,18 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
                         let _ = rename_with_retry(&binary_path, &failed_path);
                     }
                     let _ = rename_with_retry(&previous_path, &binary_path);
+                    let _ = fs::remove_file(&failed_path);
                 } else {
                     let _ = fs::remove_file(&binary_path);
                 }
             }
             let _ = fs::remove_file(&candidate_path);
+            let _ = fs::remove_file(&app_candidate);
             let _ = fs::remove_file(&ready_path);
             // The old agent is already stopped here, even if its task was not replaced.
             if existing_task.exists
                 && let Some(ref xml) = existing_task.xml
-                && let Err(restore_error) = restore_task_xml(xml)
+                && let Err(restore_error) = restore_task_xml(xml, !leave_stopped)
             {
                 eprintln!(
                     "Warning: rollback could not fully restore the previous task: {restore_error:#}"
@@ -1540,6 +1803,13 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
 
         let _ = fs::remove_file(&previous_path);
         let _ = fs::remove_file(&candidate_path);
+        // The window comes last. It notices the change and opens again as this version.
+        if APP.is_some() {
+            replace_app(&app_candidate, &app_path, &transaction_id)?;
+            if let Err(error) = create_shortcut(&app_path) {
+                eprintln!("Warning: the Start menu entry is missing: {error:#}");
+            }
+        }
 
         // The new agent is running. The old copy in the user's folder can go now.
         let leftovers = remove_program_files(&data_root);
@@ -1577,7 +1847,11 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
         lock.release();
 
         println!();
-        println!("nanoctl is installed and running.");
+        if leave_stopped {
+            println!("nanoctl is installed. This computer is not shared.");
+        } else {
+            println!("nanoctl is installed and running.");
+        }
         if let Err(error) = crate::labs::run(Some(crate::labs::Action::FinishUpdate)).await {
             eprintln!("Cannot reset Labs: {error:#}");
         }
@@ -1602,7 +1876,11 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
         );
         println!("Run `nanoctl update` at any time to update, or `nanoctl uninstall` to remove.");
 
+        if APP.is_some() {
+            println!("Open nanoctl from the Start menu.");
+        }
         match crate::resolve_viewer_url(&effective_config.tailnet, true).await {
+            _ if leave_stopped => {}
             Ok(url) => {
                 println!("Open on your Tailscale-connected iPhone or other device:");
                 println!("  {url}");
@@ -1675,7 +1953,9 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             if options.purge {
                 args.push("--purge".as_ref());
             }
-            relaunch_elevated(&args, !options.yes)?;
+            // Settings gives no terminal, so there is nobody to read a window that stays open.
+            let keep_open = !options.yes && crate::service_manager::interactive_terminal();
+            relaunch_elevated(&args, keep_open)?;
             println!("Uninstalling in the administrator window.");
             return Ok(());
         }
@@ -1694,7 +1974,13 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             None
         };
 
-        stop_managed_agents(&[binary_path, data_root.join("nanoctl.exe")]).await?;
+        stop_managed_agents(&[
+            binary_path,
+            installed_app_path()?,
+            data_root.join("nanoctl.exe"),
+        ])
+        .await?;
+        remove_shortcut();
         unregister_agent_task()?;
 
         if let Err(error) = update_user_path(|current| {
@@ -1729,6 +2015,7 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             if let Some(project) = directories::ProjectDirs::from("dev", "nanoctl", "nanoctl") {
                 let _ = fs::remove_dir_all(project.data_local_dir());
             }
+            let _ = fs::remove_dir_all(data_root.join("app"));
             if fs::remove_file(&log_path).is_err() && log_path.exists() {
                 deferred_files.push(log_path.clone());
             }
@@ -1798,6 +2085,16 @@ mod tests {
     }
 
     #[test]
+    fn an_old_download_opens_the_newer_installed_app() {
+        let version = |text: &str| semver::Version::parse(text).unwrap();
+        let this = version("3.0.1-alpha.8");
+        assert!(should_install(None, &this));
+        assert!(should_install(Some(&version("3.0.1-alpha.7")), &this));
+        assert!(!should_install(Some(&this), &this));
+        assert!(!should_install(Some(&version("3.0.1")), &this));
+    }
+
+    #[test]
     fn resolve_sign_in_enabled_respects_precedence() {
         assert!(!resolve_sign_in_enabled(true, Some(true), Some(true)));
         assert!(!resolve_sign_in_enabled(false, Some(false), Some(true)));
@@ -1861,6 +2158,9 @@ mod tests {
             "nanoctl.installing.exe",
             "nanoctl.0123.previous.exe",
             "nanoctl.0123.failed.exe",
+            "nanoctl-app.exe",
+            "nanoctl-app.installing.exe",
+            "nanoctl-app.0123.previous.exe",
         ] {
             assert!(is_program_file(name), "{name}");
         }
@@ -1869,6 +2169,7 @@ mod tests {
             "agent.log.1",
             "agent.ready",
             "nanoctl",
+            "nanoctl-application.txt",
             "config.toml",
         ] {
             assert!(!is_program_file(name), "{name}");

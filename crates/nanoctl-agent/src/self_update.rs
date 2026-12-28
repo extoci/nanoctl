@@ -81,6 +81,52 @@ pub async fn check_for_update(
     })
 }
 
+fn update_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("cannot initialize update client")
+}
+
+/// The version the app can offer to install, if any.
+pub async fn newer_release(channel: Option<UpdateChannel>) -> Result<Option<String>> {
+    let client = update_client()?;
+    let current = env!("CARGO_PKG_VERSION");
+    Ok(
+        match check_for_update(&client, DEFAULT_REPOSITORY, current, None, channel).await? {
+            UpdateAvailability::Available { latest, .. } => Some(latest),
+            UpdateAvailability::UpToDate { .. } => None,
+        },
+    )
+}
+
+/// The user pressed Update. On Windows this returns once the installer runs by itself, because
+/// it replaces this program too.
+pub async fn update_from_app(channel: Option<UpdateChannel>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if !crate::windows_install::is_elevated() {
+            return crate::windows_install::run_elevated(&["helper", "update"]);
+        }
+        // Asking again is a reason to retry a release that failed before.
+        let _ = fs::remove_file(background_update_marker_path()?);
+        run_background_update(None, channel).await
+    }
+    #[cfg(not(windows))]
+    {
+        let client = update_client()?;
+        let current = env!("CARGO_PKG_VERSION");
+        if let UpdateAvailability::Available { tag, .. } =
+            check_for_update(&client, DEFAULT_REPOSITORY, current, None, channel).await?
+        {
+            install_release(&client, DEFAULT_REPOSITORY, &tag).await?;
+        }
+        Ok(())
+    }
+}
+
 pub async fn run_background_update(
     log_file: Option<PathBuf>,
     configured_channel: Option<UpdateChannel>,
@@ -98,12 +144,7 @@ pub async fn run_background_update(
     // This runs with administrator rights. Do not let the user's environment
     // choose where the new program comes from.
     let repository = DEFAULT_REPOSITORY.to_owned();
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("cannot initialize update client")?;
+    let client = update_client()?;
     let update = check_for_update(
         &client,
         &repository,
@@ -202,12 +243,7 @@ pub async fn run_update(
 
     let repository = repository_from_env();
     let explicit_version = requested_version.is_some();
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("cannot initialize update client")?;
+    let client = update_client()?;
     let update = check_for_update(
         &client,
         &repository,
@@ -281,7 +317,8 @@ async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) 
 
     #[cfg(not(windows))]
     {
-        let installer = download_installer(client, repository, tag).await?;
+        let _ = client;
+        let installer = write_installer(tag)?;
         let installer_directory = installer.parent().map(Path::to_path_buf);
         let result = run_installer(&installer, tag, repository).await;
         if let Some(directory) = installer_directory {
@@ -539,37 +576,22 @@ async fn download_windows_release_binary(
     Ok(path)
 }
 
+/// Installs a release on macOS and Linux. It travels inside the program, so a release needs no
+/// script of its own.
 #[cfg(unix)]
-async fn download_installer(
-    client: &reqwest::Client,
-    repository: &str,
-    tag: &str,
-) -> Result<PathBuf> {
-    validate_tag(tag)?;
-    let file_name = "install.sh";
-    let url = format!("https://github.com/{repository}/releases/download/{tag}/{file_name}");
-    let bytes = client
-        .get(url)
-        .send()
-        .await
-        .context("could not download the nanoctl installer")?
-        .error_for_status()
-        .context("the selected release does not include the nanoctl installer")?
-        .bytes()
-        .await
-        .context("could not read the nanoctl installer")?;
-    if bytes.len() < 64 {
-        bail!("downloaded nanoctl installer is invalid");
-    }
+const INSTALLER: &str = include_str!("../../../install.sh");
 
+#[cfg(unix)]
+fn write_installer(tag: &str) -> Result<PathBuf> {
+    validate_tag(tag)?;
     let directory =
         std::env::temp_dir().join(format!("nanoctl-update-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&directory)
         .with_context(|| format!("cannot create {}", directory.display()))?;
     let cleanup = TempDirectory::new(directory.clone());
     secure_directory(&directory)?;
-    let path = directory.join(file_name);
-    fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+    let path = directory.join("install.sh");
+    fs::write(&path, INSTALLER).with_context(|| format!("cannot write {}", path.display()))?;
     secure_file(&path)?;
     cleanup.keep();
     Ok(path)
@@ -585,6 +607,16 @@ async fn run_installer(script: &Path, tag: &str, repository: &str) -> Result<()>
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // Replace the app where the user put it, not where a new one would go.
+    #[cfg(target_os = "macos")]
+    if let Some(folder) = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .ok()
+        .and_then(|exe| crate::service_manager::app_bundle(&exe))
+        .and_then(|app| app.parent().map(Path::to_owned))
+    {
+        command.env("NANOCTL_APP_DIR", folder);
+    }
     let status = command
         .status()
         .await

@@ -1,4 +1,4 @@
-//! Shared by the host and Rune. Only return verified host names, never raw Tailscale records or keys.
+//! Shared by the host and the app. Only return verified host names, never raw Tailscale records or keys.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,8 +35,15 @@ pub enum Status {
     Hosts(Account, Vec<Computer>),
     Driver(bool),
     Started,
-    Removed,
     Failed,
+}
+
+/// Whether this computer can be reached, and whether that comes back after signing in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Hosting {
+    pub running: bool,
+    /// Only known while it is running.
+    pub at_sign_in: bool,
 }
 
 /// One Labs Element, as the settings screen shows it.
@@ -48,6 +55,3 @@ pub struct Lab {
     pub tradeoff: String,
     pub on: bool,
 }
-
-#[cfg(feature = "prealpha")]
-pub const TEST_PORT: u16 = 17337;

@@ -189,6 +189,7 @@ mod gamepad;
 mod gamepad_wire;
 #[cfg(windows)]
 mod gaming;
+mod helper;
 #[cfg(feature = "media")]
 mod input;
 #[cfg(any(feature = "media", all(test, feature = "udp")))]
@@ -212,10 +213,6 @@ mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
-#[cfg(feature = "prealpha")]
-mod prealpha;
-#[cfg(all(feature = "prealpha", windows))]
-mod tray;
 mod recording;
 mod self_update;
 #[cfg(any(feature = "media", test))]
@@ -233,6 +230,8 @@ mod supervisor;
 mod tailnet;
 mod terminal;
 mod tls;
+#[cfg(all(windows, feature = "media"))]
+mod tray;
 mod udp_transport;
 mod update;
 #[cfg(all(feature = "media", target_os = "windows"))]
@@ -353,11 +352,11 @@ enum ServiceCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
-    /// Internal desktop setup probe. Certificate requests require the confirmed account on stdin.
+    /// What the app asks of this program.
     #[command(hide = true)]
-    SetupStatus {
-        #[arg(long)]
-        certificate: bool,
+    Helper {
+        #[command(subcommand)]
+        action: helper::Action,
     },
     /// Measure stream performance.
     #[command(display_order = 11)]
@@ -391,6 +390,9 @@ enum Command {
         /// Install without enabling automatic start at Windows sign-in.
         #[arg(long)]
         no_service: bool,
+        /// Install the programs without starting to share this computer.
+        #[arg(long, hide = true)]
+        no_start: bool,
         /// Enable auto-update in the background service.
         #[arg(long, conflicts_with = "no_auto_update")]
         auto_update: bool,
@@ -537,9 +539,9 @@ enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Open the desktop app.
+    /// Open the nanoctl window.
     #[command(display_order = 3)]
-    Desktop,
+    Open,
     /// Verify a signed update manifest and print the artifact for this executable.
     #[command(hide = true)]
     VerifyUpdate {
@@ -659,7 +661,7 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
         let layer = tracing_subscriber::fmt::layer()
             .with_ansi(terminal::supports_styling())
             .compact();
-        if matches!(command, Command::Url { .. } | Command::SetupStatus { .. }) {
+        if matches!(command, Command::Url { .. } | Command::Helper { .. }) {
             registry
                 .with(layer.with_writer(std::io::stderr).with_filter(filter))
                 .init();
@@ -717,47 +719,22 @@ async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<
     Ok(())
 }
 
-fn launch_desktop_app() -> Result<()> {
-    let mut apps = vec![PathBuf::from("/Applications/Nanoctl.app")];
-    if let Some(home) = std::env::var_os("HOME") {
-        apps.push(PathBuf::from(home).join("Library/Application Support/nanoctl/Nanoctl.app"));
+/// The window is a separate program beside this one.
+fn open_app() -> Result<()> {
+    let name = if cfg!(windows) {
+        "nanoctl-app.exe"
+    } else {
+        "nanoctl-app"
+    };
+    let app = std::fs::canonicalize(std::env::current_exe()?)?.with_file_name(name);
+    if !app.is_file() {
+        anyhow::bail!("The nanoctl app is not here. Install nanoctl again to get it.");
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        apps.push(dir.join("../Nanoctl.app"));
-        apps.push(dir.join("Nanoctl.app"));
-    }
-    if let Some(app) = apps
-        .into_iter()
-        .find(|path| path.join("Contents/MacOS/nanoctl-desktop").exists())
-    {
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg(&app)
-            .status()?;
-        if status.success() {
-            return Ok(());
-        }
-        anyhow::bail!("could not launch {}", app.display());
-    }
-    let mut executables = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        executables.push(
-            PathBuf::from(home).join("Library/Application Support/nanoctl/bin/nanoctl-desktop"),
-        );
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        executables.push(dir.join("nanoctl-desktop"));
-    }
-    if let Some(binary) = executables.into_iter().find(|path| path.exists()) {
-        std::process::Command::new(binary).spawn()?;
-        return Ok(());
-    }
-    anyhow::bail!(
-        "The nanoctl desktop app is not installed. Build it with packaging/macos/build-desktop-app.sh, then install Nanoctl.app in /Applications or ~/Library/Application Support/nanoctl."
-    )
+    #[cfg(windows)]
+    windows_install::open_as_user(&app)?;
+    #[cfg(not(windows))]
+    std::process::Command::new(app).spawn()?;
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -868,6 +845,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Command::Install {
             no_service,
+            no_start,
             auto_update,
             no_auto_update,
             cleanup_source,
@@ -875,6 +853,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let options = windows_install::InstallOptions {
                 no_service,
+                no_start,
                 auto_update: if auto_update {
                     Some(true)
                 } else if no_auto_update {
@@ -1052,23 +1031,12 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Paths => {
             println!("config={}", config_path.display());
         }
-        Command::SetupStatus { certificate } => {
-            let config = AgentConfig::load_or_default(&config_path)?;
-            let consent = if certificate {
-                Some(serde_json::from_reader(std::io::stdin().lock())?)
-            } else {
-                None
-            };
-            let status = setup::check(&config.tailnet, consent).await;
-            println!("{}", serde_json::to_string(&status)?);
-        }
+        Command::Helper { action } => helper::run(action, &config_path).await?,
         Command::Url { wait } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             print_viewer_url(&config.tailnet, wait).await?;
         }
-        Command::Desktop => {
-            launch_desktop_app()?;
-        }
+        Command::Open => open_app()?,
         Command::VerifyUpdate {
             manifest,
             public_key,
@@ -1178,10 +1146,6 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("cannot initialize async runtime")?;
-    #[cfg(feature = "prealpha")]
-    if cfg!(feature = "prealpha") {
-        return runtime.block_on(prealpha::run());
-    }
     runtime.block_on(async_main())?;
     if service_control::take_restart() {
         drop(runtime);
@@ -1200,34 +1164,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-fn should_offer_double_click_install(
-    arg_count: usize,
-    outside_install_root: bool,
-    stdin_is_terminal: bool,
-    stdout_is_terminal: bool,
-) -> bool {
-    arg_count <= 1 && outside_install_root && stdin_is_terminal && stdout_is_terminal
-}
-
 async fn async_main() -> Result<()> {
     #[cfg(windows)]
-    {
-        use std::io::IsTerminal;
-
-        let arg_count = std::env::args_os().count();
-        if should_offer_double_click_install(
-            arg_count,
-            windows_install::is_running_outside_install_root(),
-            std::io::stdin().is_terminal(),
-            std::io::stdout().is_terminal(),
-        ) {
-            rustls::crypto::ring::default_provider()
-                .install_default()
-                .map_err(|_| anyhow::anyhow!("cannot install TLS provider"))?;
-            let config_path = AgentConfig::default_path()?;
-            return windows_install::run_double_click_install(&config_path).await;
-        }
+    if std::env::args_os().count() <= 1 && windows_install::opened_from_explorer() {
+        return windows_install::open_or_install();
     }
     let cli = Cli::parse();
     let log_file = cli.log_file.clone();
@@ -1332,6 +1272,8 @@ mod tests {
         assert!(!help.contains("ready-file"));
         assert!(!help.contains("ready-token"));
         for internal in [
+            "helper",
+            "no-start",
             "media-smoke",
             "paths",
             "verify-update",
@@ -1367,12 +1309,34 @@ mod tests {
     }
 
     #[test]
-    fn double_click_install_only_triggers_for_interactive_no_arg_uninstalled_launch() {
-        assert!(should_offer_double_click_install(1, true, true, true));
-        assert!(!should_offer_double_click_install(2, true, true, true));
-        assert!(!should_offer_double_click_install(1, false, true, true));
-        assert!(!should_offer_double_click_install(1, true, false, true));
-        assert!(!should_offer_double_click_install(1, true, true, false));
+    fn the_app_can_ask_for_everything_it_needs() {
+        for args in [
+            &["status"][..],
+            &["check-certificate"],
+            &["certificate"],
+            &["find"],
+            &["hosting"],
+            &["share", "always"],
+            &["share", "once"],
+            &["share", "off"],
+            &["update"],
+            &["update", "--check"],
+            &["labs"],
+            &["labs", "--choose"],
+            &["report"],
+            &["report", "https://office.example.ts.net:7337"],
+            &["record"],
+            &[
+                "send-recording",
+                "https://office.example.ts.net:7337",
+                "1",
+                "file",
+            ],
+            &["driver"],
+        ] {
+            let all = ["nanoctl", "helper"].iter().chain(args);
+            assert!(Cli::try_parse_from(all).is_ok(), "{args:?}");
+        }
     }
 
     #[test]

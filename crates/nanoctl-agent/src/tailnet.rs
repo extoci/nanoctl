@@ -49,6 +49,7 @@ pub struct Identity {
     #[serde(skip)]
     pub device_name: String,
     #[serde(skip)]
+    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
     pub device_os: String,
 }
 

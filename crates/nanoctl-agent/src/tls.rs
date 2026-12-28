@@ -281,8 +281,7 @@ fn parse_leaf_cert(der: &[u8]) -> Result<ParsedLeafCert> {
     })
 }
 
-// Reading the public leaf must never change ACLs or open the other install's key.
-#[cfg(any(feature = "prealpha", test))]
+// Reads only the public part, so it never touches the key or its permissions.
 fn public_leaf(root: &Path, dns: &str) -> Result<ParsedLeafCert> {
     let (cert, _) = cert_paths(root, dns)?;
     let leaf = CertificateDer::from_pem_file(cert)?;
@@ -293,18 +292,9 @@ fn public_leaf(root: &Path, dns: &str) -> Result<ParsedLeafCert> {
     Ok(parsed)
 }
 
-#[cfg(feature = "prealpha")]
+/// The user agreed to this name before, so an expired certificate can be renewed without asking.
 pub fn previously_certified(dns: &str) -> bool {
-    // A private pre-alpha cache exists only after consent. It can be renewed
-    // even after expiry. Only accept a current leaf from the published app.
-    if directory().is_ok_and(|root| public_leaf(&root, dns).is_ok()) {
-        return true;
-    }
-    AgentConfig::published_path().is_ok_and(|path| {
-        path.parent().is_some_and(|dir| {
-            public_leaf(&dir.join("tls"), dns).is_ok_and(|leaf| leaf.not_after > now())
-        })
-    })
+    directory().is_ok_and(|root| public_leaf(&root, dns).is_ok())
 }
 
 fn load(cert: &Path, key: &Path, dns: &str) -> Result<(Arc<ServerConfig>, i64)> {

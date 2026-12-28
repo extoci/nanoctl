@@ -29,10 +29,6 @@ struct ServiceControlPaths {
 
 impl ServiceControlPaths {
     fn default() -> Result<Self> {
-        #[cfg(feature = "prealpha")]
-        if cfg!(feature = "prealpha") {
-            return Ok(Self::in_directory(crate::prealpha::root().join("control")));
-        }
         let project = ProjectDirs::from("dev", "nanoctl", "nanoctl")
             .context("operating system has no local data directory")?;
         Ok(Self::in_directory(
@@ -622,10 +618,7 @@ pub(crate) async fn request_stop() -> Result<StopOutcome> {
     request_stop_with_paths(
         ServiceControlPaths::default()?,
         STOP_TIMEOUT,
-        #[cfg(not(feature = "prealpha"))]
         stop_legacy_service,
-        #[cfg(feature = "prealpha")]
-        || Ok(LegacyStopOutcome::NotNeeded),
     )
     .await
 }
