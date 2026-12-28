@@ -102,7 +102,10 @@ else
   fi
 fi
 if [ -n "$app" ]; then
-  [ -x "$app/Contents/MacOS/nanoctl" ] || fail "the app does not contain nanoctl"
+  for program in nanoctl nanoctl-app; do
+    binary="$app/Contents/MacOS/$program"
+    [ -f "$binary" ] && [ -x "$binary" ] || fail "the app lacks an executable $program"
+  done
 fi
 install_dir="$HOME/.local/bin"
 binary_path="$install_dir/nanoctl"
@@ -238,9 +241,17 @@ restore_install() {
   fi
   if [ "$files_changed" -eq 1 ]; then
     if [ -n "$app" ]; then
-      rm -rf "$app_path" || result=1
-      if [ -d "$app_staging/previous" ]; then
-        mv "$app_staging/previous" "$app_path" || result=1
+      # Both renames stay on the same volume. If the candidate is still
+      # staged, the app at the destination is not ours to remove.
+      if ! path_exists "$app_staging/Nanoctl.app" && path_exists "$app_path"; then
+        mv "$app_path" "$app_staging/Nanoctl.app" || result=1
+      fi
+      if path_exists "$app_staging/previous"; then
+        if path_exists "$app_path"; then
+          result=1
+        else
+          mv "$app_staging/previous" "$app_path" || result=1
+        fi
       fi
     fi
     restore_path "$staging/previous-binary" "$binary_path" || result=1
@@ -321,7 +332,8 @@ fi
 
 files_changed=1
 if [ -n "$app" ]; then
-  if [ -d "$app_path" ]; then
+  if path_exists "$app_path"; then
+    [ -d "$app_path" ] || fail "expected an app directory at $app_path"
     mv "$app_path" "$app_staging/previous"
   fi
   mv "$app_staging/Nanoctl.app" "$app_path"

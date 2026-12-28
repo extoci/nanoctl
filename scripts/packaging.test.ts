@@ -288,6 +288,43 @@ describeUnix("macOS app installer", () => {
     expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
   });
 
+  test("rejects a host-only app before stopping the running service", async () => {
+    const { app, environment, home, installed, release } = await appFixture();
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    const calls = await readFile(join(home, "service-calls"), "utf8");
+    const original = await readFile(installed);
+    await release("1.1.0");
+    await rm(join(app, "Contents/MacOS/nanoctl-app"));
+
+    const update = await installUnix(environment, app);
+    expect(update.exit).not.toBe(0);
+    expect(update.stderr).toContain("nanoctl-app");
+    expect(await readFile(join(home, "service-calls"), "utf8")).toBe(calls);
+    expect(await readFile(installed)).toEqual(original);
+  });
+
+  test("keeps the installed app if moving it to backup fails", async () => {
+    const { home, tools, app, apps, environment, installed, link, release } = await appFixture();
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    const original = await readFile(installed);
+    await release("1.1.0");
+    const move = join(tools, "mv");
+    await writeFile(
+      move,
+      `#!/bin/sh
+if [ "$1" = "$NANOCTL_APP_DIR/Nanoctl.app" ]; then exit 1; fi
+exec /bin/mv "$@"
+`,
+    );
+    await chmod(move, 0o755);
+
+    expect((await installUnix(environment, app)).exit).not.toBe(0);
+    expect(await readFile(installed)).toEqual(original);
+    expect(await readlink(link)).toBe(installed);
+    expect(await readFile(join(home, "running"), "utf8")).toBe("nanoctl 1.0.0\n");
+    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+  });
+
   test("an update does not start sharing a Mac that was not shared", async () => {
     const { home, app, environment, link, release } = await appFixture();
     const update = { ...environment, NANOCTL_UPDATE: "1" };
