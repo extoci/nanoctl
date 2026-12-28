@@ -126,7 +126,6 @@ pub struct Flow {
     pub identity: Option<crate::setup_protocol::Account>,
     pub hosts: Vec<crate::setup_protocol::Computer>,
     pub confirm_remove: bool,
-    pub copied: bool,
     pub driver_present: bool,
     pub switched: bool,
     pub startup_off: bool,

@@ -8,12 +8,12 @@ use std::{path::PathBuf, process::Stdio, sync::mpsc, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command};
 
 #[cfg(feature = "prealpha")]
-fn binary() -> Option<PathBuf> {
+pub fn binary() -> Option<PathBuf> {
     crate::prealpha::binary().ok()
 }
 
 #[cfg(not(feature = "prealpha"))]
-fn binary() -> Option<PathBuf> {
+pub fn binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOCTL_RUNE_AGENT") {
         return Some(path.into());
     }

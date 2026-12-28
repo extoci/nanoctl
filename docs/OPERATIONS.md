@@ -351,8 +351,11 @@ running, without a restart:
 The iPhone app can also start it: open Debug logs and turn on **Log everything**
 while connected. Turning it off saves the file on the host.
 
-A connected iPhone records too. It sends its events after recording stops, and
-the host puts both sides on one clock. If the command itself started the agent,
+So can the Windows pre-alpha: open the controls beside the picture, then **Logs**.
+Its events carry the iPhone's role, with the real platform beside it.
+
+A connected iPhone or Windows viewer records too. It sends its events after
+recording stops, and the host puts both sides on one clock. If the command itself started the agent,
 Ctrl+C also stops the agent. The file then has only host events.
 
 The file starts with `dump.summary` (freezes, timing percentiles, slowest frames,

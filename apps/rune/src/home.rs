@@ -1,6 +1,6 @@
 //! The home screen: this computer, the user's other ones, and a field for any other address.
 use crate::{
-    stream::Choices,
+    stream::{Choices, Picture},
     Flow, Page, State, ease,
     protocol::Endpoint,
     setup::Check,
@@ -12,7 +12,7 @@ use rune::{
     text_input,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc;
+use std::{collections::BTreeMap, sync::mpsc};
 
 /// How often to look for computers again while the home screen is open.
 const REFRESH: f32 = 30.;
@@ -39,7 +39,10 @@ struct Saved {
     addresses: Vec<Added>,
     /// How the last connection was set up.
     #[serde(default)]
-    choices: Choices,
+    pub choices: Choices,
+    /// Stream limits for each computer. A slow connection to one says nothing about another.
+    #[serde(default)]
+    pictures: BTreeMap<String, Picture>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -82,12 +85,11 @@ pub struct Home {
     search: Option<mpsc::Receiver<Option<Status>>>,
     searched_at: Option<f32>,
     /// The host starts quietly on later launches. Only a failure is worth showing.
-    start: Option<mpsc::Receiver<Option<Status>>>,
+    pub start: Option<mpsc::Receiver<Option<Status>>>,
     /// Whether this computer is set up to be reached.
     pub shared: bool,
     pub address: TextEdit,
     pub error: Option<String>,
-    pub menu: bool,
     pub entered: f32,
     pub moved: f32,
     hover: Option<String>,
@@ -227,9 +229,26 @@ impl Home {
         f.identity.is_some()
     }
 
-    pub fn keep(&mut self, choices: Choices) {
+    pub fn choices(&self) -> &Choices {
+        &self.saved.choices
+    }
+
+    /// Remember the choices, and what belongs to one computer under its name.
+    pub fn keep(&mut self, key: Option<&str>, mut choices: Choices) {
+        let picture = std::mem::take(&mut choices.picture);
+        if let Some(key) = key {
+            self.saved.pictures.insert(key.into(), picture);
+        }
+        (choices.display, choices.output, choices.log) = (None, None, false);
         self.saved.choices = choices;
         self.save();
+    }
+
+    fn choices_for(&self, key: &str) -> Choices {
+        Choices {
+            picture: self.saved.pictures.get(key).cloned().unwrap_or_default(),
+            ..self.saved.choices.clone()
+        }
     }
 
     fn save(&self) {
@@ -360,6 +379,9 @@ impl Home {
 
     /// An added computer answered, so its tile can show the right system.
     pub fn learn(&mut self, key: &str, os: &str) {
+        if !self.online.iter().any(|dns| dns == key) {
+            self.online.push(key.into());
+        }
         if let Some(added) = self.saved.addresses.iter_mut().find(|a| a.address == key)
             && added.os != os
         {
@@ -458,21 +480,26 @@ pub fn spot(s: &State, key: &str, w: f32, h: f32) -> ([f32; 4], f32, f32) {
 }
 
 pub fn connect(s: &mut State, entry: &Entry, now: f32) {
-    if s.viewer.is_some() || !entry.reachable() {
+    if s.viewer.is_some() || entry.this() {
         return;
     }
-    s.home.menu = false;
     s.home.error = None;
     s.viewer = Some(Viewer::open(
         Target {
             key: entry.key.clone(),
             name: entry.name.clone(),
             os: entry.os.clone(),
-            address: entry.address.clone(),
+            address: if entry.reachable() {
+                entry.address.clone()
+            } else {
+                // Its port may have changed since, so look for it again.
+                host(&entry.address).into()
+            },
+            offline: !entry.reachable(),
         },
         now,
         s.wake.clone(),
-        s.home.saved.choices.clone(),
+        s.home.choices_for(&entry.key),
     ));
 }
 
@@ -621,9 +648,6 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State, age: f32, skip_mark: bool
         );
     }
     root = root.child(gear(w, fade));
-    if s.home.menu {
-        root = root.child(menu(w, h, s));
-    }
     root
 }
 
@@ -664,7 +688,7 @@ fn tiles(
         let (fade, slide) = reveal(age, i + 1);
         let live = entry.reachable();
         let this = entry.this();
-        let lift = if live { s.home.lift(&entry.key, now) } else { 0. };
+        let lift = if this { 0. } else { s.home.lift(&entry.key, now) };
         let bright = this || live;
         let (copy, dot) = status(entry);
         let mut tile = el()
@@ -702,11 +726,11 @@ fn tiles(
                     .child(icon(&entry.os, desk.icon(), white()).opacity(if bright {
                         1.
                     } else {
-                        0.3
+                        0.3 + 0.4 * lift
                     })),
             );
         }
-        if live {
+        if !this {
             tile = pressable(tile, entry, true);
         }
         root = root.child(tile);
@@ -818,8 +842,9 @@ fn rows(
                     )
                     .child(caption(copy, dot, 13., wide - 220.)),
             );
-        if entry.reachable() {
-            line = line.child(pressable(small("Connect", true), entry, false));
+        if !entry.this() {
+            let button = small("Connect", entry.reachable());
+            line = line.child(pressable(button, entry, false));
         }
         if i > 0 {
             body = body.child(el().size(wide, 1.).fill(Color::srgb(0x222221)).opacity(fade));
@@ -837,7 +862,8 @@ fn rows(
             ),
     )
     .child(
-        el().key("computers")
+        col()
+            .key("computers")
             .size(wide, (h - 110. - 96.).max(61.))
             .absolute(desk.left, 110.)
             .scroll(rune::ScrollSpec::default())
@@ -977,117 +1003,10 @@ fn gear(w: f32, fade: f32) -> El {
         .focusable(true)
         .focus_ring(2., 2., Color::srgb(0x8fcaff))
         .child(canvas(shape).size(16., 16.))
-        .on_press(|s: &mut State| s.home.menu = !s.home.menu)
+        .on_press(|s: &mut State, tx: &mut Tx| crate::settings::open(s, tx))
 }
 
-fn item(key: &'static str, copy: &str) -> El {
-    row()
-        .key(key)
-        .w(236.)
-        .h(38.)
-        .px(12.)
-        .center_y()
-        .radius(7.)
-        .hover_fill(Color::srgba(0xffffff14))
-        .cursor(Cursor::Pointer)
-        .role("button")
-        .label(copy.to_owned())
-        .focusable(true)
-        .focus_ring(2., -2., Color::srgb(0x8fcaff))
-        .child(
-            text(copy.to_owned())
-                .font(TextStyle::new(14., 400.).tracking(-0.14))
-                .color(white()),
-        )
-}
-
-fn menu(w: f32, h: f32, s: &State) -> El {
-    let f = &s.flow;
-    let mut list = col()
-        .key("menu")
-        .padding(6.)
-        .radius(12.)
-        .fill(Color::srgb(0x1a1a19))
-        .border(1., Color::srgb(0x33332f))
-        .absolute(w - 262., 44.);
-    if s.home.shared {
-        let on = !f.startup_off;
-        list = list
-            .child(
-                item("menu-startup", "Start when I sign in")
-                    .role("switch")
-                    .checked(on)
-                    .child(el().grow(1.))
-                    .child(
-                        el().size(34., 20.)
-                            .radius(10.)
-                            .fill(if on { Color::WHITE } else { Color::srgb(0x4a4947) })
-                            .child(
-                                el().size(16., 16.)
-                                    .radius(8.)
-                                    .absolute(if on { 16. } else { 2. }, 2.)
-                                    .fill(if on { Color::srgb(0x16110e) } else { white() }),
-                            ),
-                    )
-                    .on_press(|s: &mut State| {
-                        s.flow.startup_off = !s.flow.startup_off;
-                        if let Some(account) = s.flow.identity.clone() {
-                            s.home.start = Some(Check::run(
-                                Page::Starting,
-                                Some(account),
-                                !s.flow.startup_off,
-                            ));
-                        }
-                    }),
-            )
-            .child(
-                item(
-                    "menu-copy",
-                    if f.copied {
-                        "Copied"
-                    } else {
-                        "Copy this computer’s address"
-                    },
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    if let Some(account) = &s.flow.identity {
-                        tx.copy(address(account));
-                        s.flow.copied = true;
-                    }
-                }),
-            );
-    }
-    list = list.child(
-        item(
-            "menu-setup",
-            if s.home.shared {
-                "Run setup again"
-            } else {
-                "Set up this computer"
-            },
-        )
-        .on_press(|s: &mut State| {
-            s.home.menu = false;
-            s.flow.restart();
-        }),
-    );
-    if cfg!(feature = "prealpha") {
-        list = list.child(item("menu-reset", "Reset everything").on_press(|s: &mut State| {
-            s.home.menu = false;
-            s.flow.confirm_remove = true;
-        }));
-    }
-    el().key("menu-back")
-        .size(w, h)
-        .absolute(0., 0.)
-        .on_press(|s: &mut State| {
-            s.home.menu = false;
-            s.flow.copied = false;
-        })
-        .child(list)
-}
-
-fn address(account: &Account) -> String {
+pub fn address(account: &Account) -> String {
     #[cfg(feature = "prealpha")]
     return format!(
         "https://{}:{}",
@@ -1206,6 +1125,21 @@ mod tests {
         let list = home.entries(&Flow::default());
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].kind, Kind::Found { online: true });
+    }
+
+    #[test]
+    fn stream_limits_belong_to_one_computer() {
+        let mut home = Home::default();
+        let mut mine = home.choices_for("office");
+        mine.picture.fps = Some(30);
+        mine.display = Some("2".into());
+        mine.log = true;
+        mine.scroll_speed = 150;
+        home.keep(Some("office"), mine);
+        assert_eq!(home.choices_for("office").picture.fps, Some(30));
+        let other = home.choices_for("studio");
+        assert_eq!((other.picture.fps, other.scroll_speed), (None, 150));
+        assert!(other.display.is_none() && !other.log);
     }
 
     #[test]

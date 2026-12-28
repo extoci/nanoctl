@@ -11,8 +11,10 @@ use rune::{
     },
 };
 use std::{
+    collections::VecDeque,
     mem::ManuallyDrop,
     sync::{Arc, Mutex, OnceLock, mpsc},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -23,9 +25,12 @@ use windows::{
             Dxgi::{Common::DXGI_FORMAT_NV12, CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4},
         },
         Media::MediaFoundation::*,
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree,
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree,
+            },
+            Variant::VARIANT,
         },
     },
     core::Interface,
@@ -36,11 +41,12 @@ const BACKLOG: usize = 8;
 /// Give up on the graphics card after this many failures without a single picture.
 const HARDWARE_ATTEMPTS: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Codec {
-    H264,
-    Hevc,
-}
+/// A decoder that keeps this many pictures in a row to itself is told where each one ends.
+const HELD_TOO_LONG: u32 = 8;
+/// The time between two pictures as far as the decoder knows, in its units of 100 ns.
+const STEP: i64 = 10_000;
+
+pub use crate::low_delay::Codec;
 
 impl Codec {
     pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
@@ -72,6 +78,41 @@ impl Codec {
     }
 }
 
+/// How long one picture took from arriving to being ready.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub seq: u32,
+    pub bytes: usize,
+    pub key: bool,
+    pub arrived: Instant,
+    pub decoded: Instant,
+    /// Newer pictures the decoder had already taken when it let go of this one.
+    pub held: u32,
+    pub hardware: bool,
+}
+
+/// A compressed picture on its way to the decoder.
+struct Packet {
+    au: Vec<u8>,
+    seq: u32,
+    key: bool,
+    arrived: Instant,
+}
+
+impl Packet {
+    fn done(&self, held: u32, hardware: bool) -> Timing {
+        Timing {
+            seq: self.seq,
+            bytes: self.au.len(),
+            key: self.key,
+            arrived: self.arrived,
+            decoded: Instant::now(),
+            held,
+            hardware,
+        }
+    }
+}
+
 pub enum Picture {
     Shared(SharedTexture),
     Bytes(ByteFrame),
@@ -79,11 +120,11 @@ pub enum Picture {
 
 /// One picture on its way to the window. The first `take` gets it.
 #[derive(Clone)]
-pub struct SendFrame(Arc<Mutex<Option<Picture>>>);
+pub struct SendFrame(Arc<Mutex<Option<Picture>>>, pub Timing);
 
 impl SendFrame {
-    fn new(picture: Picture) -> Self {
-        Self(Arc::new(Mutex::new(Some(picture))))
+    fn new(picture: Picture, timing: Timing) -> Self {
+        Self(Arc::new(Mutex::new(Some(picture))), timing)
     }
     pub fn take(&self) -> Option<Picture> {
         self.0.lock().unwrap().take()
@@ -92,14 +133,14 @@ impl SendFrame {
 
 pub struct Decoder {
     codec: Codec,
-    queue: mpsc::SyncSender<Vec<u8>>,
+    queue: mpsc::SyncSender<Packet>,
     /// After a dropped frame, later ones refer to a picture we never decoded.
     needs_key: bool,
 }
 
 impl Decoder {
     pub fn new(codec: Codec, out: mpsc::Sender<Result<SendFrame, String>>) -> Self {
-        let (queue, packets) = mpsc::sync_channel::<Vec<u8>>(BACKLOG);
+        let (queue, packets) = mpsc::sync_channel::<Packet>(BACKLOG);
         std::thread::Builder::new()
             .name("video-decode".into())
             .spawn(move || work(codec, packets, out))
@@ -111,11 +152,17 @@ impl Decoder {
         }
     }
 
-    pub fn decode(&mut self, au: &[u8], key: bool, _seq: u32) -> Result<()> {
+    pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
         if self.needs_key && !key && !starts_fresh(self.codec, au) {
             return Ok(());
         }
-        match self.queue.try_send(au.to_vec()) {
+        let packet = Packet {
+            au: crate::low_delay::rewrite(self.codec, au).unwrap_or_else(|| au.to_vec()),
+            seq,
+            key,
+            arrived: Instant::now(),
+        };
+        match self.queue.try_send(packet) {
             Ok(()) => {
                 self.needs_key = false;
                 Ok(())
@@ -142,7 +189,7 @@ fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
 
 fn work(
     codec: Codec,
-    packets: mpsc::Receiver<Vec<u8>>,
+    packets: mpsc::Receiver<Packet>,
     out: mpsc::Sender<Result<SendFrame, String>>,
 ) {
     let mut hardware = match Hardware::new(codec) {
@@ -156,17 +203,18 @@ fn work(
     let mut software = None;
     let mut proven = false;
     let mut failures = 0;
-    while let Ok(au) = packets.recv() {
+    while let Ok(packet) = packets.recv() {
         let result = if let Some(decoder) = &mut hardware {
-            decoder.decode(&au)
+            decoder.decode(packet)
         } else {
-            decode_software(&mut software, &au)
+            decode_software(&mut software, &packet.au)
+                .map(|picture| picture.map(|picture| (picture, packet.done(0, false))))
         };
         match result {
-            Ok(Some(picture)) => {
+            Ok(Some((picture, timing))) => {
                 proven = true;
                 failures = 0;
-                if out.send(Ok(SendFrame::new(picture))).is_err() {
+                if out.send(Ok(SendFrame::new(picture, timing))).is_err() {
                     return;
                 }
             }
@@ -237,7 +285,14 @@ struct Hardware {
     crop: Option<[u32; 4]>,
     color: ColorInfo,
     full_range: bool,
+    /// One step per picture, which is also how a finished one is matched to its packet.
     clock: i64,
+    waiting: VecDeque<(i64, Timing)>,
+    /// Pictures in a row that came out late.
+    late: u32,
+    /// Mark the end of every picture, so the decoder need not wait for the next one to see it.
+    mark_end: bool,
+    codec: Codec,
     _manager: IMFDXGIDeviceManager,
 }
 
@@ -274,6 +329,14 @@ impl Hardware {
             }
             // Show each picture as soon as it is ready instead of holding some back.
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            if let Ok(options) = transform.cast::<ICodecAPI>() {
+                // The type of the value is only documented for the encoder, so try both.
+                let _ = options
+                    .SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
+                    .or_else(|_| {
+                        options.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32))
+                    });
+            }
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -299,6 +362,10 @@ impl Hardware {
                 color: ColorInfo::default(),
                 full_range: false,
                 clock: 0,
+                waiting: VecDeque::new(),
+                late: 0,
+                mark_end: false,
+                codec,
                 _manager: manager,
             };
             this.pick_output()?;
@@ -353,7 +420,15 @@ impl Hardware {
         }
     }
 
-    fn decode(&mut self, au: &[u8]) -> Result<Option<Picture>> {
+    fn decode(&mut self, mut packet: Packet) -> Result<Option<(Picture, Timing)>> {
+        if self.mark_end {
+            // An access unit delimiter belongs to the next picture, so it completes this one.
+            packet.au.extend_from_slice(match self.codec {
+                Codec::H264 => &[0, 0, 0, 1, 0x09, 0xf0],
+                Codec::Hevc => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
+            });
+        }
+        let au = packet.au.as_slice();
         unsafe {
             let buffer = MFCreateMemoryBuffer(au.len() as u32)?;
             let mut target = std::ptr::null_mut();
@@ -364,9 +439,13 @@ impl Hardware {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             // The decoder only needs increasing times. Pictures are shown on arrival.
-            self.clock += 10_000;
+            self.clock += STEP;
             sample.SetSampleTime(self.clock)?;
-            sample.SetSampleDuration(10_000)?;
+            sample.SetSampleDuration(STEP)?;
+            if self.waiting.len() == 64 {
+                self.waiting.pop_front();
+            }
+            self.waiting.push_back((self.clock, packet.done(0, true)));
             let mut latest = None;
             if let Err(error) = self.transform.ProcessInput(0, &sample, 0) {
                 if error.code() != MF_E_NOTACCEPTING {
@@ -380,7 +459,7 @@ impl Hardware {
     }
 
     /// Take every finished picture and keep the newest.
-    unsafe fn drain(&mut self) -> Result<Option<Picture>> {
+    unsafe fn drain(&mut self) -> Result<Option<(Picture, Timing)>> {
         let mut latest = None;
         loop {
             let mut output = [MFT_OUTPUT_DATA_BUFFER::default()];
@@ -400,7 +479,24 @@ impl Hardware {
                 Err(e) => return Err(e.into()),
             }
         }
-        latest.map(|sample| self.share(&sample)).transpose()
+        let Some(sample) = latest else {
+            return Ok(None);
+        };
+        let at = unsafe { sample.GetSampleTime() }.unwrap_or(self.clock);
+        // Keep the last one, in case the decoder makes up its own times.
+        while self.waiting.len() > 1 && self.waiting[0].0 < at {
+            self.waiting.pop_front();
+        }
+        let picture = self.share(&sample)?;
+        let mut timing = match self.waiting.front() {
+            Some((_, timing)) => *timing,
+            None => return Err(anyhow!("The decoder returned an unknown picture")),
+        };
+        timing.decoded = Instant::now();
+        timing.held = ((self.clock - at) / STEP).max(0) as u32;
+        self.late = if timing.held > 0 { self.late + 1 } else { 0 };
+        self.mark_end |= self.late >= HELD_TOO_LONG;
+        Ok(Some((picture, timing)))
     }
 
     fn share(&mut self, sample: &IMFSample) -> Result<Picture> {
@@ -433,6 +529,7 @@ impl Hardware {
     }
 
     fn flush(&mut self) {
+        self.waiting.clear();
         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
     }
 }
