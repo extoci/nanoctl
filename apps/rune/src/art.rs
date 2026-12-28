@@ -590,7 +590,7 @@ pub fn symbols(w: f32, h: f32, f: &Flow, morph: &Morph) -> El {
     if f.pad() > 0. {
         root = root.child(morph.draw(x, y, f).key("controller"));
     } else if merge > 0. {
-        let bump = if matches!(f.page, Page::Locked | Page::Enabled) {
+        let bump = if matches!(f.page, Page::Verified | Page::Locked | Page::Enabled) {
             1. + 0.07 * (unit(f.age() / 0.42) * PI).sin()
         } else {
             1.

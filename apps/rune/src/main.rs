@@ -53,6 +53,9 @@ use rune::{AppSpec, Color, Cx, El, TextStyle, Tx, col, el, row, text};
 mod finish;
 mod flow;
 mod panel;
+#[path = "../../../crates/nanoctl-agent/src/setup_protocol.rs"]
+mod protocol;
+mod setup;
 use flow::{Flow, Page};
 
 #[derive(Default)]
@@ -61,6 +64,7 @@ struct State {
     stream: Option<stream::Stream>,
     #[cfg(target_os = "macos")]
     wake: Option<rune::Waker>,
+    check: Option<setup::Check>,
     morph: art::Morph,
     flow: Flow,
 }
@@ -79,7 +83,13 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(stream) = &mut s.stream {
         return stream.poll();
     }
-    let moving = s.flow.tick(now as f32);
+    let mut moving = s.flow.tick(now as f32);
+    if let Some(check) = &s.check {
+        if check.poll(&mut s.flow) {
+            s.check = None;
+        }
+        moving = true;
+    }
     if moving {
         tx.instant();
         tx.wake_after(std::time::Duration::ZERO);
@@ -134,7 +144,10 @@ fn main() {
         ],
         families: ("Geist", "Geist Mono"),
         scenes: &[
+            ("live", |s| s.flow.preview = flow::Preview::Live),
+            ("preview", |s| s.flow.preview = flow::Preview::Setup),
             ("startup", |s| {
+                s.flow.preview = flow::Preview::Setup;
                 s.flow.zoom_start = -3.;
                 s.flow.lock_start = Some(-3.);
                 s.flow.closed = Some(-2.);
@@ -145,12 +158,26 @@ fn main() {
             ("existing", |s| s.flow.preview = flow::Preview::ExistingHost),
             ("install", |s| s.flow.preview = flow::Preview::Missing),
             ("signed-out", |s| s.flow.preview = flow::Preview::SignedOut),
-            ("setup", |s| s.activate("Set up this computer")),
+            ("setup", |s| {
+                s.flow.preview = flow::Preview::Setup;
+                s.activate("Set up this computer");
+            }),
             ("instant", |s| preview_check(s, 0.)),
             ("midway", |s| preview_check(s, 0.85)),
             ("slow", |s| preview_check(s, 4.)),
             ("connect", |s| s.activate("Connect to my computer")),
         ],
-        ..AppSpec::new("nanoctl", (710., 528.), State::default, view)
+        ..AppSpec::new(
+            "nanoctl",
+            (710., 528.),
+            || {
+                let mut s = State::default();
+                if !rune::is_headless() {
+                    s.flow.preview = flow::Preview::Live;
+                }
+                s
+            },
+            view,
+        )
     });
 }

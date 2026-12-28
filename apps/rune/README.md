@@ -1,12 +1,33 @@
 # nanoctl desktop experiment
 
-Run `cargo run --release` from this directory. Rustup uses the local toolchain file.
-This is a separate Rust executable. It does not change your nanoctl settings.
+## Run host setup
 
-**Set up this computer** plays the Windows setup preview. The account,
-HTTPS, controller driver and startup switch are simulated. No driver is
-installed. Continue at startup plays the sunrise and opens the computer list. Replay returns
-to the welcome screen. Use the back arrow to reverse the zoom at any step.
+Build the matching host and start Rune from this directory.
+
+```sh
+cargo build --locked --manifest-path ../../crates/nanoctl-agent/Cargo.toml
+cargo run --locked
+```
+
+**Set up this computer** reads the local Tailscale account through the host.
+If necessary, install Tailscale or sign in there, then select **Check again**.
+The host checks HTTPS for this device. **Get certificate** authorizes the host
+to reuse or request a certificate for the displayed name. Issuance can publish
+that DNS name. The host checks both the account and name again before issuance.
+
+Live setup currently stops after certificate verification. It does not install
+the controller driver, change startup settings or start remote access.
+
+Rune looks for the host beside its executable, then in the checkout’s debug
+output for debug builds, then in the normal install location. Set
+`NANOCTL_RUNE_AGENT` to an absolute path to override this search.
+
+## Preview the complete design
+
+Run `cargo run -- --scene preview` to simulate Windows setup through the
+sunrise and computer list. Replay returns to Welcome. Headless runs default
+to this preview. Headless `--scene live` permits account and HTTPS checks
+only. It cannot issue a certificate.
 
 **Connect to my computer** plays the laptop zoom. Continue with the sample
 account to test the empty Tailnet screen and retry animation.
@@ -23,7 +44,7 @@ The account shown in the preview is sample data. The live connection uses
 your current Tailscale identity and the address above. This can take over an
 existing session. **Disconnect** ends it. The preview uses the desktop app's
 session and VideoToolbox decoder. It has no keyboard or mouse forwarding.
-Windows supports the animation preview only.
+Live streaming requires macOS.
 
 ## Compare latency on a Mac
 

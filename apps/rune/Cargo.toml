@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.49", features = ["rt", "process", "time", "io-util"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "f2825b95eecbb05acb5a167ea7f88352b65151f1" }
 
 [profile.dev]
@@ -20,8 +23,6 @@ directories = "6.0"
 futures-util = "=0.3.32"
 libc = "0.2"
 opus = "0.4"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.157"
 tokio = { version = "1.49", features = [
   "macros",
   "rt-multi-thread",
