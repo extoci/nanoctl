@@ -71,15 +71,14 @@ command, to request another build.
 
 The `PR builds` workflow produces these artifacts for that commit:
 
-- The Windows x64 release EXE and its SHA-256 checksum.
-- The macOS arm64 release binary and its SHA-256 checksum.
+- The Windows x64 app and its SHA-256 checksum.
+- The macOS arm64 app ZIP and its SHA-256 checksum.
 - The iOS simulator app ZIP.
 - An unsigned iOS device archive ZIP. Sign it with your Apple team before
   installing it on an iPhone. The workflow needs no signing credentials.
 
 Download them from the workflow run's summary or Artifacts section. Artifacts
-expire after seven days. They include the source commit; desktop and iOS
-packages also include checksums. These builds do not create a release or install
+expire after seven days. They include the source commit and checksums. These builds do not create a release or install
 anything. Normal PR checks do not run these full app builds.
 
 The comment handler only reads workflow code from the default branch and can

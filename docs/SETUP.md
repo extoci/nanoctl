@@ -1,40 +1,39 @@
 # Setup
 
-1. [Install Tailscale](https://tailscale.com/download) on the host and client
-   device, sign into the same tailnet, and enable **DNS → HTTPS Certificates**
-   in the Tailscale admin console.
-2. Install the host agent under your interactive desktop user account (on
-   Windows, open PowerShell as Administrator so Windows Task Scheduler allows
-   registering the sign-in task; on macOS, run as your normal user without
-   `sudo`).
-3. Run `nanoctl url` and enter the printed HTTPS MagicDNS address in the native
-   iPhone or Desktop (Preview) client.
+1. [Install Tailscale](https://tailscale.com/download) on your devices, sign them
+   into the same tailnet, and enable **DNS → HTTPS Certificates** in the Tailscale
+   admin console.
+2. Install nanoctl on your computers. The same app shares a computer and plays the
+   others.
+3. Open it and choose **Set up this computer**. Your other computers then list it.
+   On an iPhone, enter the address from settings or `nanoctl url`.
 
 No nanoctl account, enrollment token, or keyring unlock is needed. Installers
 warn and continue if Tailscale is not running yet; the agent waits for
 Tailscale and starts serving as soon as it comes up.
 
-## Host installation
+## Computers
 
 ### Windows (x64)
 
-Run in **PowerShell as Administrator** (under your desktop user account):
+Download `nanoctl-windows-x64.exe` from [Releases](https://github.com/extoci/nanoctl/releases/latest)
+and open it. Windows asks for permission once. The same download updates an
+existing install. SmartScreen may warn because the file is not signed.
+
+Or run this in **PowerShell as Administrator**, under your own account:
 
 ```powershell
 irm https://extoci.lol/nanoctl/install.ps1 | iex
 ```
 
-Or download `nanoctl-windows-x64.exe` from
-[Releases](https://github.com/extoci/nanoctl/releases/latest) and right-click →
-**Run as administrator** for a one-prompt guided install.
-
 What it does:
 
-- Verifies the SHA-256 checksum and installs to `%ProgramFiles%\nanoctl`.
+- Installs the app and the host to `%ProgramFiles%\nanoctl`. The script checks the
+  SHA-256 checksum first.
   Upgrades move older installs out of `%LOCALAPPDATA%\nanoctl` and keep your
   settings. Logs stay there.
-- Adds `%ProgramFiles%\nanoctl` to your user `PATH` and registers nanoctl in
-  Windows Installed Apps.
+- Adds nanoctl to Start and Windows Installed Apps, and `%ProgramFiles%\nanoctl` to
+  your user `PATH`. `nanoctl open` opens the app from a terminal.
 - Registers a hidden per-user Scheduled Task (`nanoctl Agent`) with sign-in
   startup **on** and background auto-update **on** by default, and starts the
   agent immediately.
@@ -62,11 +61,13 @@ curl -fsSL https://extoci.lol/nanoctl/install | sh
 
 What it does:
 
-- Verifies the SHA-256 checksum and installs `~/.local/bin/nanoctl` (adding
-  `~/.local/bin` to your shell profile if needed).
+- Verifies the SHA-256 checksum and puts `Nanoctl.app` in `/Applications`, or in
+  `~/Applications` if you can't change that folder.
+- Links `~/.local/bin/nanoctl` to the host inside the app (adding `~/.local/bin` to
+  your shell profile if needed).
 - Installs and starts the per-user LaunchAgent
   (`~/Library/LaunchAgents/dev.nanoctl.agent.plist`), rolling back to the
-  previous binary if startup fails.
+  previous app if startup fails.
 - Allow **Screen Recording** and **Accessibility** for `nanoctl` in **System
   Settings → Privacy & Security** so capture and input work.
 
@@ -80,14 +81,12 @@ A foreground `nanoctl run` prints short status lines (viewer URL, connections,
 and errors). Use `nanoctl run --verbose` (or `RUST_LOG=...`) for detailed
 console diagnostics, or `nanoctl run --log-file <path>` to write to a file.
 
-## Client setup
-
-### iPhone (iOS 17+)
+## iPhone (iOS 17+)
 
 - **Build with Xcode:** On a Mac with Xcode 26+, run `brew install xcodegen`
   and `cd apps/ios && xcodegen generate`, open `Nanoctl.xcodeproj`, select your
   Apple signing team (and a unique bundle ID if needed), and run on your iPhone.
-- **Sideload `.ipa`:** Download `Nanoctl-ios-unsigned.ipa` from
+- **Sideload `.ipa`:** Download `nanoctl-ios.ipa` from
   [Releases](https://github.com/extoci/nanoctl/releases/latest) and sign/install
   it with AltStore, SideStore, Sideloadly, or your own signing tool.
 
@@ -95,16 +94,6 @@ Connect Tailscale on the iPhone to the same tailnet and enter the host's full
 HTTPS MagicDNS address (`https://<host>.<tailnet>.ts.net:7337`). Do not
 substitute the Tailscale IP: the TLS certificate is issued for the MagicDNS
 name. See [iPhone instructions](../apps/ios/README.md).
-
-### Desktop (Preview)
-
-- **macOS (Apple Silicon):** Download `nanoctl-desktop-macos-arm64.zip` from
-  [Releases](https://github.com/extoci/nanoctl/releases/latest), unzip, and
-  copy `Nanoctl.app` to `/Applications`. Because the bundle is ad-hoc signed,
-  clear quarantine on first launch if macOS blocks it:
-  `xattr -dr com.apple.quarantine /Applications/Nanoctl.app`.
-- **Windows (x64):** Download and launch `nanoctl-desktop-windows-x64.exe` from
-  [Releases](https://github.com/extoci/nanoctl/releases/latest).
 
 ## HTTPS
 
@@ -163,7 +152,8 @@ through a public reverse proxy or Tailscale Funnel.
 
 ## Updating and uninstalling
 
-- **Update:** Run `nanoctl update` as the desktop user (`nanoctl update --check`
+- **Update:** Select **Update** in the app when it appears, or run `nanoctl update`
+  as the desktop user (`nanoctl update --check`
   to check without installing, or `nanoctl update --version X.Y.Z` for a
   specific release). Updates preserve configuration, verify SHA-256 checksums,
   and roll back if the new binary fails startup health checks.

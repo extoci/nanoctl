@@ -11,7 +11,7 @@ Program Files.
 ## Windows (x64)
 
 Targets Windows 10 1903+ and Windows 11. The installer places `nanoctl.exe`
-under `%ProgramFiles%\nanoctl`, adds it to user `PATH`, registers Installed
+and the app window under `%ProgramFiles%\nanoctl`, adds them to user `PATH`, registers Installed
 Apps uninstall metadata, and creates a hidden interactive-user Scheduled Task
 (`nanoctl Agent`). The task runs with administrator rights, so clicks and
 typing also work in administrator windows. If you start `nanoctl run`
@@ -29,7 +29,7 @@ remote control of sign-in screens and of UAC prompts on the secure desktop.
 
 Targets macOS 14+ on Apple Silicon. A per-user LaunchAgent keeps capture and
 input inside the logged-in GUI session. Grant **Screen Recording** and
-**Accessibility** to `~/.local/bin/nanoctl` in **System Settings → Privacy &
+**Accessibility** to nanoctl in **System Settings → Privacy &
 Security**; macOS does not allow installers to grant these silently. The
 Tailscale CLI is discovered automatically at
 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
@@ -79,6 +79,6 @@ display refresh rate up to 240 Hz.
 
 ## Native clients and HTTPS
 
-Native clients (iOS 17+ and Desktop Preview) require valid HTTPS certificates
+Native clients (iOS 17+, Mac and Windows) require valid HTTPS certificates
 issued via `tailscale cert` for the host's MagicDNS hostname. See
 [Setup](SETUP.md), [Security](SECURITY.md), and [Testing](TESTING.md).

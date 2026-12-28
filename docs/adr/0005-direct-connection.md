@@ -37,4 +37,4 @@ They keep the session on Tailscale until that path works and is faster.
 - Tailscale ACLs for `udp:*` do not apply to this path. Access still requires
   an authorized WebSocket session, and ends with it.
 - Networks that pick random ports still use the relay. IPv6 is not tried yet.
-- The desktop viewer does not use this path.
+- The Mac and Windows app does not use this path.
