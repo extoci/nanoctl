@@ -28,6 +28,14 @@ the host running. To update, close the old window and run the new download.
 A host change interrupts pre-alpha connections. Setup and the startup choice
 survive. **Setup** returns to the welcome screen without stopping the host.
 
+The background host owns the Windows tray icon. Click it to open nanoctl.
+Right-click to disconnect the current viewer or stop hosting. Stopping the
+host leaves the sign-in preference unchanged. Reopen nanoctl to start it again.
+
+When a viewer connects, the host shows its Tailscale device name and whether
+it can control the PC. Hover over the notification to keep it open. Disconnect
+ends only that session. Resuming the same session does not repeat the notice.
+
 **Reset setup** stops the test host and removes its startup entry and local
 data. To also remove the application and shortcut, close the window and select
 **nanoctl Pre-alpha** in **Settings > Apps > Installed apps**, then **Uninstall**.
