@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
+const CALLBACK: u32 = WM_APP + 5;
 const ICON: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
 const CHANGE: u32 = WM_APP + 4;
@@ -129,7 +130,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             PostMessageW(hwnd, RESTORE, 0, 0);
             return 0;
         }
-        if msg == ICON {
+        if msg == CALLBACK {
             PostMessageW(hwnd, ICON, w, l);
             return 0;
         }
@@ -148,6 +149,16 @@ fn app() -> PathBuf {
 }
 
 fn open() {
+    unsafe {
+        let window = FindWindowW(wide("RuneWindow").as_ptr(), wide("nanoctl").as_ptr());
+        if !window.is_null() {
+            if IsIconic(window) != 0 {
+                ShowWindowAsync(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window);
+            return;
+        }
+    }
     if let Err(error) = Command::new(app()).spawn() {
         tracing::warn!(%error, "Could not open nanoctl");
     }
@@ -243,7 +254,7 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: ICON,
+            uCallbackMessage: CALLBACK,
             ..Default::default()
         };
         ExtractIconExW(path.as_ptr(), 0, null_mut(), &mut icon.hIcon, 1);
@@ -309,7 +320,7 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                 RESTORE => {
                     Shell_NotifyIconW(NIM_ADD, &icon);
                 }
-                ICON => match msg.lParam as u32 {
+                CALLBACK | ICON => match msg.lParam as u32 {
                     WM_LBUTTONUP => open(),
                     WM_RBUTTONUP => menu(hwnd, current.as_ref()),
                     _ => {}
