@@ -281,6 +281,32 @@ fn parse_leaf_cert(der: &[u8]) -> Result<ParsedLeafCert> {
     })
 }
 
+// Reading the public leaf must never change ACLs or open the other install's key.
+#[cfg(any(feature = "prealpha", test))]
+fn public_leaf(root: &Path, dns: &str) -> Result<ParsedLeafCert> {
+    let (cert, _) = cert_paths(root, dns)?;
+    let leaf = CertificateDer::from_pem_file(cert)?;
+    let parsed = parse_leaf_cert(leaf.as_ref())?;
+    if parsed.not_before > now() || !parsed.dns_names.iter().any(|name| name == dns) {
+        bail!("certificate does not match this computer");
+    }
+    Ok(parsed)
+}
+
+#[cfg(feature = "prealpha")]
+pub fn previously_certified(dns: &str) -> bool {
+    // A private pre-alpha cache exists only after consent. It can be renewed
+    // even after expiry. Only accept a current leaf from the published app.
+    if directory().is_ok_and(|root| public_leaf(&root, dns).is_ok()) {
+        return true;
+    }
+    AgentConfig::published_path().is_ok_and(|path| {
+        path.parent().is_some_and(|dir| {
+            public_leaf(&dir.join("tls"), dns).is_ok_and(|leaf| leaf.not_after > now())
+        })
+    })
+}
+
 fn load(cert: &Path, key: &Path, dns: &str) -> Result<(Arc<ServerConfig>, i64)> {
     private(cert, false)?;
     private(key, false)?;
@@ -397,6 +423,11 @@ mod tests {
         assert!(load(&cert, &key, dns).is_err());
         let issued = rcgen::generate_simple_self_signed(vec![dns.into()]).unwrap();
         fs::write(&cert, issued.cert.pem()).unwrap();
+        assert!(public_leaf(root.path(), dns).unwrap().not_after > now());
+        assert!(!key.exists());
+        let other = "other.tail123.ts.net";
+        fs::copy(&cert, cert_paths(root.path(), other).unwrap().0).unwrap();
+        assert!(public_leaf(root.path(), other).is_err());
         fs::write(&key, issued.key_pair.serialize_pem()).unwrap();
         let (_, expiry) = load(&cert, &key, dns).unwrap();
         assert!(!needs_renewal(Some(expiry), now()));

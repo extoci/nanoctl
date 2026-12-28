@@ -154,6 +154,11 @@ fn preview_check(s: &mut State, delay: f32) {
 }
 
 fn main() {
+    #[cfg(all(feature = "prealpha", windows))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--remove-host")) {
+        let removed = prealpha::manage(Page::Removing, None, false).is_ok();
+        std::process::exit(i32::from(!removed));
+    }
     rune::run(AppSpec {
         #[cfg(target_os = "macos")]
         setup: Some(|s: &mut State, wake| s.wake = Some(wake)),

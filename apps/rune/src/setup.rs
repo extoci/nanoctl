@@ -46,7 +46,7 @@ fn binary() -> Option<PathBuf> {
     return Some(std::env::home_dir()?.join(".local/bin").join(name));
 }
 
-async fn query(page: Page, consent: Option<Identity>) -> Option<Status> {
+async fn query(page: Page, identity: Option<Identity>) -> Option<Status> {
     let mut cmd = Command::new(binary()?);
     cmd.arg(if page == Finding {
         "find"
@@ -58,11 +58,16 @@ async fn query(page: Page, consent: Option<Identity>) -> Option<Status> {
     .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if consent.is_some() {
-        cmd.arg("--certificate").stdin(Stdio::piped());
+    if identity.is_some() {
+        cmd.arg(if page == Checking {
+            "--check-certificate"
+        } else {
+            "--certificate"
+        })
+        .stdin(Stdio::piped());
     }
     let mut child = cmd.spawn().ok()?;
-    if let Some(identity) = consent {
+    if let Some(identity) = identity {
         child
             .stdin
             .take()?
@@ -83,24 +88,24 @@ pub struct Check {
 }
 
 impl Check {
-    pub fn start(page: Page, consent: Option<Identity>, _startup: bool) -> Self {
+    pub fn start(page: Page, identity: Option<Identity>, _startup: bool) -> Self {
         let (send, reply) = mpsc::channel();
         std::thread::spawn(move || {
             #[cfg(feature = "prealpha")]
             if matches!(page, Starting | Removing | Adding) {
                 let status =
-                    crate::prealpha::manage(page, consent, _startup).unwrap_or(Status::Failed);
+                    crate::prealpha::manage(page, identity, _startup).unwrap_or(Status::Failed);
                 let _ = send.send((Some(status), false));
                 return;
             }
-            let seconds = if consent.is_some() { 80 } else { 15 };
+            let seconds = if identity.is_some() { 80 } else { 15 };
             let status = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .ok()
                 .and_then(|rt| {
                     rt.block_on(async {
-                        tokio::time::timeout(Duration::from_secs(seconds), query(page, consent))
+                        tokio::time::timeout(Duration::from_secs(seconds), query(page, identity))
                             .await
                             .ok()
                             .flatten()
@@ -136,7 +141,7 @@ impl Check {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => (None, false),
         };
-        if self.page == Certificate {
+        if matches!(self.page, Checking | Certificate) {
             f.driver_present = driver;
         }
         let page = resolve(f, status);
@@ -221,6 +226,22 @@ mod tests {
         f.tick(1.71);
         assert!(check.poll(&mut f));
         assert_eq!(f.page, Confirm);
+        #[cfg(feature = "prealpha")]
+        {
+            let mut cached = f.clone();
+            cached.go(Checking);
+            let (send, reply) = mpsc::channel();
+            let check = Check {
+                page: Checking,
+                reply,
+            };
+            send.send((Some(Status::Connected(id.clone(), Tls::Ready)), true))
+                .unwrap();
+            cached.tick(3.5);
+            assert!(check.poll(&mut cached));
+            assert_eq!(cached.page, Locked);
+            assert!(cached.closed.is_some() && cached.driver_present);
+        }
         f.go(Certificate);
         f.tick(30.);
         assert_eq!(f.page, Certificate);

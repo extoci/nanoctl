@@ -53,3 +53,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 core-foundation = "=0.10.0"
 core-video = "=0.4.3"
+
+[build-dependencies]
+embed-resource = "3"

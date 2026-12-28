@@ -172,9 +172,9 @@ fn copy(
             "",
             "Retry",
         ),
-        Removing => ("Removing pre-alpha", "Stopping the test host.", "", ""),
+        Removing => ("Resetting setup", "Stopping the test host.", "", ""),
         RemoveError => (
-            "Couldn’t remove it",
+            "Couldn’t reset setup",
             "Close any other pre-alpha windows and retry.",
             "",
             "Retry",
