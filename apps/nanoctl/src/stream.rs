@@ -175,10 +175,11 @@ pub fn pads() -> Vec<Pad> {
     }]
 }
 
-/// How long pictures spend on this computer, from the network to the screen.
+/// Time from decoder input to the render completion callback, excluding display scanout.
 #[derive(Default)]
 struct Here {
     pushed: Mutex<VecDeque<(u64, u32, Instant, Instant)>>,
+    committed: AtomicU64,
     drawn: AtomicU64,
     /// Sum and count since the last look, in microseconds.
     sum: Mutex<(u64, u64)>,
@@ -204,24 +205,34 @@ impl Here {
             return;
         };
         let Some(done) = timing.completed_at else {
+            if self.committed.fetch_max(id, Ordering::Relaxed) >= id {
+                return;
+            }
             recorder::note("video.render_commit", || {
                 json!({"frame_id": seq, "mailbox_latency_us":
                     us(timing.submitted_at.saturating_duration_since(pushed))})
             });
             return;
         };
-        // The same picture is drawn again whenever something else on screen changes.
-        if self.drawn.swap(id, Ordering::Relaxed) == id {
+        let total = us(done.saturating_duration_since(arrived));
+        if !self.record_draw(id, total) {
             return;
         }
-        let total = us(done.saturating_duration_since(arrived));
-        let mut sum = self.sum.lock().unwrap();
-        *sum = (sum.0 + total, sum.1 + 1);
-        drop(sum);
         recorder::note("video.render_complete", || {
             json!({"frame_id": seq, "arrival_to_drawn_us": total,
                 "present_latency_us": us(done.saturating_duration_since(timing.submitted_at))})
         });
+    }
+
+    // Window redraws can present the same picture again, even after a newer
+    // picture has completed. Only count the first completion of each new frame.
+    fn record_draw(&self, id: u64, total_us: u64) -> bool {
+        if self.drawn.fetch_max(id, Ordering::Relaxed) >= id {
+            return false;
+        }
+        let mut sum = self.sum.lock().unwrap();
+        *sum = (sum.0 + total_us, sum.1 + 1);
+        true
     }
 
     fn take_ms(&self) -> Option<u64> {
@@ -523,9 +534,22 @@ async fn run(
                                 .as_micros() as u64})
                     });
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(timing) = frame.1 {
+                    here.push(id, timing.seq, timing.arrived);
+                    recorder::note("video.decode_complete", || {
+                        json!({"frame_id": timing.seq, "bytes": timing.bytes,
+                            "keyframe": timing.key, "decode_us": timing.decoded
+                                .saturating_duration_since(timing.arrived).as_micros() as u64})
+                    });
+                }
                 match push(&surface, &frame, id) {
                     Ok(Some((w, h))) => {
-                        size.store(u64::from(w) << 32 | u64::from(h), Ordering::Relaxed);
+                        let next = u64::from(w) << 32 | u64::from(h);
+                        if size.load(Ordering::Relaxed) != next {
+                            size.store(next, Ordering::Relaxed);
+                            recorder::note("video.resolution", || json!({"width": w, "height": h}));
+                        }
                     }
                     Ok(None) => continue,
                     Err(error) => {
@@ -602,15 +626,16 @@ async fn run(
             Event::EncoderNotice(notice) => out.send(Update::EncoderNotice(notice)),
             Event::Stats(stats) => {
                 let here = here.take_ms();
+                let dimensions = size.load(Ordering::Relaxed);
                 recorder::note("stream.stats", || {
-                    json!({"fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here,
+                    json!({"width": dimensions >> 32, "height": dimensions as u32,
+                        "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here,
                         "loss_percent": stats.packet_loss_percent, "codec": stats.codec})
                 });
                 if let Some(rtt) = stats.rtt_ms {
                     recorder::note("udp.rtt_sample", || json!({"rtt_ms": rtt}));
                 }
                 let ms = |ms: Option<u64>| ms.map_or("–".into(), |ms| format!("{ms} ms"));
-                let dimensions = size.load(Ordering::Relaxed);
                 let resolution = if dimensions == 0 {
                     String::new()
                 } else {
@@ -750,6 +775,17 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redraws_and_late_completions_do_not_inflate_draw_time() {
+        let here = Here::default();
+        assert!(here.record_draw(1, 6_000));
+        assert!(here.record_draw(2, 10_000));
+        assert!(!here.record_draw(1, 500_000));
+        assert!(!here.record_draw(2, 600_000));
+        assert_eq!(here.take_ms(), Some(8));
+        assert_eq!(here.take_ms(), None);
+    }
 
     #[tokio::test]
     async fn a_custom_port_can_come_online_during_connection() {

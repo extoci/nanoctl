@@ -57,8 +57,9 @@ Text copied on the other computer only lands here with **Copy to this computer**
 - Under Picture, choose a maximum stream resolution per computer. Max removes
   the viewer limit. Selecting a picture preset also clears the resolution limit.
 - Show stats reports the received size, network round trip (RTT) and packet loss.
-  On Windows, GPU or CPU identifies the decoder. Draw measures time from
-  frame arrival through decoding and rendering on this computer.
+  On Windows, GPU or CPU identifies the decoder. On both platforms, Draw
+  measures the average time from decoder input to render completion. It excludes
+  network travel and display scanout. Log everything records changes in video size.
 
 ## Look at one screen without a host
 
