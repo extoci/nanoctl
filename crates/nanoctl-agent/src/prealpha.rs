@@ -70,6 +70,8 @@ pub async fn run() -> Result<()> {
                 bail!("host busy")
             };
             crate::labs::init()?;
+            #[cfg(windows)]
+            let _tray = crate::tray::start();
             let ready = root().join("listening");
             let _ = std::fs::remove_file(&ready);
             let result = crate::service::run_prealpha(config, control).await;
