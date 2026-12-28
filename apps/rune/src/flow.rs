@@ -9,6 +9,7 @@ const PANEL_SWAP: f32 = 0.23 + 0.7; // Finish the text entrance before fading it
 pub enum Preview {
     #[default]
     Setup,
+    Live,
     Missing,
     SignedOut,
     ExistingHost,
@@ -20,6 +21,7 @@ impl Preview {
     // treats the end of a timer as proof that the operation succeeded.
     fn result(self, page: Page) -> Option<(f32, Page)> {
         Some(match (self, page) {
+            (Self::Live, Checking | Certificate) => return None,
             (Self::ExistingHost, Checking) => (0., Enabled),
             (Self::AlreadyEnabled(delay), Checking) => (delay, Enabled),
             (_, Installing) => (2.8, Fresh),
@@ -38,6 +40,18 @@ impl Preview {
 pub enum Page {
     #[default]
     Welcome,
+    Probe,
+    Download,
+    Login,
+    HostError,
+    NetworkError,
+    Changed,
+    Confirm,
+    Verified,
+    Blocked,
+    CertError,
+    SwitchHelp,
+    DnsHelp,
     Missing,
     Installing,
     Fresh,
@@ -65,7 +79,7 @@ impl Page {
     pub fn busy(self) -> bool {
         matches!(
             self,
-            Installing | Browser | Checking | Enable | Certificate | Adding | Finding
+            Probe | Installing | Browser | Checking | Enable | Certificate | Adding | Finding
         )
     }
     pub fn account(self) -> bool {
@@ -93,6 +107,7 @@ pub struct Flow {
     pub previous: Page,
     pub base: Page,
     pub laptop: bool,
+    pub identity: Option<crate::protocol::Account>,
     pub switched: bool,
     pub startup_off: bool,
     switched_at: f32,
@@ -187,7 +202,7 @@ impl Flow {
         self.changed = at;
         self.done = None;
         match page {
-            Account | Missing | SignedOut if self.previous == Welcome => {
+            Probe | Account | Missing | SignedOut if self.previous == Welcome => {
                 self.zoom_start = at;
                 self.done = (page == Account).then_some(at + 1.75);
             }
@@ -201,8 +216,10 @@ impl Flow {
             Finding | Browser if self.missed_at.is_some() => {
                 self.clear_at.get_or_insert(at + 0.23);
             }
-            Checking => self.lock_start = Some(at),
-            Locked | Enabled => {
+            Checking => {
+                self.lock_start.get_or_insert(at);
+            }
+            Verified | Locked | Enabled => {
                 self.closed = Some(at);
                 self.done = Some(at);
             }
@@ -260,13 +277,13 @@ impl Flow {
     }
     // The operation runs concurrently with its entrance. Slow results incur
     // no extra delay. An early result only waits for unfinished motion.
-    fn reveal_at(&self, completed: f32) -> f32 {
+    pub fn minimum_duration(&self) -> f32 {
         let minimum = match self.page {
             Checking => self.changed + LOCK_MORPH,
             Adding => self.pad_start.unwrap_or(self.changed) + PAD_MORPH,
             _ => self.changed + PANEL_SWAP,
         };
-        completed.max(minimum)
+        minimum - self.changed
     }
 
     pub fn tick(&mut self, now: f32) -> bool {
@@ -286,7 +303,7 @@ impl Flow {
         }
         // A late frame must not push the following transition back by another frame.
         while let Some((delay, next)) = self.preview.result(self.page) {
-            let deadline = self.reveal_at(self.changed + delay);
+            let deadline = self.changed + delay.max(self.minimum_duration());
             if now < deadline {
                 break;
             }
@@ -314,10 +331,41 @@ impl State {
             }
             f.restart();
         }
+        if matches!(f.preview, Preview::Live) && !f.laptop && f.page != Welcome {
+            let next = match (f.page, label) {
+                (_, "Back") => {
+                    f.back();
+                    return;
+                }
+                (Account, "Switch account") => Warn,
+                (Warn, "Switch") => SwitchHelp,
+                (Warn, "Cancel") => Account,
+                (Account, "Continue") => Checking,
+                (Https, "Open Tailscale") => DnsHelp,
+                (Confirm | CertError, "Get certificate") if !rune::is_headless() => Certificate,
+                (_, "Try again" | "Check again") if f.lock_start.is_some() => Checking,
+                (_, "Try again" | "Check again") => Probe,
+                _ => return,
+            };
+            f.go(next);
+            if matches!(next, Probe | Checking | Certificate) {
+                let consent = if next == Certificate {
+                    f.identity.clone()
+                } else {
+                    None
+                };
+                self.check = Some(crate::setup::Check::start(next, consent));
+            }
+            return;
+        }
         match (f.page, label) {
             (Welcome, _) if welcome => {
                 f.laptop = label == "Connect to my computer";
                 f.go(match f.preview {
+                    Preview::Live if !f.laptop => {
+                        self.check = Some(crate::setup::Check::start(Probe, None));
+                        Probe
+                    }
                     Preview::Missing => Missing,
                     Preview::SignedOut => SignedOut,
                     _ => Account,

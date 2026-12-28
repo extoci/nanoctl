@@ -225,6 +225,10 @@ impl CliTailnet {
         Ok(identity)
     }
 
+    pub(crate) async fn local_status(&self) -> Result<Value> {
+        self.command(&["status", "--json", "--peers=false"]).await
+    }
+
     async fn command(&self, args: &[&str]) -> Result<Value> {
         let output = tokio::time::timeout(
             Duration::from_secs(5),

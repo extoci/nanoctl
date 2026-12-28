@@ -222,6 +222,8 @@ mod service_control;
 mod service_manager;
 #[cfg(any(feature = "media", test))]
 mod session_input;
+mod setup;
+mod setup_protocol;
 #[cfg(any(windows, test))]
 mod supervisor;
 mod tailnet;
@@ -347,6 +349,12 @@ enum ServiceCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Internal desktop setup probe. Certificate requests require the confirmed account on stdin.
+    #[command(hide = true)]
+    SetupStatus {
+        #[arg(long)]
+        certificate: bool,
+    },
     /// Measure stream performance.
     #[command(display_order = 11)]
     Bench {
@@ -647,7 +655,7 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
         let layer = tracing_subscriber::fmt::layer()
             .with_ansi(terminal::supports_styling())
             .compact();
-        if matches!(command, Command::Url { .. }) {
+        if matches!(command, Command::Url { .. } | Command::SetupStatus { .. }) {
             registry
                 .with(layer.with_writer(std::io::stderr).with_filter(filter))
                 .init();
@@ -1039,6 +1047,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Paths => {
             println!("config={}", config_path.display());
+        }
+        Command::SetupStatus { certificate } => {
+            let config = AgentConfig::load_or_default(&config_path)?;
+            let consent = if certificate {
+                Some(serde_json::from_reader(std::io::stdin().lock())?)
+            } else {
+                None
+            };
+            let status = setup::check(&config.tailnet, consent).await;
+            println!("{}", serde_json::to_string(&status)?);
         }
         Command::Url { wait } => {
             let config = AgentConfig::load_or_default(&config_path)?;

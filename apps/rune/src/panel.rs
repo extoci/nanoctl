@@ -38,11 +38,38 @@ pub fn button(label: &'static str, primary: bool, welcome: bool) -> El {
                 return;
             }
             s.flow.time = tx.clock() as f32;
+            if !rune::is_headless() {
+                match (s.flow.page, label) {
+                    (Download, "Get Tailscale") => {
+                        let _ = tx.open_url("https://tailscale.com/download");
+                        return;
+                    }
+                    (Https, "Open Tailscale") if matches!(s.flow.preview, flow::Preview::Live) => {
+                        let _ = tx.open_url("https://login.tailscale.com/admin/dns");
+                    }
+                    _ => {}
+                }
+            }
             s.activate(label);
         })
 }
 
-fn account(f: &Flow) -> El {
+fn account(f: &Flow, w: f32) -> El {
+    let login = f
+        .identity
+        .as_ref()
+        .map(|id| id.login.as_str())
+        .unwrap_or(if f.switched {
+            "sam@example.com"
+        } else {
+            "alex@example.com"
+        });
+    let initial = login
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
     row()
         .center()
         .gap(10.)
@@ -58,19 +85,18 @@ fn account(f: &Flow) -> El {
                 .radius(13.)
                 .fill(C::srgb(0xe79a76))
                 .child(
-                    text(if f.switched { "S" } else { "A" })
+                    text(initial)
                         .font(TextStyle::new(13., 500.))
                         .color(C::srgb(0x241511)),
                 ),
         )
         .child(
-            text(if f.switched {
-                "sam@example.com"
-            } else {
-                "alex@example.com"
-            })
-            .font(TextStyle::new(14., 400.))
-            .color(C::WHITE),
+            text(login.to_owned())
+                .max_w(w - 100.)
+                .max_lines(1)
+                .help_when_truncated(login)
+                .font(TextStyle::new(14., 400.))
+                .color(C::WHITE),
         )
 }
 
@@ -124,6 +150,73 @@ fn copy(
             "Lightweight, fast remote control and gaming.",
             "Set up this computer",
             "Connect to my computer",
+        ),
+        Probe => ("Checking Tailscale", "One second.", "", ""),
+        Download => (
+            "nanoctl runs on Tailscale",
+            "Install Tailscale, then come back here.",
+            "Get Tailscale",
+            "Check again",
+        ),
+        Login => (
+            "Sign in to Tailscale",
+            "Open Tailscale and sign in with the same\naccount you use on your other devices.",
+            "",
+            "Check again",
+        ),
+        SwitchHelp => (
+            "Switch accounts",
+            "Choose another account in Tailscale,\nthen come back here.",
+            "",
+            "Check again",
+        ),
+        HostError => (
+            "Can’t reach nanoctl",
+            "Check that the matching nanoctl host is installed.",
+            "",
+            "Try again",
+        ),
+        NetworkError => (
+            "Can’t read Tailscale",
+            "Open Tailscale and connect with\nyour personal account.",
+            "",
+            "Try again",
+        ),
+        Changed => (
+            "Your account changed",
+            "Go back and confirm your Tailscale account.",
+            "",
+            "Back",
+        ),
+        DnsHelp => (
+            "Turn on HTTPS",
+            "Enable HTTPS certificates in Tailscale,\nthen come back here.",
+            "",
+            "Check again",
+        ),
+        Blocked => (
+            "HTTPS is unavailable",
+            "Check MagicDNS and the HTTPS setting\nin your nanoctl configuration.",
+            "",
+            "Try again",
+        ),
+        Confirm => (
+            "Secure this computer",
+            "Getting a certificate makes this name public.\nYour computer stays private.",
+            "",
+            "Get certificate",
+        ),
+        CertError => (
+            "Certificate unavailable",
+            "Check your Tailscale permissions and try again.",
+            "",
+            "Get certificate",
+        ),
+        Verified => (
+            "HTTPS is ready",
+            "This build stops here. Remote access\nhas not been changed.",
+            "",
+            "Back",
         ),
         Missing => (
             "nanoctl runs on Tailscale",
@@ -292,7 +385,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     } else {
         title
     };
-    let has_link = matches!(page, Account | Missing | SignedOut);
+    let has_link = matches!(page, Account | Missing | SignedOut | Download);
     let inline_link = page == Account && w >= 414.;
     let mut sub = if inline_link { row().gap(3.5) } else { col() }.center();
     let font = TextStyle::new(15., 400.).tracking(-0.02);
@@ -327,7 +420,8 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     }
     let bottom = h - if narrow { 24. } else { 42. };
     let buttons_y = bottom - if stacked { 94. } else { 42. };
-    let extra = if page.account() {
+    let show_dns = matches!(page, Confirm | CertError);
+    let extra = if page.account() || show_dns {
         56.
     } else if page == Startup {
         67.
@@ -366,7 +460,16 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     );
     layer("description", sub, sub_y + 1.5, 1.);
     if page.account() {
-        layer("account", account(f), buttons_y - 64., 3.);
+        layer("account", account(f, w), buttons_y - 64., 3.);
+    }
+    if let Some(id) = f.identity.as_ref().filter(|_| show_dns) {
+        let name = text(id.dns.clone())
+            .font(TextStyle::new(14., 400.).mono())
+            .max_w(w - 40.)
+            .max_lines(1)
+            .help_when_truncated(id.dns.clone())
+            .color(C::WHITE);
+        layer("dns", name, buttons_y - 54., 3.);
     }
     if page == Startup {
         layer("launch", startup(f), buttons_y - 73., 2.);
@@ -384,34 +487,38 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     let back_alpha = if hiding_back { 1. - progress } else { progress };
     if !welcome && back_alpha > 0. {
         root = root.child(
-            el().key("Back")
-                .opacity(back_alpha)
-                .disabled(hiding_back)
-                .role("button")
-                .label("Back")
-                .focusable(true)
-                .size(32., 32.)
-                .absolute(10., 7.)
-                .center()
-                .radius(8.)
-                .hover_fill(C::srgba(0xffffff1a))
-                .press_scale(0.975)
-                .child(
-                    rune::canvas(rune::Shape::new().stroke(
-                        [[10., 3.], [5., 8.], [10., 13.]],
-                        1.6,
-                        C::srgb(0xcfd3de),
-                    ))
-                    .size(16., 16.),
-                )
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if reduced_motion {
-                        s.flow.restart();
-                    } else {
-                        s.flow.time = tx.clock() as f32;
-                        s.flow.back();
-                    }
-                }),
+            el().key(if matches!(page, Changed | Verified) {
+                "back-arrow"
+            } else {
+                "Back"
+            })
+            .opacity(back_alpha)
+            .disabled(hiding_back)
+            .role("button")
+            .label("Back")
+            .focusable(true)
+            .size(32., 32.)
+            .absolute(10., 7.)
+            .center()
+            .radius(8.)
+            .hover_fill(C::srgba(0xffffff1a))
+            .press_scale(0.975)
+            .child(
+                rune::canvas(rune::Shape::new().stroke(
+                    [[10., 3.], [5., 8.], [10., 13.]],
+                    1.6,
+                    C::srgb(0xcfd3de),
+                ))
+                .size(16., 16.),
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if reduced_motion {
+                    s.flow.restart();
+                } else {
+                    s.flow.time = tx.clock() as f32;
+                    s.flow.back();
+                }
+            }),
         );
     }
     root
