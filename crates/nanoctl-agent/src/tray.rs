@@ -5,6 +5,7 @@ use std::{
     process::Command,
     ptr::null_mut,
     sync::{
+        OnceLock,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -18,6 +19,74 @@ use windows_sys::Win32::{
 
 const ICON: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
+const CHANGE: u32 = WM_APP + 4;
+static EVENTS: OnceLock<(isize, mpsc::Sender<Event>)> = OnceLock::new();
+enum Event {
+    Connected(Viewer),
+    Ended(u64),
+}
+
+fn notify(event: Event) {
+    if let Some((hwnd, tx)) = EVENTS.get() {
+        if tx.send(event).is_ok() {
+            unsafe {
+                PostMessageW(*hwnd as HWND, CHANGE, 0, 0);
+            }
+        }
+    }
+}
+
+pub struct Viewer {
+    id: u64,
+    name: String,
+    os: String,
+    control: bool,
+    stop: tokio::sync::watch::Sender<String>,
+}
+
+impl Viewer {
+    pub fn new(
+        peer: &crate::tailnet::Identity,
+        control: bool,
+        stop: tokio::sync::watch::Sender<String>,
+    ) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let name = peer
+            .device_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(63)
+            .collect::<String>();
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            name: if name.is_empty() {
+                "A device".into()
+            } else {
+                name
+            },
+            os: peer.device_os.to_ascii_lowercase(),
+            control,
+            stop,
+        }
+    }
+    pub fn connected(self) -> Presence {
+        let guard = Presence(self.id);
+        notify(Event::Connected(self));
+        guard
+    }
+    fn disconnect(&self) {
+        // iOS retries network failures. This is an intentional end.
+        let _ = self.stop.send("viewer-ended".into());
+    }
+}
+
+pub struct Presence(u64);
+impl Drop for Presence {
+    fn drop(&mut self) {
+        notify(Event::Ended(self.0));
+    }
+}
+
 const EXIT: u32 = WM_APP + 3;
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
@@ -81,13 +150,21 @@ fn open() {
     }
 }
 
-unsafe fn menu(hwnd: HWND) {
+unsafe fn menu(hwnd: HWND, viewer: Option<&Viewer>) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
         AppendMenuW(menu, MF_STRING, 1, wide("Open nanoctl").as_ptr());
+        if let Some(v) = viewer {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                3,
+                wide(&format!("Disconnect {}", v.name)).as_ptr(),
+            );
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(menu, MF_STRING, 2, wide("Stop hosting").as_ptr());
         let mut pt = POINT::default();
@@ -106,6 +183,11 @@ unsafe fn menu(hwnd: HWND) {
         DestroyMenu(menu);
         match choice {
             1 => open(),
+            3 => {
+                if let Some(v) = viewer {
+                    v.disconnect();
+                }
+            }
             2 => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = Command::new(exe).arg("stop").spawn();
@@ -166,17 +248,42 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
         let tip = wide("nanoctl Pre-alpha");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(NIM_ADD, &icon);
+        let (tx, rx) = mpsc::channel();
+        let _ = EVENTS.set((hwnd as isize, tx));
+        let mut current: Option<Viewer> = None;
+        let mut latest = 0;
         let _ = ready.send(hwnd as isize);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
                 EXIT => break,
+                CHANGE => {
+                    for event in rx.try_iter() {
+                        match event {
+                            Event::Connected(v) if v.id > latest => {
+                                latest = v.id;
+                                current = Some(v);
+                            }
+                            Event::Ended(id) if id == latest => {
+                                current = None;
+                            }
+                            _ => continue,
+                        }
+                        let title = current
+                            .as_ref()
+                            .map(|v| format!("nanoctl · {} connected", v.name))
+                            .unwrap_or_else(|| "nanoctl Pre-alpha".into());
+                        let tip = wide(&title);
+                        icon.szTip[..tip.len()].copy_from_slice(&tip);
+                        Shell_NotifyIconW(NIM_MODIFY, &icon);
+                    }
+                }
                 RESTORE => {
                     Shell_NotifyIconW(NIM_ADD, &icon);
                 }
                 ICON => match msg.lParam as u32 {
                     WM_LBUTTONUP => open(),
-                    WM_RBUTTONUP => menu(hwnd),
+                    WM_RBUTTONUP => menu(hwnd, current.as_ref()),
                     _ => {}
                 },
                 _ => {

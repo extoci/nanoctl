@@ -981,6 +981,8 @@ async fn connect(
             let session_state = state.clone();
             let identity_login = identity.login.clone();
             let identity_tags = identity.tags.clone();
+            #[cfg(all(feature = "prealpha", windows))]
+            let viewer = crate::tray::Viewer::new(&identity, control, stop.clone());
             *active = Some(ActiveSession {
                 stop,
                 identity_login,
@@ -994,6 +996,8 @@ async fn connect(
                         identity,
                         control,
                         receiver,
+                        #[cfg(all(feature = "prealpha", windows))]
+                        viewer,
                         resume_rx,
                         udp_offer,
                         startup_limits,
@@ -1065,6 +1069,7 @@ async fn session(
     identity: Identity,
     control: bool,
     mut stop: watch::Receiver<String>,
+    #[cfg(all(feature = "prealpha", windows))] viewer: crate::tray::Viewer,
     mut resume_rx: mpsc::Receiver<ResumeRequest>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))] udp_offer: Option<UdpOffer>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
@@ -1146,6 +1151,8 @@ async fn session(
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
+    #[cfg(all(feature = "prealpha", windows))]
+    let _presence = viewer.connected();
     log_tailscale_path(state.tailnet.clone());
     let mut phone_link: Option<crate::recording::PhoneLink> = None;
     let mut recording_sent = None;

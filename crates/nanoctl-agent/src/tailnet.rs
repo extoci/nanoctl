@@ -46,6 +46,10 @@ pub struct Identity {
     pub tags: Vec<String>,
     #[serde(skip)]
     pub grants: Option<Vec<Value>>,
+    #[serde(skip)]
+    pub device_name: String,
+    #[serde(skip)]
+    pub device_os: String,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -512,6 +516,17 @@ pub fn parse_whois(value: Value) -> Result<Identity> {
         bail!("peer has no tailnet identity");
     }
     Ok(Identity {
+        device_name: value
+            .pointer("/Node/Name")
+            .and_then(Value::as_str)
+            .and_then(|name| name.split('.').next())
+            .unwrap_or_default()
+            .into(),
+        device_os: value
+            .pointer("/Node/Hostinfo/OS")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
         login: profile.login_name,
         display_name: profile.display_name,
         tags,
