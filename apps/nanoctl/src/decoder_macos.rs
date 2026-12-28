@@ -14,9 +14,7 @@ use core_video::pixel_buffer::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use smallvec::SmallVec;
-use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -403,7 +401,16 @@ impl Codec {
 }
 
 #[derive(Clone)]
-pub struct SendFrame(pub CVPixelBuffer);
+pub struct SendFrame(pub CVPixelBuffer, pub Option<Timing>);
+
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub seq: u32,
+    pub arrived: Instant,
+    pub decoded: Instant,
+    pub bytes: usize,
+    pub key: bool,
+}
 unsafe impl Send for SendFrame {}
 
 struct CallbackState {
@@ -433,9 +440,32 @@ impl CallbackState {
 struct OutputOrder {
     generation: u64,
     last_seq: Option<u32>,
+    // VideoToolbox may drop frames without returning an image. Bound outstanding
+    // measurements and match the full generation and sequence on callback.
+    pending: std::collections::VecDeque<(u64, Instant, usize, bool)>,
 }
 
 impl OutputOrder {
+    fn submitted(&mut self, source: u64, arrived: Instant, bytes: usize, key: bool) {
+        if self.pending.len() == 64 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((source, arrived, bytes, key));
+    }
+
+    fn completed(&mut self, source: u64) -> Option<Timing> {
+        let index = self.pending.iter().position(|p| p.0 == source)?;
+        // accept() has ruled out showing earlier frames after this one.
+        let (_, arrived, bytes, key) = self.pending.drain(..=index).next_back()?;
+        Some(Timing {
+            seq: source as u32,
+            arrived,
+            decoded: Instant::now(),
+            bytes,
+            key,
+        })
+    }
+
     fn accept(&mut self, generation: u64, seq: u32) -> bool {
         if self.generation != generation {
             self.generation = generation;
@@ -520,7 +550,8 @@ extern "C" fn decoded(
         )));
         return;
     }
-    let _ = state.sender.send(Ok(SendFrame(pixel)));
+    let timing = output_order.completed(packed_source);
+    let _ = state.sender.send(Ok(SendFrame(pixel, timing)));
 }
 
 const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
@@ -1182,7 +1213,6 @@ impl Decoder {
 
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
         self.poll_error()?;
-        #[cfg(test)]
         let decode_started = Instant::now();
         let scan = if self.codec == Codec::Av1 {
             scan_av1(au, &mut self.parameters)
@@ -1322,6 +1352,12 @@ impl Decoder {
         let submit_started = Instant::now();
         let generation = self.state.generation.load(Ordering::Acquire) & 0xffff_ffff;
         let source = ((generation << 32) | u64::from(seq)) as *mut c_void;
+        // A callback can run before DecodeFrame returns. Release the lock first.
+        self.state
+            .output_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submitted(source as u64, decode_started, au.len(), key);
         let mut info = 0;
         let status = unsafe {
             VTDecompressionSessionDecodeFrame(
@@ -2359,6 +2395,24 @@ mod tests {
     }
 
     #[test]
+    fn videotoolbox_preserves_frame_timing_across_session_rebuilds() {
+        let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::H264, tx);
+        for _ in 0..2 {
+            let start = Instant::now();
+            decoder.decode(H264_WARMUP_AU, true, 1).unwrap();
+            let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let timing = frame.1.expect("missing timing");
+            assert_eq!(timing.seq, 1);
+            assert_eq!(timing.bytes, H264_WARMUP_AU.len());
+            assert!(timing.key);
+            assert!(start <= timing.arrived && timing.arrived <= timing.decoded);
+            decoder.invalidate();
+        }
+    }
+
+    #[test]
     fn svt_av1_encoder_output_decodes_through_videotoolbox() {
         // Captured from media-bench, 320x180 gaming, 12 low-delay temporal units.
         let stream = include_bytes!("../assets/svt-av1-fixture.av1");
@@ -2385,10 +2439,14 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         for index in 0..units.len() {
-            let SendFrame(pixel) = rx
+            let SendFrame(pixel, timing) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| panic!("missing output {index}: {error}"))
                 .unwrap_or_else(|error| panic!("decode {index} failed: {error}"));
+            let timing = timing.expect("missing VideoToolbox timing");
+            assert_eq!(timing.seq, index as u32 + 1);
+            assert_eq!(timing.bytes, units[index].len());
+            assert!(timing.decoded >= timing.arrived);
             assert_eq!((pixel.get_width(), pixel.get_height()), (320, 180));
         }
     }

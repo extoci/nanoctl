@@ -2489,6 +2489,10 @@ async fn apply_video_action(
 ) {
     match action {
         VideoAction::Decode { seq, au, key } => {
+            crate::recorder::note(
+                "video.decoder_input",
+                || serde_json::json!({"frame_id": seq, "bytes": au.len(), "keyframe": key}),
+            );
             let result = decoder.decode(&au, key, seq);
             video.recycle_decoded_frame(au);
             if let Err(error) = result {
