@@ -715,7 +715,9 @@ fn local_codec_names() -> Vec<String> {
     if Codec::Av1.hardware() {
         codecs.push("av1".to_owned());
     }
-    codecs.push("hevc".to_owned());
+    if Codec::Hevc.hardware() {
+        codecs.push("hevc".to_owned());
+    }
     codecs.push("h264".to_owned());
     codecs
 }
@@ -1648,7 +1650,7 @@ async fn connect_once_with_direct_udp(
                         } => {
                             let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
                         }
-                        ServerMessage::End { reason } => return Ok(reason),
+                        ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                         ServerMessage::Hello { .. }
                         | ServerMessage::Clipboard { .. }
                         | ServerMessage::UdpFeedback { .. } => {}
@@ -1730,7 +1732,7 @@ async fn connect_once_with_direct_udp(
                     Some(Ok(Message::Text(t))) => {
                         if let Ok(server) = serde_json::from_str::<ServerMessage>(&t) {
                             match server {
-                                ServerMessage::End { reason } => return Ok(reason),
+                                ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                                 ServerMessage::AudioOutputs { outputs, selectedId } => {
                                     let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
                                 }
@@ -2158,7 +2160,7 @@ async fn connect_once_with_direct_udp(
                             ServerMessage::AudioOutputs { outputs, selectedId } => {
                                 let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
                             }
-                            ServerMessage::End { reason } => break Ok(reason),
+                            ServerMessage::End { reason, by } => break Ok(end_reason(reason, by)),
                             ServerMessage::Hello { .. }
                             | ServerMessage::UdpReady { .. }
                             | ServerMessage::UdpResumed { .. } => {}

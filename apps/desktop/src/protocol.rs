@@ -163,6 +163,13 @@ pub struct UdpReadyInfo {
     pub video_repair: Option<bool>,
 }
 
+pub fn end_reason(reason: String, by: Option<String>) -> String {
+    match by {
+        Some(device) if reason == "replaced" => format!("replaced by {device}"),
+        _ => reason,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code, non_snake_case)]
@@ -203,7 +210,12 @@ pub enum ServerMessage {
     #[serde(rename = "udp-feedback")]
     UdpFeedback { base64: String },
     #[serde(rename = "end")]
-    End { reason: String },
+    End {
+        reason: String,
+        /// The device that took over, from hosts that say so.
+        #[serde(default)]
+        by: Option<String>,
+    },
     #[serde(rename = "audio-outputs")]
     AudioOutputs {
         outputs: Vec<AudioOutput>,

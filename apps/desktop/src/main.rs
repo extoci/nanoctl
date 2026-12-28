@@ -33,6 +33,9 @@ mod decoder {
                 _ => Self::H264,
             }
         }
+        pub fn hardware(self) -> bool {
+            true
+        }
     }
     #[derive(Clone)]
     pub struct SendFrame;
