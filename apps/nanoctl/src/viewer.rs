@@ -140,6 +140,7 @@ struct Input {
 }
 
 impl Input {
+    #[cfg(test)]
     fn key(
         &mut self,
         code: &str,
@@ -148,12 +149,26 @@ impl Input {
         repeat: bool,
         now: f32,
     ) -> Option<Vec<u8>> {
+        self.mapped_key(code, (code, key), down, repeat, now)
+    }
+
+    fn mapped_key(
+        &mut self,
+        physical: &str,
+        (code, key): (&str, &str),
+        down: bool,
+        repeat: bool,
+        now: f32,
+    ) -> Option<Vec<u8>> {
         if !down {
             // Release what was pressed, even if a modifier changed the letter since.
-            let (code, key, _) = self.keys.remove(code)?;
+            let (code, key, _) = self.keys.remove(physical)?;
+            if self.keys.values().any(|(held, _, _)| held == &code) {
+                return None;
+            }
             return encode_key(false, false, &code, &key);
         }
-        if let Some((code, key, sent)) = self.keys.get_mut(code) {
+        if let Some((code, key, sent)) = self.keys.get_mut(physical) {
             if repeat && now - *sent < HOLD_ALIVE {
                 return None;
             }
@@ -165,9 +180,10 @@ impl Input {
             return None;
         }
         let bytes = encode_key(true, false, code, key)?;
+        let held = self.keys.values().any(|(held, _, _)| held == code);
         self.keys
-            .insert(code.into(), (code.into(), key.into(), now));
-        Some(bytes)
+            .insert(physical.into(), (code.into(), key.into(), now));
+        (!held).then_some(bytes)
     }
 
     fn release(&mut self) -> Vec<Vec<u8>> {
@@ -220,6 +236,7 @@ enum Shortcut {
     Panel,
     Stats,
     GameMouse,
+    Release,
 }
 
 /// The published app's shortcuts. Anything else goes to the other computer.
@@ -232,6 +249,7 @@ fn shortcut(event: &RawKeyEvent, code: &str) -> Option<Shortcut> {
         return None;
     }
     Some(match code {
+        "KeyR" => Shortcut::Release,
         "KeyQ" => Shortcut::Disconnect,
         "KeyF" => Shortcut::FullScreen,
         "KeyS" => Shortcut::Stats,
@@ -388,6 +406,12 @@ impl Viewer {
             self.target.os.to_ascii_lowercase().as_str(),
             "macos" | "darwin"
         )
+    }
+
+    fn map_command(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.choices.cmd_is_ctrl
+            && self.target.os.eq_ignore_ascii_case("windows")
     }
 
     pub fn unfold(&mut self, part: Part) {
@@ -715,6 +739,7 @@ fn act(s: &mut State, tx: &mut Tx, what: Shortcut) {
     s.flow.time = now;
     let Some(v) = &mut s.viewer else { return };
     match what {
+        Shortcut::Release => v.release(),
         Shortcut::Disconnect => {
             v.leave(now);
             if std::mem::take(&mut v.full_screen) {
@@ -811,24 +836,35 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
             }
             if let Some(what) = shortcut(key, &code) {
                 if key.pressed && !key.repeat {
-                    if what != Shortcut::GameMouse {
+                    if !matches!(what, Shortcut::GameMouse | Shortcut::Release) {
                         v.release();
                     }
                     act(s, tx, what);
                 }
                 return true;
             }
-            let paste = code == "KeyV" && key.mods.cmd && !key.mods.alt;
+            let name = name(key, &code);
+            let mapped = if code == "ControlLeft" && v.choices.ctrl_is_cmd && v.mac() {
+                ("MetaLeft", "Meta")
+            } else if code == "MetaLeft" && v.map_command() {
+                ("ControlLeft", "Control")
+            } else {
+                (code.as_str(), name.as_str())
+            };
+            // Only transfer text for a shortcut that actually pastes on the host.
+            let modifier = if v.mac() { "Meta" } else { "Control" };
+            let paste = code == "KeyV"
+                && !key.mods.alt
+                && v.input
+                    .keys
+                    .values()
+                    .any(|(held, _, _)| held.starts_with(modifier));
             if paste && key.pressed && !key.repeat && v.live() {
                 paste_to(tx);
             }
-            let mut name = name(key, &code);
-            let mut code = code;
-            // The right one stays Ctrl, for terminals.
-            if code == "ControlLeft" && v.choices.ctrl_is_cmd && v.mac() {
-                (code, name) = ("MetaLeft".into(), "Meta".into());
-            }
-            let bytes = v.input.key(&code, &name, key.pressed, key.repeat, now);
+            let bytes = v
+                .input
+                .mapped_key(&code, mapped, key.pressed, key.repeat, now);
             if let Some(bytes) = bytes {
                 if paste && key.pressed && !key.repeat {
                     v.input.paste = Some((now + PASTE_WAIT, vec![bytes]));
@@ -1078,19 +1114,27 @@ pub fn render(mut root: El, w: f32, h: f32, s: &State) -> El {
         );
     }
     if v.choices.show_stats
+        && room >= 380.
         && v.live()
         && let Some(stats) = &v.stats
     {
+        let narrow = room < 650.;
+        let label = if narrow {
+            stats.replacen(" · RTT", "\nRTT", 1)
+        } else {
+            stats.clone()
+        };
+        let height = if narrow { 44. } else { 26. };
         root = root.child(
             el().key("stats")
-                .absolute(14., h - 40.)
+                .absolute(14., h - height - 14.)
                 .px(10.)
-                .h(26.)
+                .h(height)
                 .center()
                 .radius(7.)
                 .fill(Color::srgba(0x0b0c10e6))
                 .child(
-                    text(stats.clone())
+                    text(label)
                         .font(TextStyle::new(12., 400.).mono())
                         .color(Color::srgb(0xcfd3de)),
                 ),
@@ -1330,12 +1374,25 @@ fn picture(v: &Viewer) -> El {
             move |s: &mut State, _: &mut Tx| {
                 let (_, fps, kbps) = PRESETS[i];
                 pick(s, |choices| {
+                    choices.picture.resolution = None;
                     choices.picture.fps = fps;
                     choices.picture.kbps = kbps;
                 })
             },
         ));
     }
+    const SIZES: [Option<(u32, u32)>; 4] = [
+        None,
+        Some((2560, 1440)),
+        Some((1920, 1080)),
+        Some((1280, 720)),
+    ];
+    body = body.child(heading("Maximum resolution")).child(segments(
+        "resolution",
+        &["Max", "1440p", "1080p", "720p"],
+        SIZES.iter().position(|size| *size == p.resolution),
+        |s, i, _| pick(s, |choices| choices.picture.resolution = SIZES[i]),
+    ));
     const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
     const CODEC: [Option<&str>; 4] = [None, Some("av1"), Some("hevc"), Some("h264")];
@@ -1464,6 +1521,19 @@ fn mouse_part(v: &Viewer) -> El {
                 },
             ))
             .child(hint("The right Ctrl key stays Ctrl."));
+    } else if cfg!(target_os = "macos") && v.target.os.eq_ignore_ascii_case("windows") {
+        body = body
+            .child(switch(
+                "Cmd works as Ctrl",
+                v.choices.cmd_is_ctrl,
+                |s, _| {
+                    if let Some(v) = &mut s.viewer {
+                        v.release();
+                    }
+                    pick(s, |choices| choices.cmd_is_ctrl = !choices.cmd_is_ctrl)
+                },
+            ))
+            .child(hint("Right Cmd sends the Windows key."));
     }
     body
 }
@@ -1554,11 +1624,10 @@ fn keys(v: &Viewer) -> El {
                 )
             }));
     }
-    body.child(action("let-go", "Let go of every key", |s, _| {
-        if let Some(v) = &mut s.viewer {
-            v.release();
-        }
+    body.child(action("let-go", "Release keys and mouse", |s, tx| {
+        act(s, tx, Shortcut::Release)
     }))
+    .child(hint("Ctrl+Alt+Shift+R"))
 }
 
 fn logs(v: &Viewer) -> El {
@@ -1843,6 +1912,27 @@ mod tests {
         assert!(input.key("KeyV", "v", true, true, 1.2).is_none());
         // Held while another window had focus.
         assert!(input.key("KeyB", "b", true, true, 1.3).is_none());
+    }
+
+    #[test]
+    fn command_and_control_can_hold_the_same_remote_key() {
+        let mut input = Input::default();
+        let ctrl = ("ControlLeft", "Control");
+        assert!(
+            input
+                .mapped_key("MetaLeft", ctrl, true, false, 0.)
+                .is_some()
+        );
+        assert!(
+            input
+                .key("ControlLeft", "Control", true, false, 0.1)
+                .is_none()
+        );
+        assert!(input.key("MetaLeft", "Meta", false, false, 0.2).is_none());
+        assert_eq!(
+            input.key("ControlLeft", "Control", false, false, 0.3),
+            encode_key(false, false, "ControlLeft", "Control")
+        );
     }
 
     #[test]

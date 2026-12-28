@@ -36,10 +36,12 @@ impl Endpoint {
         if url.scheme() != "https" && !(allow_loopback_http && url.scheme() == "http" && loopback) {
             bail!("Enter an HTTPS host address, optionally with a port");
         }
-        if url.port_or_known_default().is_none() {
-            url.set_port(Some(7337)).ok();
-        }
-        if url.port().is_none() {
+        // URL normalizes an explicit HTTPS port 443 away. Only default an omitted port.
+        let explicit_port = text
+            .trim_end_matches('/')
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+        if !explicit_port {
             url.set_port(Some(7337))
                 .map_err(|_| anyhow::anyhow!("Invalid port"))?;
         }
@@ -868,6 +870,10 @@ mod tests {
         let e = Endpoint::parse("host.tailnet.ts.net", false).unwrap();
         assert_eq!(e.base.port(), Some(7337));
         assert_eq!(e.socket.path(), "/v1/connect");
+        for port in [443, 8443] {
+            let e = Endpoint::parse(&format!("https://pc.example:{port}/"), false).unwrap();
+            assert_eq!(e.socket.port_or_known_default(), Some(port));
+        }
     }
 
     #[test]
