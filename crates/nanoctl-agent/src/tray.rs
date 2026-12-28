@@ -1,4 +1,6 @@
 //! The host owns the notification icon, including when started at sign-in.
+mod art;
+mod toast;
 use std::{
     os::windows::ffi::OsStrExt,
     path::PathBuf,
@@ -11,10 +13,11 @@ use std::{
     },
     thread,
 };
+use toast::Toast;
 use windows_sys::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const ICON: u32 = WM_APP + 1;
@@ -200,6 +203,7 @@ unsafe fn menu(hwnd: HWND, viewer: Option<&Viewer>) {
 
 unsafe fn run(ready: mpsc::SyncSender<isize>) {
     unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let name = wide("nanoctl.prealpha.tray");
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(null_mut()),
@@ -211,7 +215,7 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
             return;
         }
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
             name.as_ptr(),
             name.as_ptr(),
             WS_POPUP,
@@ -227,6 +231,8 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
         if hwnd.is_null() {
             return;
         }
+        // Keep the notification local on Windows versions that support it.
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         TASKBAR.store(
             RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             Ordering::Relaxed,
@@ -252,23 +258,45 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
         let _ = EVENTS.set((hwnd as isize, tx));
         let mut current: Option<Viewer> = None;
         let mut latest = 0;
+        let mut toast: Option<Toast> = None;
         let _ = ready.send(hwnd as isize);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
                 EXIT => break,
+                WM_TIMER => {
+                    if !toast.as_mut().is_some_and(|t| t.show(hwnd)) {
+                        KillTimer(hwnd, 1);
+                        ShowWindow(hwnd, SW_HIDE);
+                        toast = None;
+                    }
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    if let (Some(t), Some(v)) = (&mut toast, &current) {
+                        if t.click(msg.message == WM_LBUTTONDOWN) {
+                            v.disconnect();
+                        }
+                    }
+                }
                 CHANGE => {
                     for event in rx.try_iter() {
                         match event {
                             Event::Connected(v) if v.id > latest => {
+                                ShowWindow(hwnd, SW_HIDE);
+                                toast = Some(Toast::new(&v, false));
                                 latest = v.id;
                                 current = Some(v);
                             }
                             Event::Ended(id) if id == latest => {
+                                toast = current
+                                    .as_ref()
+                                    .filter(|v| v.stop.borrow().as_str() == "viewer-ended")
+                                    .map(|v| Toast::new(v, true));
                                 current = None;
                             }
                             _ => continue,
                         }
+                        SetTimer(hwnd, 1, 16, None);
                         let title = current
                             .as_ref()
                             .map(|v| format!("nanoctl · {} connected", v.name))
