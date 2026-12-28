@@ -4,11 +4,12 @@ import Foundation
 /// script writes into the app bundle's Info.plist. Falls back to "dev" for
 /// builds outside a git checkout.
 enum BuildInfo {
+    static let version = Bundle.main.object(forInfoDictionaryKey: "NanoctlVersion") as? String
     static let commit = Bundle.main.object(forInfoDictionaryKey: "NanoctlCommit") as? String ?? "dev"
     static let builtAt = Bundle.main.object(forInfoDictionaryKey: "NanoctlBuiltAt") as? String ?? ""
 
     static var versionLine: String {
-        let short = String(commit.prefix(7))
-        return builtAt.isEmpty ? "nanoctl \(short)" : "nanoctl \(short) · \(builtAt)"
+        let build = [version, String(commit.prefix(7))].compactMap { $0 }.joined(separator: " · ")
+        return builtAt.isEmpty ? "nanoctl \(build)" : "nanoctl \(build) · \(builtAt)"
     }
 }

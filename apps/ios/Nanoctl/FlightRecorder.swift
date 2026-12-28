@@ -510,6 +510,7 @@ final class FlightRecorder: @unchecked Sendable {
                 "mono_us": 0,
             ],
             "build": [
+                "version": BuildInfo.version ?? "dev",
                 "commit": BuildInfo.commit,
                 "built_at": BuildInfo.builtAt,
                 "os": "iOS",
