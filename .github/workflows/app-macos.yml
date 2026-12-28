@@ -17,7 +17,8 @@ concurrency:
 
 jobs:
   session-tests:
-    runs-on: macos-26
+    # Match the Mac release build on PRs and cover macOS 26 on master.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
