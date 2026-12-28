@@ -2,7 +2,7 @@
 //! Run all filesystem and process operations on the setup worker.
 use crate::{
     Page,
-    protocol::{Account, Status, TEST_PORT},
+    setup_protocol::{Account, Status, TEST_PORT},
 };
 #[cfg(windows)]
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
@@ -178,7 +178,19 @@ pub fn manage(page: Page, identity: Option<Account>, on: bool) -> io::Result<Sta
     }
     let id = identity.ok_or_else(|| Error::other("missing account"))?;
     let previous = installed();
-    if helper == host && ready(&dir, &id) && previous.as_ref() == Some(&(id.clone(), on)) {
+    if helper == host
+        && ready(&dir, &id)
+        && let Some((account, startup_on)) = &previous
+        && account == &id
+    {
+        // Changing the sign-in choice must not restart the host under a viewer.
+        if *startup_on != on {
+            startup(&host, on)?;
+            replace(
+                &dir.join("installed.json"),
+                &serde_json::to_vec(&(&id, on))?,
+            )?;
+        }
         return Ok(Status::Started);
     }
     let old = dir.join("previous.exe");
@@ -220,21 +232,13 @@ pub fn manage(page: Page, identity: Option<Account>, on: bool) -> io::Result<Sta
     Ok(Status::Started)
 }
 
-pub fn resume(s: &mut crate::State) {
-    if let Some((id, on)) = installed() {
-        let f = &mut s.flow;
-        f.identity = Some(id.clone());
-        f.startup_off = !on;
-        f.page = Page::Starting;
-        f.previous = Page::Starting;
-        f.zoom_start = -3.;
-        f.lock_start = Some(-3.);
-        f.closed = Some(-3.);
-        f.pad_start = Some(-3.);
-        f.power_start = Some(-3.);
-        f.changed = -1.;
-        s.check = Some(crate::setup::Check::start(Page::Starting, Some(id), on));
-    }
+/// What the home screen remembers. Lives in the same folder as the host, so a reset removes it.
+pub fn load(name: &str) -> Option<Vec<u8>> {
+    fs::read(root().ok()?.join(name)).ok()
+}
+
+pub fn save(name: &str, data: &[u8]) -> io::Result<()> {
+    replace(&directory()?.join(name), data)
 }
 
 pub fn controls(root: rune::El, w: f32, h: f32, f: &crate::Flow) -> rune::El {
@@ -263,8 +267,7 @@ pub fn controls(root: rune::El, w: f32, h: f32, f: &crate::Flow) -> rune::El {
         );
     }
     let can_remove = f.page == Page::Welcome
-        || f.page == Page::StartError
-        || (f.page == Page::Sunrise && f.age() > 5.5);
+        || f.page == Page::StartError;
     if !can_remove || f.exit.is_some() {
         return root;
     }
@@ -272,7 +275,7 @@ pub fn controls(root: rune::El, w: f32, h: f32, f: &crate::Flow) -> rune::El {
         el().key("reset-setup")
             .size(124., 30.)
             .center()
-            .absolute(w - if f.page == Page::Sunrise { 218. } else { 135. }, 8.)
+            .absolute(w - 135., 8.)
             .role("button")
             .label("Reset setup")
             .focusable(true)

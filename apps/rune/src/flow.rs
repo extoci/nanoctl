@@ -46,7 +46,6 @@ pub enum Page {
     Removing,
     RemoveError,
     DriverHelp,
-    Found,
     Download,
     Login,
     HostError,
@@ -78,6 +77,8 @@ pub enum Page {
     Ready,
     Startup,
     Sunrise,
+    /// The user's computers.
+    Home,
     Finding,
     Empty,
 }
@@ -122,9 +123,8 @@ pub struct Flow {
     pub previous: Page,
     pub base: Page,
     pub laptop: bool,
-    pub identity: Option<crate::protocol::Account>,
-    pub hosts: Vec<String>,
-    pub selected: usize,
+    pub identity: Option<crate::setup_protocol::Account>,
+    pub hosts: Vec<crate::setup_protocol::Computer>,
     pub confirm_remove: bool,
     pub copied: bool,
     pub driver_present: bool,
@@ -319,7 +319,10 @@ impl Flow {
             return true;
         }
         if self.page == Sunrise {
-            return self.age() < 6.2;
+            return true;
+        }
+        if self.page == Home {
+            return false;
         }
         // A late frame must not push the following transition back by another frame.
         while let Some((delay, next)) = self.preview.result(self.page) {
@@ -369,22 +372,9 @@ impl State {
                     f.back();
                     return;
                 }
-                (Account | Empty | Found, "Switch account") => Warn,
+                (Account | Empty, "Switch account") => Warn,
                 (Warn, "Cancel") => f.base,
-                (Found, "Next") => {
-                    f.selected = (f.selected + 1) % f.hosts.len();
-                    return;
-                }
                 (Account, "Continue") if f.laptop => {
-                    #[cfg(target_os = "macos")]
-                    if !rune::is_headless() {
-                        if let (Ok(address), Some(wake)) =
-                            (std::env::var("NANOCTL_RUNE_HOST"), self.wake.clone())
-                        {
-                            self.stream = Some(crate::stream::Stream::connect(&address, wake));
-                            return;
-                        }
-                    }
                     Finding
                 }
                 (Empty, "Try again") => Finding,
@@ -451,15 +441,6 @@ impl State {
             }
             (Account | SignedIn, "Continue") | (Empty, "Try again") => {
                 if f.laptop {
-                    #[cfg(target_os = "macos")]
-                    if !rune::is_headless() {
-                        if let (Ok(address), Some(wake)) =
-                            (std::env::var("NANOCTL_RUNE_HOST"), self.wake.clone())
-                        {
-                            self.stream = Some(crate::stream::Stream::connect(&address, wake));
-                            return;
-                        }
-                    }
                     f.go(Finding);
                 } else {
                     f.go(Checking);

@@ -31,23 +31,11 @@ pub fn button(label: &'static str, primary: bool, welcome: bool) -> El {
                 .color(C::srgb(if primary { 0x16110e } else { 0xf5f5f4 })),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            #[cfg(target_os = "macos")]
-            if label == "Disconnect" {
-                s.stream = None;
-                s.flow = Flow::default();
-                return;
-            }
             s.flow.time = tx.clock() as f32;
             if !rune::is_headless() {
                 match (s.flow.page, label) {
                     (Controller, "Get driver") => {
                         let _ = tx.open_url("https://github.com/nefarius/ViGEmBus/releases/latest");
-                    }
-                    (Found, "Open") => {
-                        if let Some(url) = s.flow.hosts.get(s.flow.selected) {
-                            let _ = tx.open_url(url);
-                        }
-                        return;
                     }
                     (Download, "Get Tailscale") => {
                         let _ = tx.open_url("https://tailscale.com/download");
@@ -184,12 +172,6 @@ fn copy(
             "Run the driver installer from the release page,\nthen check again.",
             "Not now",
             "Check again",
-        ),
-        Found => (
-            "Your computers",
-            "Open this host in your browser.",
-            "Next",
-            "Open",
         ),
         Probe => ("Checking Tailscale", "One second.", "", ""),
         Download => (
@@ -350,7 +332,7 @@ fn copy(
             "",
             "Continue",
         ),
-        Startup | Sunrise => (
+        Startup | Sunrise | Home => (
             "Start with your PC",
             if off {
                 "You’ll have to open nanoctl yourself each time."
@@ -407,12 +389,6 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
             "Not now",
             "Get driver",
         ),
-        Found if f.hosts.len() == 1 => (
-            "Your computer",
-            "Open this host in your browser.",
-            "",
-            "Open",
-        ),
         _ => copy(page, f.startup_off, w),
     };
     let title_size = if narrow { 28. } else { 38. };
@@ -465,6 +441,25 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
                 }),
         );
     }
+    let by_address = page == Empty && matches!(f.preview, flow::Preview::Live);
+    if by_address {
+        sub = sub.child(
+            text("Type an address instead")
+                .key("by-address")
+                .cursor(rune::Cursor::Pointer)
+                .decorations(vec![rune::Span::new(0, 23).underline(C::srgba(0xffffff66))])
+                .role("link")
+                .focusable(true)
+                .font(font)
+                .color(C::WHITE)
+                .h(21.75)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.flow.time = tx.clock() as f32;
+                    s.flow.go(Home);
+                    s.flow.previous = Empty;
+                }),
+        );
+    }
     let stacked = narrow && welcome;
     let mut actions = if stacked { col() } else { row() }.gap(10.).center();
     for (label, primary) in [(first, welcome), (second, !welcome)] {
@@ -475,7 +470,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     }
     let bottom = h - if narrow { 24. } else { 42. };
     let buttons_y = bottom - if stacked { 94. } else { 42. };
-    let show_dns = matches!(page, Confirm | CertError | Found);
+    let show_dns = matches!(page, Confirm | CertError);
     let extra = if page.account() || show_dns {
         56.
     } else if page == Startup {
@@ -483,7 +478,12 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
     } else {
         0.
     };
-    let lines = description.lines().count() as f32 + if has_link && !inline_link { 1. } else { 0. };
+    let lines = description.lines().count() as f32 
+        + if (has_link && !inline_link) || by_address {
+            1.
+        } else {
+            0.
+        };
     let sub_y = buttons_y - 26. - extra - lines * 21.75;
     let mut layers = Vec::with_capacity(4);
     let mut layer = |key: &'static str, child: El, y: f32, i: f32| {
@@ -518,11 +518,7 @@ pub fn render(mut root: El, w: f32, h: f32, f: &Flow, reduced_motion: bool) -> E
         layer("account", account(f, w), buttons_y - 64., 3.);
     }
     if let Some(id) = f.identity.as_ref().filter(|_| show_dns) {
-        let dns = if page == Found {
-            f.hosts.get(f.selected).unwrap_or(&id.dns)
-        } else {
-            &id.dns
-        };
+        let dns = &id.dns;
         let name = text(dns.clone())
             .font(TextStyle::new(14., 400.).mono())
             .max_w(w - 40.)
