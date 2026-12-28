@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "nanoctl-app"
-version = "3.0.1-alpha.7"
+version = "3.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-channel",
