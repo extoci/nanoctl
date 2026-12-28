@@ -64,6 +64,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "f2825b95eecbb05acb5a1
   "x11",
 ] }
 
+[dev-dependencies]
+tokio = { version = "1.49", features = ["test-util"] }
+
 [profile.dev]
 debug = false
 
