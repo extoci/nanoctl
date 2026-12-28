@@ -35,8 +35,9 @@ valid certificate.
   LaunchAgent: `~/Library/LaunchAgents/dev.nanoctl.agent.plist`
   (`launchctl print gui/$(id -u)/dev.nanoctl.agent`).
 
-Run `nanoctl update` as the desktop user to download the latest verified
-release, check its SHA-256, replace the binary atomically, and verify the
+The app shows an **Update** button when there is a newer release. Or run
+`nanoctl update` as the desktop user to download the latest verified
+release, check its SHA-256, replace the app and host, and verify the
 restarted service stays healthy (rolling back automatically on failure). Use
 `nanoctl update --check` to inspect availability without installing,
 `nanoctl update --alpha` for a one-shot check/install of the latest alpha
@@ -70,7 +71,7 @@ Each device asks Cloudflare for its public address, and Google if that is not
 enough. They see the address, not your screen, input, or keys. Nothing is asked
 when Tailscale already has a direct path. Tailscale ACLs do not filter this
 path, but it still needs an authorized session. Some mobile networks cannot be
-reached this way and stay on the relay. The desktop app does not use it.
+reached this way and stay on the relay. The Mac and Windows app does not use it.
 
 To turn it off, add this to the host's `config.toml` and restart the agent:
 
@@ -351,7 +352,7 @@ running, without a restart:
 The iPhone app can also start it: open Debug logs and turn on **Log everything**
 while connected. Turning it off saves the file on the host.
 
-So can the Windows pre-alpha: open the controls beside the picture, then **Logs**.
+So can the Mac and Windows app: open the controls beside the picture, then **Logs**.
 Its events carry the iPhone's role, with the real platform beside it.
 
 A connected iPhone or Windows viewer records too. It sends its events after

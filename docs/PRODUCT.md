@@ -1,8 +1,8 @@
 # Product
 
 nanoctl is a self-hosted native remote desktop for devices on your Tailscale
-network. Windows and macOS hosts stream directly to native iOS and Desktop
-(Preview) clients over UDP — no account, relay infrastructure, or browser
+network. Windows and macOS hosts stream directly to native iOS, Mac and Windows
+clients over UDP — no account, relay infrastructure, or browser
 viewer. See [ADR 0004](adr/0004-tailnet-native.md).
 
 ## Experience

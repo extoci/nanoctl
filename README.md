@@ -8,66 +8,51 @@ No nanoctl account or relay service is required. The experimental
 If Tailscale can only reach your PC through its relay, the iPhone app looks for a
 faster [direct connection](docs/OPERATIONS.md#direct-connection).
 
-## Install the host
+## Install on a computer
 
-Sign the host and client into the same Tailscale network, and enable
-**DNS → HTTPS Certificates** in the Tailscale admin console.
+One download has everything: share this computer, and play your others. Sign your
+devices into the same Tailscale network, and enable **DNS → HTTPS Certificates**
+in the Tailscale admin console.
 
 ### Windows (x64)
 
-Run in **PowerShell as Administrator** (under your desktop user account):
+Download `nanoctl-windows-x64.exe` from [Releases](https://github.com/extoci/nanoctl/releases/latest)
+and open it. It installs nanoctl, adds it to Start and opens it.
+
+Or run this in **PowerShell as Administrator**, under your own account:
 
 ```powershell
 irm https://extoci.lol/nanoctl/install.ps1 | iex
 ```
 
-You can also download `nanoctl-windows-x64.exe` from
-[Releases](https://github.com/extoci/nanoctl/releases/latest) and right-click →
-**Run as administrator**. Installation registers a hidden per-user background
-task with sign-in startup and background auto-update enabled by default.
-
 ### macOS (Apple Silicon)
 
-Run in Terminal as your normal desktop user (not `sudo`):
+Run in Terminal as your normal user (not `sudo`):
 
 ```sh
 curl -fsSL https://extoci.lol/nanoctl/install | sh
 ```
 
-Installs `~/.local/bin/nanoctl` as a per-user LaunchAgent. Allow **Screen
-Recording** and **Accessibility** for `nanoctl` when macOS prompts.
+This puts `Nanoctl.app` in Applications and adds the `nanoctl` command. Allow
+**Screen Recording** and **Accessibility** when macOS asks.
 
-Run `nanoctl url` to print the host's HTTPS MagicDNS address (port 7337) and
-enter it in a native client. Use `nanoctl update` to update, `nanoctl service`
-to manage background startup, and `nanoctl doctor` to check host readiness. See
-[Setup](docs/SETUP.md) for configuration and firewall details.
+nanoctl updates itself. `nanoctl update` does it now, `nanoctl service` manages
+background startup, `nanoctl url` prints this computer's address and
+`nanoctl doctor` checks that it is ready. See [Setup](docs/SETUP.md) for details.
 
-## Get a client
+## Install on an iPhone (iOS 17+)
 
-### iPhone (iOS 17+)
-
-Bring your own Xcode, or sideload the unsigned `.ipa` from
+Bring your own Xcode, or sideload the `.ipa` from
 [Releases](https://github.com/extoci/nanoctl/releases/latest):
 
 - **Xcode:** Install Xcode 26+ and `brew install xcodegen`, run
   `cd apps/ios && xcodegen generate`, open `Nanoctl.xcodeproj`, select your
   signing team, and run on your iPhone.
-- **Sideload:** Download `Nanoctl-ios-unsigned.ipa` from Releases and sign it
+- **Sideload:** Download `nanoctl-ios.ipa` from Releases and sign it
   with your preferred tool (AltStore, SideStore, Sideloadly, etc.).
 
 See [iPhone instructions](apps/ios/README.md) for controls, AirPlay external
 display, and gamepad support.
-
-### Desktop (Preview)
-
-Native Rust/GPUI viewer for macOS and Windows — currently in **Preview**:
-
-- **macOS (Apple Silicon):** Download `nanoctl-desktop-macos-arm64.zip` from
-  [Releases](https://github.com/extoci/nanoctl/releases/latest) and move
-  `Nanoctl.app` to `/Applications`. The app is ad-hoc signed; if Gatekeeper
-  blocks launch, run `xattr -dr com.apple.quarantine /Applications/Nanoctl.app`.
-- **Windows (x64):** Download and run `nanoctl-desktop-windows-x64.exe` from
-  [Releases](https://github.com/extoci/nanoctl/releases/latest).
 
 ## Streaming, input, and controllers
 
@@ -94,7 +79,7 @@ bun run check
 bun run build:agent
 ```
 
-Release hosts target Windows x64 and macOS arm64.
+Releases have one file each for Windows x64, macOS arm64 and iOS.
 
 - [Setup](docs/SETUP.md)
 - [Operations](docs/OPERATIONS.md)
