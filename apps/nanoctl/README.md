@@ -65,3 +65,11 @@ With FFmpeg on the path, this records the whole setup:
 ```sh
 cargo run --release --features rune/tooling -- --script setup.json --video setup.mp4 --fps 60 --frames 1770
 ```
+
+### AV1 on Windows
+
+Auto offers AV1 first when the graphics card supports AV1 Main and Windows has a
+compatible Media Foundation decoder. The host can still prefer another format.
+Check **Show stats** for the active format. If AV1 decoding fails, reconnect
+recovery excludes it for that session. HEVC still requires hardware support.
+H.264 can run on the CPU.

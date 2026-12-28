@@ -7,6 +7,7 @@
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 struct Reader<'a> {
@@ -324,9 +325,11 @@ fn units(au: &[u8]) -> Vec<(usize, usize)> {
 
 /// Rewrite the parameter sets of an Annex B access unit. `None` when nothing has to change.
 pub fn rewrite(codec: Codec, au: &[u8]) -> Option<Vec<u8>> {
-    let is_sps = |first: u8| match codec {
-        Codec::H264 => first & 0x1f == 7,
-        Codec::Hevc => first >> 1 & 0x3f == 33,
+    // AV1 samples are complete low-overhead temporal units, never Annex B NALs.
+    let is_sps: fn(u8) -> bool = match codec {
+        Codec::H264 => |first| first & 0x1f == 7,
+        Codec::Hevc => |first| first >> 1 & 0x3f == 33,
+        Codec::Av1 => return None,
     };
     // Parameter sets come before the picture, so a plain picture costs a look at its first bytes.
     let head = &au[..au.len().min(512)];
@@ -340,6 +343,7 @@ pub fn rewrite(codec: Codec, au: &[u8]) -> Option<Vec<u8>> {
     let new = match codec {
         Codec::H264 => h264(&raw)?,
         Codec::Hevc => hevc(&raw)?,
+        Codec::Av1 => return None,
     };
     Some([&au[..start], &escape(&new), &au[stop..]].concat())
 }
@@ -423,6 +427,12 @@ mod tests {
         let new = new.as_deref().unwrap_or(au);
         assert!(rewrite(Codec::H264, new).is_none());
         assert!(units(new).len() == units(au).len());
+    }
+
+    #[test]
+    fn av1_payloads_are_never_rewritten_as_annex_b() {
+        let bytes = include_bytes!("../assets/decoder-warmup.h264");
+        assert!(rewrite(Codec::Av1, bytes).is_none());
     }
 
     /// Rewrite a real file for another parser to read: `IN=a.h265 OUT=b.h265`.

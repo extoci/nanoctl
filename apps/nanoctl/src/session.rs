@@ -659,13 +659,11 @@ fn codec_id(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "h264",
         Codec::Hevc => "hevc",
-        #[cfg(target_os = "macos")]
         Codec::Av1 => "av1",
     }
 }
 
 fn codec_from_str(name: &str) -> Option<Codec> {
-    #[cfg(target_os = "macos")]
     if name.eq_ignore_ascii_case("av1") {
         return Some(Codec::Av1);
     }
@@ -709,7 +707,6 @@ fn requested_codecs(host: &[String], offered: &[&'static str]) -> Vec<&'static s
 
 fn local_codec_names() -> Vec<String> {
     let mut codecs = Vec::new();
-    #[cfg(target_os = "macos")]
     if Codec::Av1.hardware() {
         codecs.push("av1".to_owned());
     }
@@ -785,10 +782,7 @@ impl ConnectTrace {
 }
 
 fn requested_codec_order(available: &[String], primary: Codec) -> Vec<&'static str> {
-    #[cfg(target_os = "macos")]
     let fallback_order = [Codec::Av1, Codec::Hevc, Codec::H264];
-    #[cfg(not(target_os = "macos"))]
-    let fallback_order = [Codec::Hevc, Codec::H264];
     let mut out = Vec::new();
     for codec in std::iter::once(primary).chain(fallback_order) {
         let id = codec_id(codec);
@@ -4835,7 +4829,7 @@ mod tests {
                         request.uri().query().unwrap_or_default().as_bytes(),
                     ).into_owned().collect();
                     assert_eq!(query.get("udp").map(String::as_str), Some("1"));
-                    // Macs with AV1 hardware decode (M3 and newer) append "av1" after the preferred codec.
+                    // Clients with AV1 hardware decode append "av1" after the preferred codec.
                     let codecs: Vec<_> = query["codecs"].split(',').collect();
                     assert_eq!(codecs.first(), Some(&"h264"));
                     assert!(!codecs.contains(&"hevc"), "a failed decoder must stay out of the query offer");
@@ -6357,7 +6351,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn failed_codec_progression_is_av1_then_hevc_then_h264() {
         let host = vec!["AV1".into(), "HEVC".into(), "h264".into()];
@@ -6388,7 +6381,11 @@ mod tests {
         );
         assert_eq!(
             requested_codecs(&host, &offered_codecs(Some("hevc"), &failed)),
-            ["hevc", "h264"]
+            if Codec::Hevc.hardware() {
+                vec!["hevc", "h264"]
+            } else {
+                vec!["h264"]
+            }
         );
         recovery.reconnect_error(Codec::Hevc, &mut failed, Some("HEVC hardware fault"));
         assert_eq!(
