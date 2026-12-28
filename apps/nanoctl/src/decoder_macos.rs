@@ -387,17 +387,30 @@ impl Codec {
     }
 
     pub fn hardware(self) -> bool {
-        if self == Self::Av1 {
-            unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(AV1) };
-        }
-        unsafe {
-            VTIsHardwareDecodeSupported(match self {
-                Self::H264 => H264,
-                Self::Hevc => HEVC,
-                Self::Av1 => AV1,
-            })
+        match self {
+            Self::Av1 => matches!(av1_hardware(), Ok(true)),
+            Self::H264 => unsafe { VTIsHardwareDecodeSupported(H264) },
+            Self::Hevc => unsafe { VTIsHardwareDecodeSupported(HEVC) },
         }
     }
+}
+
+// A virtualized Mac can report AV1 support without exposing a decoder.
+// Check once with the same pixel format and hardware requirement as a real stream.
+fn av1_hardware() -> &'static Result<bool> {
+    static AVAILABLE: std::sync::OnceLock<Result<bool>> = std::sync::OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(AV1) };
+        if !unsafe { VTIsHardwareDecodeSupported(AV1) } {
+            return Ok(false);
+        }
+        let (_, _, header) = av1_configuration(include_bytes!("../assets/svt-av1-fixture.av1"))
+            .ok_or_else(|| anyhow::anyhow!("invalid AV1 probe sequence header"))?;
+        let (sender, _receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, sender);
+        decoder.parameters.update_av1(&header);
+        decoder.create_session()
+    })
 }
 
 #[derive(Clone)]
@@ -1489,6 +1502,10 @@ impl Decoder {
         };
         if status != 0 || session.is_null() {
             unsafe { CFRelease(format.cast()) };
+            const NO_VIDEO_DECODER: OSStatus = -12906;
+            if self.codec == Codec::Av1 && status == NO_VIDEO_DECODER {
+                return Ok(false);
+            }
             bail!("decoder creation failed ({status})")
         }
         // Best-effort low-latency real-time hints on the VTDecompressionSession.
@@ -2425,7 +2442,7 @@ mod tests {
         let (info, _, _) = av1_configuration(units[0]).expect("SVT sequence header");
         assert_eq!((info.width, info.height, info.bitdepth), (320, 180, 8));
         let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !Codec::Av1.hardware() {
+        if !*av1_hardware().as_ref().expect("AV1 hardware probe failed") {
             eprintln!("verified fixture only, AV1 hardware decode unsupported");
             return;
         }
