@@ -590,7 +590,8 @@ pub(crate) async fn apply_and_restart(apply: impl FnOnce() -> Result<()>) -> Res
     if !service_is_running(&paths)? {
         return Ok(false);
     }
-    println!("Restarting nanoctl...");
+    // The app parses stdout as JSON.
+    eprintln!("Restarting nanoctl...");
     let request = StopRequestGuard::new(paths.create_request(STOP_TIMEOUT, "restart")?);
     let restarting = request.request.path.with_extension("restarting");
     let deadline = Instant::now() + STOP_TIMEOUT;
