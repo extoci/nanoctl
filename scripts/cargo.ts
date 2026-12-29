@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { restore, save } from "./warm.ts";
 
 const args = process.argv.slice(2);
 if (args.length === 0) throw new Error("usage: bun scripts/cargo.ts <cargo arguments>");
@@ -20,6 +21,18 @@ const cargoFromHome = cargoHome
   ? join(cargoHome, "bin", process.platform === "win32" ? "cargo.exe" : "cargo")
   : undefined;
 const cargo = cargoFromHome && existsSync(cargoFromHome) ? cargoFromHome : "cargo";
+
+// CI has its own cache, and a custom build directory is somebody else's choice.
+const warms = process.platform !== "win32" && !process.env.CI && !process.env.CARGO_TARGET_DIR;
+const root = join(import.meta.dir, "..");
+const target = "crates/nanoctl-agent/target";
+const optional = (error: unknown) => {
+  console.warn(`Continuing without the shared build cache: ${error}`);
+  return false;
+};
+if (warms && (await restore(root, target).catch(optional))) {
+  console.log("Started from the dependencies another worktree compiled.");
+}
 
 const subprocess = spawn(cargo, cargoArgs, {
   cwd: new URL("..", import.meta.url).pathname,
@@ -45,4 +58,8 @@ const exitCode = await new Promise<number>((resolve, reject) => {
     resolve(code ?? 1);
   });
 });
+// Only complete builds are worth keeping. `cargo check` leaves most of the work undone.
+if (warms && exitCode === 0 && ["build", "test"].includes(args[0]!)) {
+  await save(root, target).catch(optional);
+}
 process.exit(exitCode);
