@@ -51,7 +51,62 @@ const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLengt
 function start(offers, sound) {
   const events = new AbortController();
   let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
-  let host, repairs;
+  let host, repairs, remoteText, noticeTimer;
+  const copyText = $("#copy-text");
+  const sendText = $("#send-text");
+  const notice = $("#notice");
+
+  function notify(message) {
+    if (stopped) return;
+    notice.textContent = message;
+    notice.hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => (notice.hidden = true), 3000);
+  }
+
+  function clipboard() {
+    if (!host.capabilities.clipboard || !navigator.clipboard) return;
+    sendText.hidden = !navigator.clipboard.readText;
+    copyText.hidden = !navigator.clipboard.writeText;
+    copyText.disabled = remoteText === undefined;
+    const options = { signal: events.signal };
+    sendText.addEventListener(
+      "click",
+      async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (stopped || socket.readyState !== WebSocket.OPEN) return;
+          if (!text) return notify("No text on this clipboard.");
+          const message = JSON.stringify({ type: "clipboard", text });
+          if (new TextEncoder().encode(message).length >= 65536)
+            return notify("Too much text. Copy a smaller selection.");
+          socket.send(message);
+          notify("Text sent. Paste it on the remote computer.");
+        } catch {
+          notify("Allow clipboard access to send text.");
+        } finally {
+          if (!stopped) canvas.focus();
+        }
+      },
+      options,
+    );
+    copyText.addEventListener(
+      "click",
+      async () => {
+        if (remoteText === undefined) return;
+        try {
+          await navigator.clipboard.writeText(remoteText);
+          notify("Copied to this device.");
+        } catch {
+          notify("Allow clipboard access to copy text.");
+        } finally {
+          if (!stopped) canvas.focus();
+        }
+      },
+      options,
+    );
+  }
+
   const mute = $("#sound");
   let player = !sound
     ? null
@@ -79,6 +134,9 @@ function start(offers, sound) {
     stopped = true;
     events.abort();
     clearInterval(timer);
+    clearTimeout(noticeTimer);
+    remoteText = undefined;
+    copyText.hidden = sendText.hidden = notice.hidden = true;
     clearInterval(repairs);
     disconnect.onclick = null;
     if (socket?.readyState === WebSocket.OPEN) socket.send('{"type":"end"}');
@@ -398,6 +456,7 @@ function start(offers, sound) {
   }
 
   function controls() {
+    clipboard();
     const reliable = (data) => {
       if (control && socket.readyState === WebSocket.OPEN) socket.send(data);
     };
@@ -521,6 +580,14 @@ function start(offers, sound) {
       } catch {
         decoderFailed();
       }
+    } else if (
+      message.type === "clipboard" &&
+      control &&
+      host.capabilities.clipboard &&
+      typeof message.text === "string"
+    ) {
+      remoteText = message.text || undefined;
+      copyText.disabled = remoteText === undefined;
     } else if (message.type === "udp-feedback" && pads) {
       pads.configure(Uint8Array.from(atob(message.base64), (c) => c.charCodeAt(0)));
     } else if (message.type === "web-path") {

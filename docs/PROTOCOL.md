@@ -33,7 +33,12 @@ and adaptive trigger feedback from the host. The current Windows driver
 emulates a DualShock 4 and does not generate adaptive trigger effects.
 
 Opus audio plays through WebCodecs and Web Audio. Mute stops transmission.
-Clipboard and video forward error correction (FEC) are unavailable.
+With clipboard and control permission, **Send text** copies local text to the
+host clipboard. Paste it with the host's keyboard shortcut. **Copy from host**
+writes the latest text received from the host to your clipboard. Both actions
+require a click. The page never reads or writes your clipboard in the background.
+
+Video forward error correction (FEC) is unavailable.
 
 The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=1&maxFps=60` on
 the existing WebSocket, with the codec list adjusted as described above.
