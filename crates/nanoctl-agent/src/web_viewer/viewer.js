@@ -1,3 +1,4 @@
+import { repairFrame } from "./fec.js";
 import { sessionControls } from "./controls.js";
 import { soundPlayer, supportsSound } from "./audio.js";
 import { enableControllers } from "./controllers.js";
@@ -19,6 +20,7 @@ const wire = {
   pong: 0x44,
   video: 0x50,
   audio: 0x51,
+  fec: 0x52,
   input: 0x60,
   keyframe: 0x61,
   stats: 0x62,
@@ -216,6 +218,7 @@ function start(offers, sound) {
   function packet(kind, payload = new Uint8Array()) {
     const data = new Uint8Array(10 + payload.length);
     data[0] = kind;
+    if (kind === wire.hello) data[1] = 1; // UDP_CAP_VIDEO_FEC
     view(data).setBigUint64(2, token, true);
     data.set(payload, 10);
     send(active, data);
@@ -288,7 +291,8 @@ function start(offers, sound) {
             rtt = Math.round(lastPong - view(data).getFloat64(10));
           }
           if (data[0] === wire.audio) player?.receive(data.subarray(10));
-          if (data[0] === wire.video) video(data.subarray(10));
+          if (data[0] === wire.video || data[0] === wire.fec)
+            video(data.subarray(10), data[0] === wire.fec);
           if (data[0] === wire.feedback) pads?.feedback(data.subarray(10));
         }
       }
@@ -401,12 +405,13 @@ function start(offers, sound) {
     return { parts: [], size: 0, count: 0, arrived: performance.now(), requested: -Infinity };
   }
 
-  function video(data) {
+  function video(data, fec) {
     if (data.length < 5) return;
     const fields = view(data);
     const seq = fields.getUint32(0, true);
     const flags = data[4];
     const key = !!(flags & 1);
+    if (fec !== !!(flags & 16)) return;
     if (flags & 8) {
       if (next !== null && seq !== next && (seq - next) >>> 0 < 0x80000000 && !pending.has(next))
         pending.set(next, emptyFrame());
@@ -422,11 +427,13 @@ function start(offers, sound) {
       if (!key) return;
       next = seq;
     }
-    const offset = 5 + (flags & 2 ? 4 : 0) + (flags & 4 ? 8 : 0);
+    const offset = fec ? 10 : 5 + (flags & 2 ? 4 : 0) + (flags & 4 ? 8 : 0);
     if (data.length <= offset) return;
-    const part = flags & 2 ? fields.getUint16(5, true) : 0;
-    const total = flags & 2 ? fields.getUint16(7, true) : 1;
-    if (part >= total || total > 8192) return;
+    const part = fec || flags & 2 ? fields.getUint16(5, true) : 0;
+    const total = fec || flags & 2 ? fields.getUint16(7, true) : 1;
+    if (fec) {
+      if (total < 2 || total > 239 || part >= data[9] || data[9] > 16 || data.length > 1172) return;
+    } else if (part >= total || total > 8192) return;
     if (!pending.has(next)) pending.set(next, emptyFrame());
     if (!pending.has(seq)) pending.set(seq, emptyFrame());
     const frame = pending.get(seq);
@@ -434,10 +441,25 @@ function start(offers, sound) {
       frame.parts.length = total;
       frame.key = key;
     }
-    if (frame.parts[part] || total !== frame.parts.length || key !== frame.key) return;
-    frame.parts[part] = data.subarray(offset);
-    frame.size += data.length - offset;
-    if (++frame.count !== total) return;
+    if (total !== frame.parts.length || key !== frame.key || frame.count === total) return;
+    if (fec) {
+      frame.parity ??= new Map();
+      frame.parityCount ??= data[9];
+      frame.shardLength ??= data.length;
+      if (
+        frame.parity.has(part) ||
+        frame.parityCount !== data[9] ||
+        frame.shardLength !== data.length
+      )
+        return;
+      frame.parity.set(part, data.subarray(offset));
+    } else {
+      if (frame.parts[part]) return;
+      frame.parts[part] = data.subarray(offset);
+      frame.size += data.length - offset;
+      frame.count++;
+    }
+    if (frame.count !== total && !repairFrame(frame)) return;
     if (key && seq !== next) {
       for (const id of pending.keys())
         if ((seq - id) >>> 0 < 0x80000000 && id !== seq) pending.delete(id);

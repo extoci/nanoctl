@@ -42,7 +42,7 @@ host clipboard. Paste it with the host's keyboard shortcut. **Copy from host**
 writes the latest text received from the host to your clipboard. Both actions
 require a click. The page never reads or writes your clipboard in the background.
 
-Video forward error correction (FEC) is unavailable.
+The viewer uses host parity packets to recover missing video fragments before requesting retransmission.
 
 **Controls** lets you select a display, host audio output, resolution, frame rate
 and bitrate. Fit window follows the available physical pixels after a 250 ms
