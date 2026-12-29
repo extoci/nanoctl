@@ -1,4 +1,31 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A foreground change normally produces new pixels. Give the compositor
+/// time to deliver them before reopening a silent duplication session.
+#[derive(Default)]
+pub(crate) struct ForegroundChange {
+    previous: Option<usize>,
+    waiting_since: Option<Instant>,
+}
+
+impl ForegroundChange {
+    pub(crate) fn observe(&mut self, now: Instant, window: usize, on_display: bool) {
+        // Windows briefly has no foreground window during some switches.
+        if window == 0 || self.previous.replace(window).is_none_or(|id| id == window) {
+            return;
+        }
+        self.waiting_since = on_display.then_some(now);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.waiting_since = None;
+    }
+
+    pub(crate) fn stalled(&self, now: Instant) -> bool {
+        self.waiting_since
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(350))
+    }
+}
 
 /// Limits rebuilds until capture proves the replacement session is healthy.
 #[derive(Default)]
@@ -51,6 +78,28 @@ impl QuietRebuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_switch_without_new_pixels_shortens_the_idle_timeout() {
+        let mut change = ForegroundChange::default();
+        let start = Instant::now();
+        let later = start + Duration::from_millis(400);
+        change.observe(start, 1, true);
+        change.observe(start, 0, false);
+        assert!(!change.stalled(later));
+        change.observe(start, 2, false);
+        assert!(!change.stalled(later));
+        change.observe(start, 3, true);
+        assert!(!change.stalled(start + Duration::from_millis(300)));
+        change.clear(); // A normal switch delivered a frame.
+        change.observe(later, 3, true);
+        assert!(!change.stalled(later));
+        change.observe(later, 4, true);
+        change.observe(later + Duration::from_millis(200), 4, true);
+        assert!(change.stalled(later + Duration::from_millis(400)));
+        change.clear(); // One recovery per switch.
+        assert!(!change.stalled(later + Duration::from_secs(2)));
+    }
 
     #[test]
     fn a_still_screen_keeps_its_device_but_a_silent_session_gets_a_new_one() {
