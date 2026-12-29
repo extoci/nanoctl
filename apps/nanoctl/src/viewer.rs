@@ -127,6 +127,7 @@ pub struct Viewer {
     active_codec: Option<&'static str>,
     wheel_remainder: (f64, f64),
     stats: Option<String>,
+    timing: Option<String>,
     encoder_notice: Option<(&'static str, f32)>,
     full_screen: bool,
     sent_clipboard: Option<String>,
@@ -403,6 +404,7 @@ impl Viewer {
             active_codec: None,
             wheel_remainder: (0., 0.),
             stats: None,
+            timing: None,
             encoder_notice: None,
             full_screen: false,
             sent_clipboard: None,
@@ -426,6 +428,7 @@ impl Viewer {
         self.wheel_remainder = (0., 0.);
         self.encoder_notice = None;
         self.stage = Stage::Connecting;
+        self.timing = None;
         self.seen = false;
         self.dropped = None;
         self.over = None;
@@ -611,6 +614,7 @@ impl Viewer {
                     }
                 }
                 Update::Dropped(reason) => {
+                    self.timing = None;
                     self.release();
                     if self.live() {
                         self.stage = Stage::Retrying;
@@ -653,6 +657,7 @@ impl Viewer {
                 Update::EncoderNotice(notice) => {
                     self.encoder_notice = notice.map(|text| (text, now + 5.));
                 }
+                Update::Timing(line) => self.timing = Some(line),
                 Update::Stats(line) => self.stats = Some(line),
                 Update::Outputs(outputs, chosen) => {
                     self.outputs = outputs;
@@ -1742,6 +1747,9 @@ fn keys(v: &Viewer) -> El {
 fn logs(v: &Viewer) -> El {
     let mut body = col().w(WIDE);
     let name = &v.target.name;
+    if let Some(timing) = &v.timing {
+        body = body.child(hint(timing.clone()));
+    }
     if v.records {
         body = body.child(switch(
             "Log everything",

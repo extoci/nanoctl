@@ -45,6 +45,7 @@ pub enum Update {
     Ended(String),
     Clipboard(String),
     Stats(String),
+    Timing(String),
 }
 
 /// How far "log everything" has come.
@@ -180,9 +181,68 @@ pub fn pads() -> Vec<Pad> {
 struct Here {
     pushed: Mutex<VecDeque<(u64, u32, Instant, Instant)>>,
     committed: AtomicU64,
-    drawn: AtomicU64,
-    /// Sum and count since the last look, in microseconds.
-    sum: Mutex<(u64, u64)>,
+    draws: Mutex<Draws>,
+}
+
+struct Draws {
+    started: Instant,
+    first_ms: Option<u64>,
+    last: Option<(u64, Instant)>,
+    sum: u64,
+    count: u64,
+    gaps: VecDeque<u64>,
+}
+
+impl Default for Draws {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            first_ms: None,
+            last: None,
+            sum: 0,
+            count: 0,
+            gaps: VecDeque::new(),
+        }
+    }
+}
+
+impl Draws {
+    // Redraws and late completions are not new pictures.
+    fn record(&mut self, id: u64, done: Instant, total_us: u64) -> bool {
+        if let Some((previous, at)) = self.last {
+            if id <= previous || done < at {
+                return false;
+            }
+            if self.gaps.len() == 240 {
+                self.gaps.pop_front();
+            }
+            self.gaps.push_back((done - at).as_micros() as u64);
+        } else {
+            if done < self.started {
+                return false;
+            }
+            self.first_ms = Some((done - self.started).as_millis() as u64);
+        }
+        self.last = Some((id, done));
+        self.sum += total_us;
+        self.count += 1;
+        true
+    }
+
+    fn sample(&mut self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mean = (self.count > 0).then(|| (self.sum / self.count + 500) / 1000);
+        self.sum = 0;
+        self.count = 0;
+        let n = self.gaps.len();
+        let p95 = (n >= 20).then(|| {
+            let mut gaps = [0; 240];
+            for (dst, src) in gaps.iter_mut().zip(&self.gaps) {
+                *dst = *src;
+            }
+            *gaps[..n].select_nth_unstable((95 * n).div_ceil(100) - 1).1
+        });
+        (mean, self.first_ms, p95)
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -215,29 +275,13 @@ impl Here {
             return;
         };
         let total = us(done.saturating_duration_since(arrived));
-        if !self.record_draw(id, total) {
+        if !self.draws.lock().unwrap().record(id, done, total) {
             return;
         }
         recorder::note("video.render_complete", || {
             json!({"frame_id": seq, "arrival_to_drawn_us": total,
                 "present_latency_us": us(done.saturating_duration_since(timing.submitted_at))})
         });
-    }
-
-    // Window redraws can present the same picture again, even after a newer
-    // picture has completed. Only count the first completion of each new frame.
-    fn record_draw(&self, id: u64, total_us: u64) -> bool {
-        if self.drawn.fetch_max(id, Ordering::Relaxed) >= id {
-            return false;
-        }
-        let mut sum = self.sum.lock().unwrap();
-        *sum = (sum.0 + total_us, sum.1 + 1);
-        true
-    }
-
-    fn take_ms(&self) -> Option<u64> {
-        let (sum, count) = std::mem::take(&mut *self.sum.lock().unwrap());
-        (count > 0).then(|| (sum / count + 500) / 1000)
     }
 }
 
@@ -633,6 +677,8 @@ async fn run(
                 ..
             } => {
                 showing = false;
+                *here.draws.lock().unwrap() = Draws::default();
+                here.pushed.lock().unwrap().clear();
                 recorder::remember(format!("Connection ended: {reason}"));
                 if !reconnecting {
                     return out.send(Update::Ended(reason));
@@ -662,11 +708,18 @@ async fn run(
                     Some(Route::Relay) => " · Relay",
                     None => "",
                 };
-                let here = here.take_ms();
+                let (here, first_ms, gap_us) = here.draws.lock().unwrap().sample();
+                if let Some(first) = first_ms {
+                    let mut line = format!("First draw {first} ms");
+                    if let Some(gap) = gap_us {
+                        line.push_str(&format!(" · Frame gap p95 {:.1} ms", gap as f64 / 1000.));
+                    }
+                    out.send(Update::Timing(line));
+                }
                 let dimensions = size.load(Ordering::Relaxed);
                 recorder::note("stream.stats", || {
                     json!({"width": dimensions >> 32, "height": dimensions as u32,
-                        "route": route, "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here,
+                        "route": route, "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here, "first_draw_ms": first_ms, "frame_gap_p95_us": gap_us,
                         "loss_percent": stats.packet_loss_percent, "codec": stats.codec})
                 });
                 if let Some(rtt) = stats.rtt_ms {
@@ -815,13 +868,18 @@ mod tests {
 
     #[test]
     fn redraws_and_late_completions_do_not_inflate_draw_time() {
-        let here = Here::default();
-        assert!(here.record_draw(1, 6_000));
-        assert!(here.record_draw(2, 10_000));
-        assert!(!here.record_draw(1, 500_000));
-        assert!(!here.record_draw(2, 600_000));
-        assert_eq!(here.take_ms(), Some(8));
-        assert_eq!(here.take_ms(), None);
+        let mut draws = Draws::default();
+        let first = draws.started + Duration::from_millis(450);
+        assert!(draws.record(1, first, 6000));
+        assert!(draws.record(2, first + Duration::from_millis(8), 10000));
+        assert!(!draws.record(1, first, 500000));
+        assert!(!draws.record(2, first, 600000));
+        assert_eq!(draws.sample(), (Some(8), Some(450), None));
+        assert_eq!(draws.sample().0, None);
+        for id in 3..=21 {
+            assert!(draws.record(id, first + Duration::from_millis(8 * (id - 1)), 8000));
+        }
+        assert_eq!(draws.sample().2, Some(8000));
     }
 
     #[tokio::test]
