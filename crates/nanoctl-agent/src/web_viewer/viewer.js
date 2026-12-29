@@ -1,3 +1,4 @@
+import { sessionControls } from "./controls.js";
 import { soundPlayer, supportsSound } from "./audio.js";
 import { enableControllers } from "./controllers.js";
 
@@ -51,7 +52,7 @@ const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLengt
 function start(offers, sound) {
   const events = new AbortController();
   let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
-  let host, repairs, remoteText, noticeTimer;
+  let host, repairs, updateControls, remoteText, noticeTimer;
   const copyText = $("#copy-text");
   const sendText = $("#send-text");
   const notice = $("#notice");
@@ -551,8 +552,8 @@ function start(offers, sound) {
       udp: "1",
       codecs: offers.map((offer) => offer.id).join(","),
       audio: player ? "1" : "0",
-      maxFps: "60",
     });
+    if (codecChoice.value === "av1") params.set("softwareAv1", "1");
     socket = new WebSocket("/v1/connect?" + params);
   } catch {
     return stop("Could not start the viewer.");
@@ -573,6 +574,15 @@ function start(offers, sound) {
       mute.hidden = !player;
       token = BigInt("0x" + message.udp.token);
       control = host.remoteInput && host.viewer.mayControl;
+      updateControls = sessionControls(
+        host,
+        control,
+        (data) => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(data);
+        },
+        notify,
+        events.signal,
+      );
       videoConfig = { ...offer.config };
       try {
         decoder = new VideoDecoder({ output: display, error: decoderFailed });
@@ -596,7 +606,7 @@ function start(offers, sound) {
       });
     } else if (message.type === "end") {
       stop("The host ended the connection.");
-    }
+    } else updateControls?.(message);
   };
 }
 
@@ -620,7 +630,7 @@ try {
     .sort((a, b) => Number(b.hardware) - Number(a.hardware));
   if (!offers.length) throw Error("This browser and host have no video codec in common.");
   for (const { id } of offers) codecChoice.add(new Option(labels[id], id));
-  $("label").hidden = offers.length < 2;
+  codecChoice.parentElement.hidden = offers.length < 2;
   status.textContent = "Connecting will end any other session on this computer.";
   const sound = await supportsSound();
   connect.hidden = false;

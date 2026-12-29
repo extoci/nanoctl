@@ -110,6 +110,26 @@
         width: auto;
         touch-action: none;
       }
+      #controls {
+        inset: 56px 12px auto auto;
+        width: min(340px, calc(100vw - 24px));
+        padding: 10px 16px;
+        border: 1px solid #37383b;
+        border-radius: 14px;
+        background: #191a1c;
+        box-shadow: 0 12px 40px #0008;
+      }
+      #controls label:not([hidden]) {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin: 10px 0;
+      }
+      #controls select {
+        max-width: 62%;
+        text-overflow: ellipsis;
+      }
       #notice {
         position: absolute;
         bottom: 24px;
@@ -160,10 +180,42 @@
         <button id="dualsense" aria-pressed="false" title="Use a DualSense via WebHID" hidden>
           DualSense
         </button>
+        <button id="settings" popovertarget="controls" hidden>Controls</button>
         <button id="fullscreen" hidden>Full screen</button>
         <button id="disconnect" hidden>Disconnect</button>
       </nav>
     </header>
+    <aside popover id="controls" aria-label="Session controls">
+      <label>Display<select id="display"></select></label>
+      <label>Host output<select id="output"></select></label>
+      <label
+        >Resolution<select id="size">
+          <option value="fit">Fit window</option>
+          <option value="">Host maximum</option>
+          <option value="2160">4K</option>
+          <option value="1440">1440p</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
+        </select></label
+      >
+      <label
+        >Frame rate<select id="fps">
+          <option value="">Display</option>
+          <option value="240">240 fps</option>
+          <option value="120">120 fps</option>
+          <option value="60">60 fps</option>
+          <option value="30">30 fps</option>
+        </select></label
+      >
+      <label
+        >Bitrate<select id="bitrate">
+          <option value="">Host maximum</option>
+          <option value="20000">20 Mbps</option>
+          <option value="10000">10 Mbps</option>
+          <option value="5000">5 Mbps</option>
+        </select></label
+      >
+    </aside>
     <main>
       <section>
         <h1>nanoctl</h1>

@@ -636,6 +636,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
             .route("/viewer", get(viewer))
             .route("/viewer.js", get(viewer))
             .route("/audio.js", get(viewer))
+            .route("/controls.js", get(viewer))
             .route("/controllers.js", get(viewer))
             .route("/dualsense.js", get(viewer))
     } else {
@@ -671,6 +672,7 @@ async fn viewer(
     let script = match uri.path() {
         "/viewer.js" => Some(include_str!("web_viewer/viewer.js")),
         "/audio.js" => Some(include_str!("web_viewer/audio.js")),
+        "/controls.js" => Some(include_str!("web_viewer/controls.js")),
         "/dualsense.js" => Some(include_str!("web_viewer/dualsense.js")),
         "/controllers.js" => Some(include_str!("web_viewer/controllers.js")),
         _ => None,
