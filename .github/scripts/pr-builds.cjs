@@ -22,6 +22,27 @@ async function getPullRequest({ github, context, number, requester, expectedSha 
   return pr;
 }
 
+// What the iOS app is built from. project.yml stamps the version from package.json.
+const iosInput = /^(apps\/ios\/|package\.json$|\.github\/(workflows|scripts)\/pr-builds\.)/;
+
+async function changesIos({ github, context, core, pr }) {
+  try {
+    const files = await github.paginate(github.rest.pulls.listFiles, {
+      ...context.repo,
+      pull_number: pr.number,
+      per_page: 100,
+    });
+    // GitHub stops listing at 3,000 files, so build when the list may be short.
+    if (files.length < pr.changed_files) return true;
+    return files.some((file) =>
+      [file.filename, file.previous_filename].some((name) => name && iosInput.test(name)),
+    );
+  } catch (error) {
+    core.warning(`Building iOS because the changed files are unknown: ${error.message}`);
+    return true;
+  }
+}
+
 exports.request = async ({ github, context, core }) => {
   const { issue, comment } = context.payload;
   if (!issue?.pull_request || !command.test(comment?.body?.trim() ?? "")) return;
@@ -71,4 +92,5 @@ exports.authorize = async ({ github, context, core }) => {
   const pr = await getPullRequest({ github, context, number, requester, expectedSha });
   core.setOutput("pr", String(pr.number));
   core.setOutput("sha", pr.head.sha);
+  core.setOutput("ios", String(await changesIos({ github, context, core, pr })));
 };

@@ -77,6 +77,8 @@ The `PR builds` workflow produces these artifacts for that commit:
 - An unsigned iOS device archive ZIP. Sign it with your Apple team before
   installing it on an iPhone. The workflow needs no signing credentials.
 
+The two iOS builds run only when the PR changes the iOS app.
+
 Download them from the workflow run's summary or Artifacts section. Artifacts
 expire after seven days. They include the source commit and checksums. These builds do not create a release or install
 anything. Normal PR checks do not run these full app builds.

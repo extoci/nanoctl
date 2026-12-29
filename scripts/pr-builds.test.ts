@@ -11,10 +11,15 @@ function fixture(permission = "write") {
   const pr = {
     number: 405,
     state: "open",
+    changed_files: 1,
     base: { repo: { full_name: "extoci/nanoctl" } },
     head: { sha, repo: { full_name: "contributor/nanoctl" } },
   };
+  const files: { filename: string; previous_filename?: string }[] = [
+    { filename: "crates/nanoctl-agent/src/main.rs" },
+  ];
   const github = {
+    paginate: async (_list: unknown, _query: unknown) => files,
     rest: {
       repos: {
         getCollaboratorPermissionLevel: async ({ username }: { username: string }) => {
@@ -22,7 +27,7 @@ function fixture(permission = "write") {
           return { data: { permission } };
         },
       },
-      pulls: { get: async () => ({ data: pr }) },
+      pulls: { get: async () => ({ data: pr }), listFiles: {} },
       actions: {
         createWorkflowDispatch: async (value: unknown) => calls.dispatches.push(value),
       },
@@ -34,7 +39,11 @@ function fixture(permission = "write") {
     addLink: () => summary,
     write: async () => {},
   };
-  const core = { summary, setOutput: (key: string, value: string) => (outputs[key] = value) };
+  const core = {
+    summary,
+    setOutput: (key: string, value: string) => (outputs[key] = value),
+    warning: () => {},
+  };
   const context = {
     actor: "maintainer",
     eventName: "issue_comment",
@@ -50,7 +59,7 @@ function fixture(permission = "write") {
       inputs: { pr: "405", sha, requested_by: "maintainer" },
     },
   };
-  return { github, core, context, pr, calls, outputs };
+  return { github, core, context, pr, files, calls, outputs };
 }
 
 describe("on-demand PR build requests", () => {
@@ -105,9 +114,44 @@ describe("on-demand PR build requests", () => {
     const env = fixture();
     env.context.eventName = "pull_request";
     await authorize(env);
-    expect(env.outputs).toEqual({ pr: "405", sha });
+    expect(env.outputs).toEqual({ pr: "405", sha, ios: "false" });
     env.pr.head.sha = "b".repeat(40);
     await expect(authorize(env)).rejects.toThrow("head changed");
+  });
+
+  async function buildsIos(change: (env: ReturnType<typeof fixture>) => void) {
+    const env = fixture();
+    env.context.eventName = "pull_request";
+    change(env);
+    await authorize(env);
+    return env.outputs.ios;
+  }
+
+  test.each(["apps/ios/project.yml", "package.json", ".github/workflows/pr-builds.yml"])(
+    "iOS is built when the PR changes %s",
+    async (filename) => {
+      expect(await buildsIos((env) => env.files.push({ filename }))).toBe("true");
+    },
+  );
+
+  test("iOS is built when a file leaves its folder", async () => {
+    const moved = { filename: "docs/old.swift", previous_filename: "apps/ios/Old.swift" };
+    expect(await buildsIos((env) => env.files.push(moved))).toBe("true");
+  });
+
+  test("iOS is not built for changes elsewhere", async () => {
+    expect(await buildsIos(() => {})).toBe("false");
+    expect(
+      await buildsIos((env) => env.files.push({ filename: "apps/nanoctl/package.json" })),
+    ).toBe("false");
+  });
+
+  test("iOS is built when the changed files are incomplete or unknown", async () => {
+    expect(await buildsIos((env) => (env.pr.changed_files = 4000))).toBe("true");
+    const broken = async () => {
+      throw new Error("GitHub is down");
+    };
+    expect(await buildsIos((env) => (env.github.paginate = broken))).toBe("true");
   });
 
   test("unrelated labels do not authorize a build", async () => {
