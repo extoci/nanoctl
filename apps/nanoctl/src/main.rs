@@ -287,6 +287,10 @@ fn main() {
                 sample(s, &[("gaming-rig", "windows", true)]);
                 s.settings.sample(false);
             }),
+            ("advanced", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample_advanced();
+            }),
             ("labs", |s| {
                 sample(s, &[("gaming-rig", "windows", true)]);
                 s.settings.sample(true);

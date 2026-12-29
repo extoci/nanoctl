@@ -10,6 +10,16 @@ use crate::{
 use rune::{Color, Cursor, El, Shape, TextStyle, Tx, canvas, col, el, row, text};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
+mod advanced;
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Page {
+    #[default]
+    Main,
+    Advanced,
+    Labs,
+}
+
 const MOVE: f32 = 0.28;
 
 #[derive(Default)]
@@ -17,7 +27,8 @@ pub struct Settings {
     pub open: bool,
     /// When it last opened or closed.
     at: f32,
-    labs_page: bool,
+    page: Page,
+    advanced: advanced::Editor,
     turned: f32,
     labs: Vec<Lab>,
     /// What is switched on here but not yet on the host.
@@ -63,7 +74,10 @@ impl Settings {
             .collect()
     }
     fn busy(&self) -> bool {
-        self.asking.is_some() || self.saving.is_some() || self.report.is_some()
+        self.advanced.busy()
+            || self.asking.is_some()
+            || self.saving.is_some()
+            || self.report.is_some()
     }
     fn did(&self, what: &str) -> bool {
         self.did.is_some_and(|(done, _)| done == what)
@@ -72,7 +86,7 @@ impl Settings {
         self.open = true;
         self.at = -1.;
         self.turned = -1.;
-        self.labs_page = labs_page;
+        self.page = if labs_page { Page::Labs } else { Page::Main };
         let lab = |id: &str, title: &str, description: &str, tradeoff: &str, on| Lab {
             id: id.into(),
             title: title.into(),
@@ -123,7 +137,7 @@ pub fn open(s: &mut State, tx: &mut Tx) {
     if t.open {
         return;
     }
-    (t.open, t.at, t.labs_page, t.trouble) = (true, now, false, None);
+    (t.open, t.at, t.page, t.trouble) = (true, now, Page::Main, None);
     if s.home.shared && !rune::is_headless() && t.asking.is_none() {
         t.asking = Some(Job::run(|| labs(None)));
     }
@@ -136,9 +150,12 @@ pub fn back(s: &mut State, now: f32, tx: &mut Tx) -> bool {
     if !t.open {
         return false;
     }
+    if t.advanced.busy() && t.advanced.changed() {
+        return true;
+    }
     s.flow.time = now;
-    if t.labs_page {
-        (t.labs_page, t.turned) = (false, now);
+    if t.page != Page::Main {
+        (t.page, t.turned) = (Page::Main, now);
     } else {
         (t.open, t.at) = (false, now);
     }
@@ -148,7 +165,7 @@ pub fn back(s: &mut State, now: f32, tx: &mut Tx) -> bool {
 
 pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
     let t = &mut s.settings;
-    let mut changed = false;
+    let mut changed = t.advanced.poll(&mut s.update);
     if let Some(answer) = t.asking.as_ref().and_then(Job::poll) {
         t.asking = None;
         changed = true;
@@ -339,13 +356,16 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
     }
     let wide = (w - 40.).min(560.);
     let turned = ease((now - t.turned) / MOVE);
-    let (title, body) = if t.labs_page {
-        ("Labs", labs_body(wide, s))
-    } else {
-        ("Settings", main_body(wide, s))
+    let (title, list, body) = match t.page {
+        Page::Labs => ("Labs", "labs-list", labs_body(wide, s)),
+        Page::Advanced => ("Advanced", "advanced-list", advanced::body(wide, s)),
+        Page::Main => ("Settings", "settings-list", main_body(wide, s)),
     };
-    let slide = 18. * (1. - out) + if t.labs_page { 1. } else { -1. } * 18. * (1. - turned);
-    let changed = t.labs_page && (t.applying || t.picked != t.applied());
+    let slide =
+        18. * (1. - out) + if t.page != Page::Main { 1. } else { -1. } * 18. * (1. - turned);
+    let advanced = t.page == Page::Advanced;
+    let changed = (t.page == Page::Labs && (t.applying || t.picked != t.applied()))
+        || (advanced && t.advanced.changed());
     let foot = if changed { 68. } else { 0. };
     let mut page = el()
         .key("settings-page")
@@ -382,11 +402,7 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
         )
         .child(
             col()
-                .key(if t.labs_page {
-                    "labs-list"
-                } else {
-                    "settings-list"
-                })
+                .key(list)
                 .size(w, (h - 56. - foot).max(1.))
                 .absolute(0., 56.)
                 .scroll(rune::ScrollSpec::default())
@@ -403,7 +419,7 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
     if changed {
         page = page.child(
             row()
-                .key("labs-foot")
+                .key("settings-foot")
                 .size(w, foot)
                 .absolute(0., h - foot)
                 .center()
@@ -411,7 +427,9 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
                 .fill(Color::srgb(0x141413))
                 .child(
                     words(
-                        if t.applying {
+                        if advanced {
+                            t.advanced.notice(&s.update)
+                        } else if t.applying {
                             "Restarting sharing…"
                         } else {
                             "Sharing restarts for a few seconds."
@@ -422,11 +440,17 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
                     )
                     .max_w(wide - 130.),
                 )
-                .children((!t.applying).then(|| {
+                .child(if advanced {
+                    home::small("Apply", true)
+                        .key("advanced-apply")
+                        .disabled(t.advanced.busy() || s.update.busy() || s.home.changing())
+                        .on_press(advanced::apply)
+                } else {
                     home::small("Apply", true)
                         .key("labs-apply")
+                        .disabled(t.applying)
                         .on_press(apply_labs)
-                })),
+                }),
         );
     }
     root.child(page)
@@ -567,6 +591,23 @@ fn main_body(wide: f32, s: &State) -> El {
         ],
     ));
 
+    let mut options = vec![
+        entry(
+            "set-advanced",
+            wide,
+            "Advanced",
+            "Choose stable or alpha updates.",
+            chevron(false, 12.),
+            12.,
+        )
+        .role("button")
+        .label("Advanced")
+        .cursor(Cursor::Pointer)
+        .hover_fill(Color::srgba(0xffffff08))
+        .focusable(true)
+        .focus_ring(2., -2., Color::srgb(0x8fcaff))
+        .on_press(advanced::open),
+    ];
     if s.home.shared {
         let on = t.labs.iter().filter(|lab| lab.on).count();
         let about = match (t.trouble, on) {
@@ -574,26 +615,23 @@ fn main_body(wide: f32, s: &State) -> El {
             (_, 0) => "Try what we’re still testing.".into(),
             (_, n) => format!("{n} on"),
         };
-        page = page.child(group(
-            wide,
-            "Experiments",
-            vec![
-                entry("set-labs", wide, "Labs", &about, chevron(false, 12.), 12.)
-                    .role("button")
-                    .label("Labs")
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(Color::srgba(0xffffff08))
-                    .focusable(true)
-                    .focus_ring(2., -2., Color::srgb(0x8fcaff))
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        let now = tx.clock() as f32;
-                        s.flow.time = now;
-                        (s.settings.labs_page, s.settings.turned) = (true, now);
-                        tx.wake_after(Duration::ZERO);
-                    }),
-            ],
-        ));
+        options.push(
+            entry("set-labs", wide, "Labs", &about, chevron(false, 12.), 12.)
+                .role("button")
+                .label("Labs")
+                .cursor(Cursor::Pointer)
+                .hover_fill(Color::srgba(0xffffff08))
+                .focusable(true)
+                .focus_ring(2., -2., Color::srgb(0x8fcaff))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let now = tx.clock() as f32;
+                    s.flow.time = now;
+                    (s.settings.page, s.settings.turned) = (Page::Labs, now);
+                    tx.wake_after(Duration::ZERO);
+                }),
+        );
     }
+    page = page.child(group(wide, "More", options));
 
     let mut logs = Vec::new();
     if s.home.shared {
