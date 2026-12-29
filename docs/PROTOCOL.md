@@ -21,6 +21,8 @@ connecting to disable fallback.
 
 With control permission, you can use the keyboard, mouse and scroll wheel.
 **Controls** includes scroll speed, game mouse speed and **Release keys and mouse**.
+Use the shortcut buttons to switch apps or open Task Manager on Windows,
+or to switch apps, open Spotlight or show Force Quit on macOS.
 Select **Game mouse** for relative movement. Press Esc to release the pointer.
 On Windows the viewer displays the host cursor when the host sends it.
 

@@ -137,6 +137,17 @@
         max-width: 62%;
         text-overflow: ellipsis;
       }
+      #input-actions,
+      #keys {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 10px 0;
+      }
+      #controls {
+        max-height: calc(100dvh - 68px);
+        overflow: auto;
+      }
       #notice {
         position: absolute;
         bottom: 24px;
@@ -239,8 +250,11 @@
             <option value="2">200%</option>
           </select></label
         >
-        <button id="game">Game mouse</button>
-        <button id="release">Release keys and mouse</button>
+        <div id="keys"></div>
+        <div id="input-actions">
+          <button id="game">Game mouse</button>
+          <button id="release">Release keys and mouse</button>
+        </div>
       </div>
     </aside>
     <main>
