@@ -42,6 +42,7 @@ jobs:
     outputs:
       pr: ${{ steps.authorize.outputs.pr }}
       sha: ${{ steps.authorize.outputs.sha }}
+      ios: ${{ steps.authorize.outputs.ios }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -109,8 +110,10 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # Macs are scarce, and without an iOS change these two builds only repeat what master has.
   ios:
     needs: authorize
+    if: needs.authorize.outputs.ios != 'false'
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
@@ -179,6 +182,7 @@ jobs:
         env:
           PR_NUMBER: ${{ needs.authorize.outputs.pr }}
           HEAD_SHA: ${{ needs.authorize.outputs.sha }}
+          IOS: ${{ needs.authorize.outputs.ios }}
         with:
           script: |
             const { data } = await github.rest.actions.listWorkflowRunArtifacts({
@@ -191,5 +195,7 @@ jobs:
                 `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/artifacts/${artifact.id}`);
               core.summary.addRaw('\n\n');
             }
-            core.summary.addRaw('The iOS device archive is unsigned. Sign it with your Apple team before device installation.\n');
+            core.summary.addRaw(process.env.IOS === 'false'
+              ? 'This PR does not change the iOS app, so it was not built.\n'
+              : 'The iOS device archive is unsigned. Sign it with your Apple team before device installation.\n');
             await core.summary.write();
