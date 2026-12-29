@@ -642,23 +642,58 @@ function start(offers, sound) {
       { passive: false, signal: events.signal },
     );
     const encoder = new TextEncoder();
+    function sendKey(physical, value, up) {
+      const code = encoder.encode(physical);
+      const key = encoder.encode(value);
+      if (!key.length || key.length > 255 || code.length > 255) return;
+      reliable(new Uint8Array([13, Number(up), code.length, key.length, ...code, ...key]));
+    }
+    const mac = /^(macos|darwin)$/i.test(host.platform);
+    const meta = ["MetaLeft", "Meta"],
+      alt = ["AltLeft", "Alt"],
+      tab = ["Tab", "Tab"];
+    const shortcuts = mac
+      ? [
+          ["Spotlight", [meta, ["Space", " "]]],
+          ["Switch app", [meta, tab]],
+          ["Force Quit", [meta, alt, ["Escape", "Escape"]]],
+        ]
+      : [
+          ["Start menu", [meta]],
+          ["Switch app", [alt, tab]],
+          [
+            "Task Manager",
+            [
+              ["ControlLeft", "Control"],
+              ["ShiftLeft", "Shift"],
+              ["Escape", "Escape"],
+            ],
+          ],
+        ];
+    // These shortcuts are normally consumed by the browser or local OS.
+    $("#keys").replaceChildren(
+      ...shortcuts.map(([title, chord]) => {
+        const button = document.createElement("button");
+        button.textContent = title;
+        button.addEventListener(
+          "click",
+          () => {
+            release();
+            for (const [code, key] of chord) sendKey(code, key, false);
+            for (const [code, key] of [...chord].reverse()) sendKey(code, key, true);
+            menu.hidePopover();
+            canvas.focus();
+          },
+          options,
+        );
+        return button;
+      }),
+    );
     function keyboard(event) {
       if (canvas.hidden || document.activeElement !== canvas) return;
       event.preventDefault();
       if (event.repeat) return;
-      const code = encoder.encode(event.code);
-      const key = encoder.encode(event.key);
-      if (!key.length || key.length > 255 || code.length > 255) return;
-      reliable(
-        new Uint8Array([
-          13,
-          Number(event.type === "keyup"),
-          code.length,
-          key.length,
-          ...code,
-          ...key,
-        ]),
-      );
+      sendKey(event.code, event.key, event.type === "keyup");
     }
     window.addEventListener("keydown", keyboard, options);
     window.addEventListener("keyup", keyboard, options);
