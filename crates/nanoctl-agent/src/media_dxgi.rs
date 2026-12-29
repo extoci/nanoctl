@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::display::{Frame, Monitor};
-use crate::dxgi_recovery::{DxgiRecoveryBudget, QuietRebuild};
+use crate::dxgi_recovery::{DxgiRecoveryBudget, ForegroundChange, QuietRebuild};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
@@ -27,7 +27,8 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromWindow};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{HRESULT, Interface};
 
 use super::{DirtyRect, LatestFrame, PipelineStats};
@@ -1328,6 +1329,8 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     let mut starvation_since: Option<Instant> = None;
     let mut recovery_budget = DxgiRecoveryBudget::default();
     let mut quiet = QuietRebuild::default();
+    let mut foreground = ForegroundChange::default();
+    let mut next_sample = previous_loop;
     loop {
         let Some(latest) = slot.upgrade() else {
             return;
@@ -1356,6 +1359,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         if dup.as_ref().is_some_and(|active| !active.is_current()) {
             // Display topology, mode, or HDR state changed: rebuild immediately
             // rather than waiting for AcquireNextFrame starvation.
+            foreground.clear();
             starvation_since = None;
             if !recreate_bounded(
                 h_monitor,
@@ -1371,6 +1375,14 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
             }
             continue;
         }
+        if loop_started >= next_sample {
+            next_sample = loop_started + Duration::from_millis(100);
+            // These borrowed handles are only compared, never dereferenced.
+            let window = unsafe { GetForegroundWindow() };
+            let on_display = !window.0.is_null()
+                && unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) } == h_monitor;
+            foreground.observe(loop_started, window.0 as usize, on_display);
+        }
         let acquire_started = Instant::now();
         let (acquired, emit_gen) = {
             let active = dup.as_mut().expect("duplication checked above");
@@ -1380,6 +1392,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
             Ok(Some((frame, dirty, gpu, mapped))) => {
+                foreground.clear();
                 quiet.record_frame();
                 recovery_budget.record_healthy_capture();
                 starvation_since = None;
@@ -1402,13 +1415,15 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 if dup.as_ref().is_some_and(Duplication::is_current) {
                     recovery_budget.record_healthy_capture();
                 }
-                let starved = match starvation_since {
-                    Some(since) => since.elapsed() >= Duration::from_secs(3),
-                    None => {
-                        starvation_since = Some(Instant::now());
-                        false
-                    }
-                };
+                let switched = foreground.stalled(Instant::now());
+                let starved = switched
+                    || match starvation_since {
+                        Some(since) => since.elapsed() >= Duration::from_secs(3),
+                        None => {
+                            starvation_since = Some(Instant::now());
+                            false
+                        }
+                    };
                 // Give the existing session one acquire after a resume: if
                 // the compositor can still deliver accumulated changes, no
                 // rebuild is needed. The stale post-suspend session observed
@@ -1435,7 +1450,11 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                     );
                     return;
                 }
-                if starved {
+                if switched {
+                    tracing::debug!("requested DXGI recovery after foreground change");
+                }
+                if starved || resumed {
+                    foreground.clear();
                     // The rebuild restarts the starvation clock either way: a
                     // healthy fresh session delivers its initial frame, and a
                     // failing one must not be rebuilt every 100ms.
@@ -1452,6 +1471,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 }
                 // Desktop switch, UAC/secure desktop, mode change, or GPU TDR:
                 // rebuild the duplication and D3D11 device.
+                foreground.clear();
                 starvation_since = None;
                 if !recreate_bounded(
                     h_monitor,
