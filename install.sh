@@ -21,14 +21,11 @@ case "$(uname -s):$(uname -m)" in
     platform=linux
     target=linux-arm64
     ;;
-  Darwin:x86_64)
-    platform=macos
-    target=macos-x64
-    ;;
   Darwin:arm64|Darwin:aarch64)
     platform=macos
     target=macos-arm64
     ;;
+  Darwin:x86_64) fail "nanoctl needs a Mac with Apple silicon" ;;
   *) fail "unsupported platform: $(uname -s) $(uname -m)" ;;
 esac
 
@@ -40,6 +37,7 @@ fi
 
 temporary="$(mktemp -d 2>/dev/null || mktemp -d -t nanoctl)"
 staging=
+app_staging=
 lock=
 rollback=0
 cleanup() {
@@ -51,7 +49,11 @@ cleanup() {
     else
       printf 'nanoctl installer: rollback incomplete; remaining files are in %s\n' "$staging" >&2
       staging=
+      app_staging=
     fi
+  fi
+  if [ -n "$app_staging" ]; then
+    rm -rf "$app_staging" || status=1
   fi
   if [ -n "$staging" ]; then
     rm -rf "$staging" || status=1
@@ -65,12 +67,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-if [ -n "${NANOCTL_BINARY:-}" ]; then
+# On a Mac the release is one app with the host inside. The command is a link into it.
+app=
+if [ -n "${NANOCTL_BINARY:-}" ] && [ -d "$NANOCTL_BINARY" ]; then
+  app="$NANOCTL_BINARY"
+elif [ -n "${NANOCTL_BINARY:-}" ]; then
   [ -x "$NANOCTL_BINARY" ] || fail "NANOCTL_BINARY is not executable: $NANOCTL_BINARY"
   cp "$NANOCTL_BINARY" "$temporary/nanoctl"
 else
   command -v curl >/dev/null 2>&1 || fail "curl is required"
   asset="nanoctl-$target"
+  [ "$platform" != macos ] || asset="$asset.zip"
   printf 'Downloading nanoctl for %s...\n' "$target"
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset" -o "$temporary/nanoctl"
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset.sha256" -o "$temporary/nanoctl.sha256"
@@ -89,15 +96,41 @@ else
     fail "sha256sum, shasum, or openssl is required"
   fi
   [ "$expected" = "$actual" ] || fail "release checksum did not match"
+  if [ "$platform" = macos ]; then
+    ditto -x -k "$temporary/nanoctl" "$temporary/release" || fail "release archive is damaged"
+    app="$temporary/release/Nanoctl.app"
+  fi
+fi
+if [ -n "$app" ]; then
+  for program in nanoctl nanoctl-app; do
+    binary="$app/Contents/MacOS/$program"
+    [ -f "$binary" ] && [ -x "$binary" ] || fail "the app lacks an executable $program"
+  done
 fi
 install_dir="$HOME/.local/bin"
 binary_path="$install_dir/nanoctl"
 mkdir -p "$install_dir"
 staging="$(mktemp -d "$install_dir/.nanoctl.install.XXXXXX")"
 candidate="$staging/nanoctl"
-cp "$temporary/nanoctl" "$candidate"
-chmod 755 "$candidate"
-"$candidate" --version >/dev/null || fail "candidate binary could not run"
+if [ -n "$app" ]; then
+  app_root="${NANOCTL_APP_DIR:-/Applications}"
+  if [ -z "${NANOCTL_APP_DIR:-}" ] && [ ! -w "$app_root" ]; then
+    app_root="$HOME/Applications"
+  fi
+  mkdir -p "$app_root"
+  app_path="$app_root/Nanoctl.app"
+  # Copied next to its place first, so that swapping it is a rename.
+  app_staging="$(mktemp -d "$app_root/.nanoctl.install.XXXXXX")"
+  cp -Rp "$app" "$app_staging/Nanoctl.app"
+  candidate="$app_staging/Nanoctl.app/Contents/MacOS/nanoctl"
+else
+  cp "$temporary/nanoctl" "$candidate"
+  chmod 755 "$candidate"
+fi
+candidate_version="$("$candidate" --version)" || fail "candidate binary could not run"
+if [ -n "$app" ] && [ "$VERSION" != latest ]; then
+  [ "$candidate_version" = "nanoctl ${VERSION#v}" ] || fail "downloaded app does not match $VERSION"
+fi
 
 config_output="$("$candidate" paths)" || fail "candidate could not report its configuration path"
 case "$config_output" in
@@ -210,6 +243,20 @@ restore_install() {
     systemctl --user disable nanoctl.service || result=1
   fi
   if [ "$files_changed" -eq 1 ]; then
+    if [ -n "$app" ]; then
+      # Both renames stay on the same volume. If the candidate is still
+      # staged, the app at the destination is not ours to remove.
+      if ! path_exists "$app_staging/Nanoctl.app" && path_exists "$app_path"; then
+        mv "$app_path" "$app_staging/Nanoctl.app" || result=1
+      fi
+      if path_exists "$app_staging/previous"; then
+        if path_exists "$app_path"; then
+          result=1
+        else
+          mv "$app_staging/previous" "$app_path" || result=1
+        fi
+      fi
+    fi
     restore_path "$staging/previous-binary" "$binary_path" || result=1
     restore_path "$staging/previous-service" "$service_path" || result=1
     if [ "$platform" = linux ]; then
@@ -267,6 +314,13 @@ if path_exists "$service_path"; then
   cp -pP "$service_path" "$staging/previous-service"
 fi
 
+# Updating the app must not start sharing a computer that was not shared.
+leave_stopped=0
+if [ "${NANOCTL_UPDATE:-}" = 1 ] && [ "$service_was_running" -eq 0 ] &&
+  [ "$launchd_was_loaded" -eq 0 ] && ! path_exists "$service_path"; then
+  leave_stopped=1
+fi
+
 files_changed=0
 start_attempted=0
 enable_attempted=0
@@ -280,7 +334,23 @@ elif [ "$launchd_was_loaded" -eq 1 ]; then
 fi
 
 files_changed=1
-mv -f "$candidate" "$binary_path"
+if [ -n "$app" ]; then
+  if path_exists "$app_path"; then
+    [ -d "$app_path" ] || fail "expected an app directory at $app_path"
+    mv "$app_path" "$app_staging/previous"
+  fi
+  mv "$app_staging/Nanoctl.app" "$app_path"
+  ln -s "$app_path/Contents/MacOS/nanoctl" "$staging/link"
+  mv -f "$staging/link" "$binary_path"
+else
+  mv -f "$candidate" "$binary_path"
+fi
+if [ "$leave_stopped" -eq 1 ]; then
+  "$binary_path" config >/dev/null || fail "installed nanoctl could not run"
+  rollback=0
+  printf '\nnanoctl is installed. This computer is not shared.\n'
+  exit 0
+fi
 mv -f "$staging/service" "$service_path"
 if [ "$platform" = linux ]; then
   systemctl --user daemon-reload
@@ -328,6 +398,7 @@ case ":$PATH:" in
 esac
 if [ "$platform" = macos ]; then
   printf 'macOS may ask you to allow Screen Recording and Accessibility for nanoctl.\n'
+  [ -z "$app" ] || printf 'Open Nanoctl from %s to use it.\n' "$app_root"
 fi
 
 if [ -f "$config_path" ]; then

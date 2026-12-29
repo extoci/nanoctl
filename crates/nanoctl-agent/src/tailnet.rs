@@ -46,6 +46,11 @@ pub struct Identity {
     pub tags: Vec<String>,
     #[serde(skip)]
     pub grants: Option<Vec<Value>>,
+    #[serde(skip)]
+    pub device_name: String,
+    #[serde(skip)]
+    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    pub device_os: String,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -225,13 +230,22 @@ impl CliTailnet {
         Ok(identity)
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Value> {
+    fn process(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.path);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        cmd.kill_on_drop(true);
+        cmd
+    }
+
+    pub(crate) async fn local_status(&self) -> Result<Value> {
+        self.command(&["status", "--json", "--peers=false"]).await
+    }
+
+    pub(crate) async fn command(&self, args: &[&str]) -> Result<Value> {
         let output = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::process::Command::new(&self.path)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
+            self.process().args(args).kill_on_drop(true).output(),
         )
         .await
         .context("tailscale CLI timed out")??;
@@ -262,7 +276,7 @@ impl Tailnet for CliTailnet {
             crate::tls::validate_dns_name(dns)?;
             let output = tokio::time::timeout(
                 Duration::from_secs(60),
-                tokio::process::Command::new(&self.path)
+                self.process()
                     .arg("cert")
                     .arg("--cert-file")
                     .arg(cert)
@@ -503,6 +517,17 @@ pub fn parse_whois(value: Value) -> Result<Identity> {
         bail!("peer has no tailnet identity");
     }
     Ok(Identity {
+        device_name: value
+            .pointer("/Node/Name")
+            .and_then(Value::as_str)
+            .and_then(|name| name.split('.').next())
+            .unwrap_or_default()
+            .into(),
+        device_os: value
+            .pointer("/Node/Hostinfo/OS")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
         login: profile.login_name,
         display_name: profile.display_name,
         tags,

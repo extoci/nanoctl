@@ -455,6 +455,15 @@ impl Switch {
         })
     }
 
+    /// Stops a recording that another process made and returns its file.
+    pub async fn collect(mut self) -> Result<PathBuf> {
+        drop(self.stop.take());
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.join();
+        }
+        self.wait_for_agent().await
+    }
+
     pub async fn finish(mut self, config_path: Option<PathBuf>) -> Result<()> {
         let ended_ms = epoch_ms();
         drop(self.stop.take());
@@ -511,6 +520,60 @@ impl Switch {
                 bail!("the agent did not save the recording in time");
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// The computer that was watched adds what this one saw to its own recording.
+///
+/// `file` holds one event per line. Released hosts only accept the phone's role, so the events
+/// carry it too and name their real platform beside it.
+pub async fn send(base: &str, id: RecordingId, file: &Path) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let url = format!("{base}/v1/diagnostics/client-log");
+    let post = |body: String| {
+        client
+            .post(&url)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(body)
+            .send()
+    };
+    // The fastest of a few round trips has the smallest clock error.
+    let mut best: Option<(u64, i64)> = None;
+    for _ in 0..5 {
+        let sent = epoch_ms();
+        let answer: Value = post(String::new())
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let received = epoch_ms();
+        let host = answer["epochMs"].as_i64().context("no host clock")?;
+        let trip = received.saturating_sub(sent);
+        if best.is_none_or(|(fastest, _)| trip < fastest) {
+            best = Some((trip, host - (sent + trip / 2) as i64));
+        }
+    }
+    let offset = best.map_or(0, |(_, offset)| offset);
+    let mut lines = BufReader::new(File::open(file)?).lines();
+    loop {
+        let mut chunk = String::new();
+        while chunk.len() < MAX_PHONE_CHUNK / 2 {
+            let Some(line) = lines.next() else { break };
+            chunk.push_str(&line?);
+            chunk.push('\n');
+        }
+        let done = chunk.is_empty();
+        let header = json!({"recording": id, "offset_ms": offset, "done": done});
+        post(format!("{header}\n{chunk}"))
+            .await?
+            .error_for_status()?;
+        if done {
+            return Ok(());
         }
     }
 }

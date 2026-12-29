@@ -330,6 +330,9 @@ impl SendRateWindow {
 
 #[derive(Default)]
 pub struct PipelineStats {
+    #[cfg(windows)]
+    pub cursor_area: Mutex<Option<(i32, i32, u32, u32)>>,
+    pub software_av1: AtomicBool,
     send_window: Mutex<SendRateWindow>,
     pub send_kbps: AtomicU32,
     #[cfg(target_os = "linux")]
@@ -496,6 +499,15 @@ impl EncodeScale {
             _ => self.0,
         };
         self.0 != previous
+    }
+
+    /// A delayed report for the last burst can arrive after the picture stops
+    /// changing. Wait for live feedback before reducing the size of a still frame.
+    fn apply_feedback(&mut self, idle: bool, kbps: u32, width: u32, height: u32) -> bool {
+        if idle && Self::new(kbps).0 > self.0 {
+            return false;
+        }
+        self.changed_limits(kbps, width, height)
     }
 
     /// Update the divisor and report whether the clamped encode size
@@ -2384,6 +2396,8 @@ impl CaptureEncoder {
             .context("cannot read primary display identifier")?
             .to_string();
         let (recorder, latest_frame, forwarder) = started_capture;
+        #[cfg(windows)]
+        set_cursor_area(&latest_frame.stats, &monitor);
         Ok(Self {
             recorder,
             forwarder,
@@ -2489,6 +2503,8 @@ impl CaptureEncoder {
         self.recorder = recorder;
         self.forwarder = forwarder;
         self.latest_frame = latest_frame;
+        #[cfg(windows)]
+        set_cursor_area(&self.latest_frame.stats, &monitor);
         self.display_id = display_id.to_owned();
         self.encoder.force_keyframe();
         Ok(())
@@ -3008,7 +3024,7 @@ impl EncoderBackend {
         let mut backend = Self {
             active: None,
             remaining_hardware: if matches!(preference, EncoderPreference::Software)
-                && settings.codec == VideoCodec::H264
+                && matches!(settings.codec, VideoCodec::H264 | VideoCodec::Av1)
             {
                 &[]
             } else {
@@ -3850,6 +3866,18 @@ fn start_capture(
     }
 }
 
+#[cfg(windows)]
+fn set_cursor_area(stats: &PipelineStats, monitor: &Monitor) {
+    *stats.cursor_area.lock().unwrap() = (|| {
+        Some((
+            monitor.x().ok()?,
+            monitor.y().ok()?,
+            monitor.width().ok()?,
+            monitor.height().ok()?,
+        ))
+    })();
+}
+
 #[cfg(target_os = "windows")]
 fn start_windows_gdi_capture(
     monitor: &Monitor,
@@ -4342,6 +4370,14 @@ fn should_probe_svt(
         && !available.contains(&VideoCodec::Av1)
 }
 
+#[cfg(feature = "svt-av1")]
+pub(crate) fn probe_software_av1() -> Result<()> {
+    native_encoder_owner::probe("svt-av1", || {
+        let mut encoder = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (1_280, 720))?;
+        warm_encoder_probe(&mut encoder, VideoCodec::Av1)
+    })
+}
+
 /// Warms each advanced codec with a validated initial access unit on its native owner.
 /// H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
@@ -4385,10 +4421,7 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     }
     #[cfg(feature = "svt-av1")]
     if should_probe_svt(preference, crate::codec::host_preference(), &codecs) {
-        let probe = native_encoder_owner::probe("svt-av1", || {
-            let mut encoder = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (1_280, 720))?;
-            warm_encoder_probe(&mut encoder, VideoCodec::Av1)
-        });
+        let probe = probe_software_av1();
         match probe {
             Ok(()) => {
                 tracing::info!(
@@ -6004,7 +6037,8 @@ fn spawn_video_inner(
                             encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
                             fps = decision.fps;
                             pacer.set_fps(fps);
-                            forced_keyframe |= scale.changed_limits(
+                            forced_keyframe |= scale.apply_feedback(
+                                pacer.idle(),
                                 decision.bitrate_kbps,
                                 quality.max_width,
                                 quality.max_height,
@@ -6030,7 +6064,8 @@ fn spawn_video_inner(
                                 encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
                                 fps = decision.fps;
                                 pacer.set_fps(fps);
-                                forced_keyframe |= scale.changed_limits(
+                                forced_keyframe |= scale.apply_feedback(
+                                    pacer.idle(),
                                     decision.bitrate_kbps,
                                     quality.max_width,
                                     quality.max_height,
@@ -6344,6 +6379,12 @@ fn spawn_video_inner(
                     };
                     // Media Foundation already inspected and stripped the output
                     // while repairing its cached sequence headers.
+                    if quality.codec == VideoCodec::Av1 && !frame.bytes.is_empty() {
+                        producer_stats.software_av1.store(
+                            encoder.encoder.id() == "software-svt-av1",
+                            Ordering::Relaxed,
+                        );
+                    }
                     let frame_is_idr = !frame.bytes.is_empty()
                         && encoder.encoder.last_frame_is_keyframe().unwrap_or_else(|| {
                             crate::codec::prepare_access_unit(quality.codec, &mut frame.bytes)
@@ -6373,7 +6414,7 @@ fn spawn_video_inner(
                     }
                     if frame_is_idr {
                         last_idr_at = Instant::now();
-                    } else if let Some(scaler) = &mut compute_scale {
+                    } else if changed && let Some(scaler) = &mut compute_scale {
                         scaler.set_fps(fps);
                         // Measure preprocessing and encoding, excluding time spent waiting in the queue.
                         scaler.observe(timing.capture_to_encode.saturating_sub(timing.queue));
@@ -7071,6 +7112,17 @@ mod tests {
         assert!(pixels.iter().all(|byte| *byte == 37));
         drop(pixels);
         super::release_session_memory().await;
+    }
+
+    #[test]
+    fn idle_feedback_preserves_detail_until_motion_confirms_the_cut() {
+        let mut scale = super::EncodeScale::new(8_000);
+        assert!(!scale.apply_feedback(true, 500, 2560, 1440));
+        assert_eq!(scale.limits(2560, 1440), (2560, 1440));
+        assert!(scale.apply_feedback(false, 500, 2560, 1440));
+        assert_eq!(scale.limits(2560, 1440), (640, 360));
+        assert!(scale.apply_feedback(true, 8_000, 2560, 1440));
+        assert_eq!(scale.limits(2560, 1440), (2560, 1440));
     }
 
     #[test]

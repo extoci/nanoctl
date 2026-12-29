@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 // The crates are separate Cargo workspaces, so each one has its own build directory.
 export const cargoTargetPaths = [
-  "apps/desktop/target",
+  "apps/nanoctl/target",
   "crates/nanoctl-agent/fuzz/target",
   "crates/nanoctl-agent/target",
   "crates/nanoctl-update/target",

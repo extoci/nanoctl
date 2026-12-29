@@ -15,9 +15,16 @@ targets:
       - name: Stamp build info
         shell: /bin/sh
         script: |
-          plist="$BUILT_PRODUCTS_DIR/$INFOPLIST_PATH"
-          [ -f "$plist" ] || exit 0
+          plist="$TARGET_BUILD_DIR/$INFOPLIST_PATH"
+          [ -f "$plist" ] || exit 1
           cd "$SRCROOT/../.." 2>/dev/null || exit 0
+          # Apple uses a numeric version. Keep the full release tag for support logs.
+          version=$(plutil -extract version raw -o - package.json) || exit 1
+          plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$plist" || exit 1
+          plutil -replace NanoctlVersion -string "$version" "$plist" || exit 1
+          if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+            plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$plist" || exit 1
+          fi
           commit=$(git rev-parse HEAD 2>/dev/null) || exit 0
           git diff --quiet 2>/dev/null || commit="$commit-dirty"
           /usr/libexec/PlistBuddy -c "Add NanoctlCommit string $commit" "$plist" 2>/dev/null \

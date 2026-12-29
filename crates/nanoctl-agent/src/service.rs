@@ -43,6 +43,8 @@ async fn run_until(
     log_file: Option<PathBuf>,
     shutdown_requested: impl Future<Output = Result<&'static str>>,
 ) -> Result<()> {
+    #[cfg(all(windows, feature = "media"))]
+    let _tray = crate::tray::start();
     let state =
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
@@ -96,8 +98,18 @@ fn spawn_background_update(
 ) {
     tokio::spawn(run_background_update_when_due(
         shutdown,
-        std::time::Duration::from_secs(20),
-        move || crate::self_update::run_background_update(log_file, update_channel),
+        std::time::Duration::from_secs(3),
+        move || async move {
+            // Wi-Fi may still be connecting when Windows starts the sign-in task.
+            if let Err(error) =
+                crate::self_update::run_background_update(log_file.clone(), update_channel).await
+            {
+                tracing::warn!(%error, "Startup update failed, retrying in one minute");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                return crate::self_update::run_background_update(log_file, update_channel).await;
+            }
+            Ok(())
+        },
     ));
 }
 
@@ -177,7 +189,15 @@ pub(crate) fn spawn_media_udp(
             max_width: config.quality.max_width,
             max_height: config.quality.max_height,
             latency_mode: config.quality.latency_mode,
-            encoder_preference: config.quality.encoder,
+            // An automatic AV1 offer only permits hardware. A failed GPU must not
+            // silently move an ordinary Auto session onto the CPU.
+            encoder_preference: if session.video_codec() == crate::codec::VideoCodec::Av1
+                && !session.allow_software_av1
+            {
+                crate::config::EncoderPreference::Hardware
+            } else {
+                config.quality.encoder
+            },
             codec: session.video_codec(),
             h264_high: session.h264_high(),
             h264_cabac: session.h264_cabac(),

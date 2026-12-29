@@ -13,18 +13,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Verify tag matches the agent and desktop versions
+      - name: Verify tag matches the host and app versions
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           agent_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/nanoctl-agent/Cargo.toml | head -1)"
-          desktop_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop/Cargo.toml | head -1)"
+          app_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/nanoctl/Cargo.toml | head -1)"
           test -n "$agent_version"
-          test -n "$desktop_version"
+          test -n "$app_version"
           test "$GITHUB_REF_NAME" = "v$agent_version"
-          test "$GITHUB_REF_NAME" = "v$desktop_version"
+          test "$GITHUB_REF_NAME" = "v$app_version"
           if ! master_relation="$(gh api \
               "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...master" \
               --jq '.status')"; then
@@ -119,7 +119,7 @@ jobs:
           echo "Timed out waiting for a successful CI run for $GITHUB_SHA." >&2
           exit 1
 
-      # CI builds each native agent and desktop release artifact. Promote those artifacts;
+      # CI builds one release artifact for each system. Promote those artifacts;
       # do not rebuild them during tag publication.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -133,16 +133,11 @@ jobs:
         run: |
           set -euo pipefail
           expected=(
-            nanoctl-macos-arm64
-            nanoctl-macos-arm64.sha256
-            nanoctl-desktop-macos-arm64.zip
-            nanoctl-desktop-macos-arm64.zip.sha256
+            nanoctl-macos-arm64.zip
+            nanoctl-macos-arm64.zip.sha256
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
-            nanoctl-desktop-windows-x64.exe
-            nanoctl-desktop-windows-x64.exe.sha256
-            Nanoctl-ios-unsigned.ipa
-            Nanoctl-ios-unsigned.ipa.sha256
+            nanoctl-ios.ipa
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {
@@ -155,11 +150,11 @@ jobs:
             (cd dist && sha256sum -c "$(basename "$checksum")")
           done
           version="${GITHUB_REF_NAME#v}"
-          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -F 'Nanoctl.app/Contents/MacOS/nanoctl-desktop' >/dev/null
-          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -F 'Nanoctl.app/Contents/MacOS/nanoctl-agent' >/dev/null
-          unzip -Z1 dist/nanoctl-desktop-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
-          unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
-          unzip -l dist/Nanoctl-ios-unsigned.ipa | grep -F 'Payload/Nanoctl.app/Info.plist' >/dev/null
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/MacOS/nanoctl-app'
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/MacOS/nanoctl'
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
+          unzip -p dist/nanoctl-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
+          unzip -l dist/nanoctl-ios.ipa | grep -F 'Payload/Nanoctl.app/Info.plist' >/dev/null
 
   publish:
     needs: candidate
@@ -176,10 +171,10 @@ jobs:
           pattern: nanoctl-release-*
           path: dist
           merge-multiple: true
+      # Macs on 3.0.1 or older fetch install.sh from the release they update to, and the public
+      # install links point at both scripts on the latest stable release.
       - name: Add installers
-        run: |
-          cp install.sh dist/install.sh
-          cp install.ps1 dist/install.ps1
+        run: cp install.sh install.ps1 dist/
       - name: Verify release bundle
         shell: bash
         run: |
@@ -187,16 +182,11 @@ jobs:
           expected=(
             install.sh
             install.ps1
-            nanoctl-macos-arm64
-            nanoctl-macos-arm64.sha256
-            nanoctl-desktop-macos-arm64.zip
-            nanoctl-desktop-macos-arm64.zip.sha256
+            nanoctl-macos-arm64.zip
+            nanoctl-macos-arm64.zip.sha256
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
-            nanoctl-desktop-windows-x64.exe
-            nanoctl-desktop-windows-x64.exe.sha256
-            Nanoctl-ios-unsigned.ipa
-            Nanoctl-ios-unsigned.ipa.sha256
+            nanoctl-ios.ipa
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {

@@ -48,7 +48,7 @@ jobs:
           script: |
             await require('./.github/scripts/pr-builds.cjs').authorize({ github, context, core });
 
-  desktop:
+  computers:
     needs: authorize
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -58,12 +58,8 @@ jobs:
         include:
           - runner: windows-2025
             platform: windows-x64
-            binary: nanoctl.exe
-            asset: nanoctl-windows-x64.exe
           - runner: macos-15
             platform: macos-arm64
-            binary: nanoctl
-            asset: nanoctl-macos-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -81,26 +77,14 @@ jobs:
           Add-MpPreference -ExclusionProcess cargo.exe
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
-      - run: cargo build --release --locked --features media --manifest-path crates/nanoctl-agent/Cargo.toml
-      - name: Stage binary and checksum
+      - name: Build the release asset
         shell: bash
         env:
-          BINARY: ${{ matrix.binary }}
-          ASSET: ${{ matrix.asset }}
           HEAD_SHA: ${{ needs.authorize.outputs.sha }}
         run: |
           set -euo pipefail
-          mkdir -p artifacts
-          cp "crates/nanoctl-agent/target/release/$BINARY" "artifacts/$ASSET"
-          chmod +x "artifacts/$ASSET"
-          "./artifacts/$ASSET" --version
-          cd artifacts
-          printf '%s\n' "$HEAD_SHA" > source-commit.txt
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$ASSET" > "$ASSET.sha256"
-          else
-            shasum -a 256 "$ASSET" > "$ASSET.sha256"
-          fi
+          packaging/release.sh artifacts
+          printf '%s\n' "$HEAD_SHA" > artifacts/source-commit.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nanoctl-${{ matrix.platform }}-pr-${{ needs.authorize.outputs.pr }}-${{ needs.authorize.outputs.sha }}
@@ -169,7 +153,7 @@ jobs:
 
   summary:
     if: always() && needs.authorize.result == 'success'
-    needs: [authorize, desktop, ios]
+    needs: [authorize, computers, ios]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

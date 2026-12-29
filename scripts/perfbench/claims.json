@@ -93,7 +93,7 @@
   },
   {
     "id": "doc-desktop-audio-40ms-reserve",
-    "source": "docs/DESKTOP.md#capability-checklist",
+    "source": "apps/nanoctl/README.md#playing-another-computer",
     "claim": "Desktop system audio receive uses direct-UDP Opus with a 40 ms reserve, bounded queue, and smooth fade packet-loss concealment.",
     "metric": "audio playout reserve, queue bound, underruns",
     "measurementBoundary": "UDP audio packet arrival through decode/playout queue admission; physical speaker output excluded",

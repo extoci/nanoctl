@@ -333,8 +333,53 @@ fn status(state: &State, id: &str) -> &'static str {
     }
 }
 
+fn state_path() -> Result<std::path::PathBuf> {
+    Ok(crate::config::AgentConfig::default_path()?.with_file_name("labs.toml"))
+}
+
+/// The Elements for the settings screen, with the ones that are switched on.
+pub fn list() -> Result<Vec<crate::setup_protocol::Lab>> {
+    list_at(&state_path()?)
+}
+
+fn list_at(path: &Path) -> Result<Vec<crate::setup_protocol::Lab>> {
+    let state = State::load(path)?;
+    Ok(ELEMENTS
+        .iter()
+        .map(|e| crate::setup_protocol::Lab {
+            id: e.id.into(),
+            title: e.title.into(),
+            description: e.description.into(),
+            tradeoff: e.tradeoff.into(),
+            on: state.applied.contains(e.id),
+        })
+        .collect())
+}
+
+/// Replace the selection and restart the host if it is running.
+pub async fn choose(ids: &[String]) -> Result<()> {
+    let path = state_path()?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut state = chosen(&path, ids)?;
+    crate::service_control::apply_and_restart(|| state.save(&path)).await?;
+    Ok(())
+}
+
+fn chosen(path: &Path, ids: &[String]) -> Result<State> {
+    let mut state = State::load(path)?;
+    let mut selection = Selection::new();
+    for id in ids {
+        set(&mut selection, id, true)?;
+    }
+    validate(&selection)?;
+    state.pending.clone_from(&selection);
+    state.applied = selection;
+    state.show_notice = false;
+    Ok(state)
+}
+
 pub async fn run(action: Option<Action>) -> Result<()> {
-    let path = crate::config::AgentConfig::default_path()?.with_file_name("labs.toml");
+    let path = state_path()?;
     if matches!(action, Some(Action::FinishUpdate)) && !path.exists() {
         return Ok(());
     }
@@ -430,6 +475,30 @@ pub async fn run(action: Option<Action>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_settings_screen_replaces_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labs.toml");
+        let choose = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).into()).collect();
+            chosen(&path, &ids)?.save(&path)
+        };
+        let on = || -> Vec<String> {
+            let labs = list_at(&path).unwrap();
+            labs.into_iter().filter(|l| l.on).map(|l| l.id).collect()
+        };
+        assert!(on().is_empty());
+        let Some(first) = ELEMENTS.first() else {
+            return;
+        };
+        choose(&[first.id]).unwrap();
+        assert_eq!(on(), [first.id]);
+        assert!(choose(&["nonsense"]).is_err());
+        assert_eq!(on(), [first.id]);
+        choose(&[]).unwrap();
+        assert!(on().is_empty());
+    }
 
     #[test]
     fn update_ignores_applied_and_pending_elements_without_breaking_rollback() {

@@ -1,6 +1,6 @@
 [package]
 name = "nanoctl-agent"
-version = "3.0.1"
+version = "3.1.0-alpha.1"
 edition = "2024"
 license = "MIT"
 description = "Headless nanoctl remote desktop agent"
@@ -40,6 +40,8 @@ media = [
   "dep:enigo",
   "dep:opus",
   "dep:vigem-client",
+  "dep:tiny-skia",
+  "dep:ttf-parser",
   "dep:winapi",
   "dep:x11rb",
   "dep:xkeysym",
@@ -86,7 +88,6 @@ quinn = { version = "0.11", default-features = false, features = [
 rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 ring = "0.17"
-roxmltree = "0.20"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -190,7 +191,14 @@ videotoolbox = { version = "0.18.1", default-features = false, features = [
 ], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std"], optional = true }
+ttf-parser = { version = "0.25", optional = true }
 windows-sys = { version = "0.61", features = [
+  "Win32_UI_Shell",
+  "Win32_UI_HiDpi",
+  "Win32_System_Console",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
   "Win32_Networking_WinSock",
   "Win32_System_IO",
   "Win32_Graphics_Gdi",
@@ -227,6 +235,7 @@ windows = { version = "0.62.2", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Power",
   "Win32_UI_Input",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_NetworkManagement_WiFi",
   "Win32_Media",
@@ -238,6 +247,7 @@ windows = { version = "0.62.2", features = [
 
 [build-dependencies]
 cc = "1.2"
+embed-resource = "3"
 pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]

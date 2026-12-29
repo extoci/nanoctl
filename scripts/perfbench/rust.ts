@@ -253,7 +253,7 @@ export async function runDesktopVideoSuite(options: {
 }): Promise<RustRun> {
   const command = "cargo test --release hot_path_benchmark_suite -- --ignored";
   const result = await cargoTest({
-    worktree: join(options.worktree, "apps/desktop"),
+    worktree: join(options.worktree, "apps/nanoctl"),
     manifest: "Cargo.toml",
     filter: "hot_path_benchmark_suite",
     ignored: true,
@@ -287,7 +287,7 @@ export async function runDesktopVideoSuite(options: {
   try {
     parsed = JSON.parse(
       await readFile(
-        join(options.worktree, "apps/desktop/target/desktop-video-hot-path-benchmark.json"),
+        join(options.worktree, "apps/nanoctl/target/video-hot-path-benchmark.json"),
         "utf8",
       ),
     );

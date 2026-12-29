@@ -104,6 +104,10 @@ fn parse_resume_token(query: Option<&str>) -> Option<String> {
 #[derive(Debug)]
 #[cfg_attr(not(feature = "udp"), allow(dead_code))]
 struct UdpOffer {
+    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    cursor: bool,
+    #[cfg_attr(not(feature = "svt-av1"), allow(dead_code))]
+    software_av1: bool,
     codecs: Vec<String>,
     audio: bool,
 }
@@ -140,10 +144,14 @@ fn query_decode(value: &str) -> String {
 
 fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
     let mut enabled = false;
+    let mut cursor = false;
+    let mut software_av1 = false;
     let mut codecs = Vec::new();
     let mut audio = true;
     for (key, value) in query?.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
+            "cursor" => cursor = value == "1",
+            "softwareAv1" => software_av1 = value == "1",
             "udp" => enabled = matches!(value, "1" | "true"),
             "codecs" => {
                 codecs = query_decode(value)
@@ -157,7 +165,12 @@ fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
             _ => {}
         }
     }
-    (enabled && !codecs.is_empty()).then_some(UdpOffer { codecs, audio })
+    (enabled && !codecs.is_empty()).then_some(UdpOffer {
+        cursor,
+        codecs,
+        audio,
+        software_av1,
+    })
 }
 
 #[cfg(feature = "udp")]
@@ -171,10 +184,12 @@ async fn select_udp_bind_ip(state: &Arc<ServerState>) -> Result<std::net::IpAddr
 }
 
 #[cfg(feature = "udp")]
+#[allow(clippy::too_many_arguments)]
 async fn start_udp_session(
     state: &Arc<ServerState>,
     control: bool,
     codecs: &[String],
+    software_av1: bool,
     wants_audio: bool,
     host_system_audio: bool,
     outgoing: mpsc::Sender<Value>,
@@ -183,9 +198,20 @@ async fn start_udp_session(
     let bind_ip = select_udp_bind_ip(state).await?;
     #[cfg(feature = "media")]
     crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
-    let session = crate::udp_transport::UdpHostSession::start(
+    let codec = if software_av1 && codecs.iter().any(|id| id.eq_ignore_ascii_case("av1")) {
+        crate::codec::VideoCodec::Av1
+    } else {
+        crate::udp_transport::negotiate_codec(codecs)?
+    };
+    let allow_software_av1 = software_av1
+        || matches!(
+            state.config.quality.codec,
+            crate::config::CodecPreference::Av1
+        );
+    let session = crate::udp_transport::UdpHostSession::start_selected(
         bind_ip,
-        codecs,
+        codec,
+        allow_software_av1,
         wants_audio,
         state.config.features.remote_input && control,
         state.config.features.clipboard && state.config.features.remote_input && control,
@@ -257,8 +283,20 @@ impl ActiveSession {
     }
 }
 
-async fn stop_session(mut session: ActiveSession, reason: &'static str) -> bool {
-    session.stop.send_replace(reason.into());
+/// A viewer that loses its place learns which device took it. The reason itself stays
+/// `replaced`, because released viewers reconnect after any reason they do not know.
+const REPLACED_BY: &str = "replaced by ";
+
+fn end_message(reason: &str) -> Value {
+    match reason.strip_prefix(REPLACED_BY) {
+        Some(device) => json!({"type":"end","reason":"replaced","by":device}),
+        None => json!({"type":"end","reason":reason}),
+    }
+}
+
+async fn stop_session(mut session: ActiveSession, reason: impl Into<String>) -> bool {
+    let reason = reason.into();
+    session.stop.send_replace(reason.clone());
     match tokio::time::timeout(Duration::from_secs(5), &mut session.task).await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
@@ -969,13 +1007,16 @@ async fn connect(
                 // new session even existed (no hello, no ICE, exactly the
                 // field failure). The stop signal already started its exit;
                 // let it finish in the background.
-                tokio::spawn(stop_session(previous, "replaced"));
+                let by = format!("{REPLACED_BY}{}", identity.device_name);
+                tokio::spawn(stop_session(previous, by));
             }
             let (stop, receiver) = watch::channel(String::new());
             let (resume_tx, resume_rx) = mpsc::channel(2);
             let session_state = state.clone();
             let identity_login = identity.login.clone();
             let identity_tags = identity.tags.clone();
+            #[cfg(all(feature = "media", windows))]
+            let viewer = crate::tray::Viewer::new(&identity, control, stop.clone());
             *active = Some(ActiveSession {
                 stop,
                 identity_login,
@@ -989,6 +1030,8 @@ async fn connect(
                         identity,
                         control,
                         receiver,
+                        #[cfg(all(feature = "media", windows))]
+                        viewer,
                         resume_rx,
                         udp_offer,
                         startup_limits,
@@ -1060,6 +1103,7 @@ async fn session(
     identity: Identity,
     control: bool,
     mut stop: watch::Receiver<String>,
+    #[cfg(all(feature = "media", windows))] viewer: crate::tray::Viewer,
     mut resume_rx: mpsc::Receiver<ResumeRequest>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))] udp_offer: Option<UdpOffer>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
@@ -1097,18 +1141,54 @@ async fn session(
     #[cfg(all(feature = "media", feature = "udp"))]
     let mut gate_prestart_media = false;
 
-    let info = state.info(&identity, control).await;
+    #[allow(unused_mut)]
+    let mut info = state.info(&identity, control).await;
+    // The viewer must explicitly opt in. Never add CPU AV1 to global capabilities.
+    #[cfg(feature = "svt-av1")]
+    let software_av1 = if control
+        && udp_offer.as_ref().is_some_and(|offer| {
+            offer.software_av1 && offer.codecs.first().is_some_and(|c| c == "av1")
+        })
+        && state.config.quality.encoder != crate::config::EncoderPreference::Hardware
+        && matches!(
+            state.config.quality.codec,
+            crate::config::CodecPreference::Auto | crate::config::CodecPreference::Av1
+        ) {
+        if crate::codec::host_codecs().contains(&crate::codec::VideoCodec::Av1) {
+            true
+        } else if matches!(
+            tokio::task::spawn_blocking(crate::media::probe_software_av1).await,
+            Ok(Ok(()))
+        ) {
+            if let Some(codecs) = info["capabilities"]["codecs"].as_array_mut() {
+                codecs.push(json!("av1"));
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(all(feature = "udp", not(feature = "svt-av1")))]
+    let software_av1 = false;
     #[cfg(feature = "udp")]
     let host_system_audio = info
         .pointer("/capabilities/systemAudio")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    #[cfg(all(windows, feature = "media"))]
+    let mut cursor = udp_offer
+        .as_ref()
+        .filter(|o| o.cursor)
+        .map(|_| crate::remote_cursor::Cursor::default());
     #[cfg(feature = "udp")]
     if let Some(offer) = udp_offer {
         match start_udp_session(
             &state,
             control,
             &offer.codecs,
+            software_av1,
             offer.audio,
             host_system_audio,
             outgoing.clone(),
@@ -1141,9 +1221,13 @@ async fn session(
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
+    #[cfg(all(feature = "media", windows))]
+    let _presence = viewer.connected();
     log_tailscale_path(state.tailnet.clone());
     let mut phone_link: Option<crate::recording::PhoneLink> = None;
     let mut recording_sent = None;
+    #[cfg(feature = "svt-av1")]
+    let mut cpu_reported = false;
     #[cfg(all(feature = "media", feature = "udp"))]
     let mut prestart_connection = if gate_prestart_media {
         udp_session.as_ref().map(|udp| udp.connection_state())
@@ -1184,8 +1268,28 @@ async fn session(
         });
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    #[cfg(all(windows, feature = "media"))]
+    let mut pointer_tick = tokio::time::interval(Duration::from_millis(8));
+    #[cfg(all(windows, feature = "media"))]
+    pointer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reason = loop {
+        #[cfg(all(windows, feature = "media"))]
+        let track_pointer = cursor.is_some() && socket.is_some() && media.is_some();
         tokio::select! {
+            _ = async {
+                #[cfg(all(windows,feature="media"))]
+                if track_pointer {
+                    pointer_tick.tick().await;
+                    return;
+                }
+                std::future::pending::<()>().await
+            } => {
+                #[cfg(all(windows,feature="media"))]
+                if let (Some(c),Some(pipeline),Some(ws))=(&mut cursor,&media,socket.as_mut())
+                    && let Some(message)=c.sample(&pipeline.stats) {
+                    let _=send(ws,message).await;
+                }
+            }
             _ = stop.changed() => { break stop.borrow().clone(); }
             _ = web_paths.join_next(), if browser_session => { break "web-closed".into(); }
             Some(req) = resume_rx.recv() => {
@@ -1207,6 +1311,10 @@ async fn session(
                     if let Some(message) = update.and_then(|update| update.message(reports_display_selection)) {
                         let _ = send(&mut req.socket, message).await;
                     }
+                    #[cfg(feature = "svt-av1")]
+                    { cpu_reported = false; }
+                    #[cfg(all(windows,feature="media"))]
+                    if let Some(c)=&mut cursor {*c=Default::default();}
                     socket = Some(req.socket);
                     let _ = req.reply.send(Ok(()));
                     tracing::info!(
@@ -1288,6 +1396,13 @@ async fn session(
             _ = tick.tick() => {
                 if recorder_session.is_none() {
                     recorder_session = crate::flight_recorder::set_session_id(&id);
+                }
+                #[cfg(feature = "svt-av1")]
+                if software_av1 && let Some(pipeline) = &media && let Some(ws) = socket.as_mut() {
+                    let cpu = pipeline.stats.software_av1.load(std::sync::atomic::Ordering::Relaxed);
+                    if cpu != cpu_reported && send(ws, json!({"type":"av1-encoder","software":cpu})).await.is_ok() {
+                        cpu_reported = cpu;
+                    }
                 }
                 // Resend after a resume too, because the change can happen
                 // while the control socket is detached.
@@ -1467,6 +1582,7 @@ async fn session(
                         &state,
                         control,
                         &codecs,
+                        software_av1,
                         wants_audio,
                         host_system_audio,
                         outgoing.clone(),
@@ -1604,7 +1720,7 @@ async fn session(
         crate::media::release_session_memory().await;
     }
     if let Some(mut ws) = socket {
-        let _ = send(&mut ws, json!({"type":"end","reason":reason})).await;
+        let _ = send(&mut ws, end_message(&reason)).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
     }
     crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
@@ -1686,7 +1802,8 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             break;
         }
         let mut wanted = HashSet::new();
-        match state.tailnet.status().await {
+        let status = state.tailnet.status().await;
+        match status {
             Ok(node) => {
                 waiting_for_tailscale = false;
                 // Bind IPv4 tailnet addresses only; UDP media transport already requires
@@ -2412,6 +2529,7 @@ mod tests {
             &state,
             false,
             &["unknown-codec".into(), "h264".into()],
+            false,
             true,
             false,
             outgoing.clone(),
@@ -2432,6 +2550,7 @@ mod tests {
                 &state,
                 false,
                 &["unknown-codec".into()],
+                false,
                 true,
                 false,
                 outgoing,

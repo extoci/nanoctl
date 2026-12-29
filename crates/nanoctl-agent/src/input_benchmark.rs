@@ -2311,7 +2311,7 @@ mod windows {
         sequenced.extend_from_slice(&sequence.to_le_bytes());
         sequenced.extend_from_slice(&payload);
         *sequence = sequence.wrapping_add(1);
-        // Match the desktop viewer: authoritative ordered WebSocket copy first,
+        // Match the nanoctl app: authoritative ordered WebSocket copy first,
         // speculative UDP copy second. The host deduplicates the two copies.
         ws_send_frame(stream, 2, &sequenced).await?;
         udp.send_to(

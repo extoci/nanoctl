@@ -90,13 +90,17 @@ fn private(path: &Path, directory: bool) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("whoami").output()?;
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("whoami")
+            .creation_flags(0x08000000)
+            .output()?;
         if !output.status.success() {
             bail!("cannot determine TLS file owner");
         }
         let user = String::from_utf8(output.stdout)?.trim().to_owned();
         let grant = format!("{user}:{}", if directory { "(OI)(CI)F" } else { "F" });
         let status = std::process::Command::new("icacls")
+            .creation_flags(0x08000000)
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &grant])
             .output()?;
@@ -277,6 +281,22 @@ fn parse_leaf_cert(der: &[u8]) -> Result<ParsedLeafCert> {
     })
 }
 
+// Reads only the public part, so it never touches the key or its permissions.
+fn public_leaf(root: &Path, dns: &str) -> Result<ParsedLeafCert> {
+    let (cert, _) = cert_paths(root, dns)?;
+    let leaf = CertificateDer::from_pem_file(cert)?;
+    let parsed = parse_leaf_cert(leaf.as_ref())?;
+    if parsed.not_before > now() || !parsed.dns_names.iter().any(|name| name == dns) {
+        bail!("certificate does not match this computer");
+    }
+    Ok(parsed)
+}
+
+/// The user agreed to this name before, so an expired certificate can be renewed without asking.
+pub fn previously_certified(dns: &str) -> bool {
+    directory().is_ok_and(|root| public_leaf(&root, dns).is_ok())
+}
+
 fn load(cert: &Path, key: &Path, dns: &str) -> Result<(Arc<ServerConfig>, i64)> {
     private(cert, false)?;
     private(key, false)?;
@@ -393,6 +413,11 @@ mod tests {
         assert!(load(&cert, &key, dns).is_err());
         let issued = rcgen::generate_simple_self_signed(vec![dns.into()]).unwrap();
         fs::write(&cert, issued.cert.pem()).unwrap();
+        assert!(public_leaf(root.path(), dns).unwrap().not_after > now());
+        assert!(!key.exists());
+        let other = "other.tail123.ts.net";
+        fs::copy(&cert, cert_paths(root.path(), other).unwrap().0).unwrap();
+        assert!(public_leaf(root.path(), other).is_err());
         fs::write(&key, issued.key_pair.serialize_pem()).unwrap();
         let (_, expiry) = load(&cert, &key, dns).unwrap();
         assert!(!needs_renewal(Some(expiry), now()));
