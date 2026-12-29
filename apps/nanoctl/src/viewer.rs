@@ -300,6 +300,24 @@ fn explain(reason: &str, name: &str) -> Trouble {
             "Try again",
         );
     }
+    if has(&["connection refused"]) {
+        return trouble(
+            format!("{name} refused the connection"),
+            "Check that sharing is on and the port is correct.",
+            "Try again",
+        );
+    }
+    if has(&[
+        "network is unreachable",
+        "no route to host",
+        "network unreachable",
+    ]) {
+        return trouble(
+            format!("No network path to {name}"),
+            "Check your network connection and Tailscale on this computer.",
+            "Try again",
+        );
+    }
     if has(&["certificate", "tls", "handshake alert"]) {
         return trouble(
             format!("Can’t connect to {name} safely"),
@@ -310,7 +328,7 @@ fn explain(reason: &str, name: &str) -> Trouble {
     if has(&["authentication", "401", "403", "forbidden", "unauthorized"]) {
         return trouble(
             format!("{name} said no"),
-            "Both computers need the same Tailscale account.",
+            "Check which Tailscale account has access to this computer.",
             "Try again",
         );
     }
@@ -2056,6 +2074,10 @@ mod tests {
         assert_eq!(
             explain("failed to lookup address information: dns error", "office").title,
             "Can’t find office"
+        );
+        assert_eq!(
+            explain("connection refused", "office").title,
+            "office refused the connection"
         );
         assert_eq!(explain("timed out", "office").title, "Can’t reach office");
     }

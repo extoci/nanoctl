@@ -443,34 +443,49 @@ const KNOCK: Duration = Duration::from_secs(20);
 /// Probe the same endpoint we will use for signaling, including custom ports.
 #[cfg(any(target_os = "macos", windows, test))]
 async fn reachable(address: &str) -> Result<crate::protocol::Endpoint, String> {
-    use tokio::{
-        net::{TcpStream, lookup_host},
-        time::{sleep, timeout},
-    };
+    use tokio::net::{TcpStream, lookup_host};
     let endpoint = crate::protocol::Endpoint::parse(address, false).map_err(|e| e.to_string())?;
     let host = endpoint
         .base
         .host_str()
         .ok_or("Missing host")?
-        .trim_matches(['[', ']']);
+        .trim_matches(['[', ']'])
+        .to_owned();
     let port = endpoint
         .base
         .port_or_known_default()
         .ok_or("Missing port")?;
-    let started = Instant::now();
-    loop {
-        let addresses = lookup_host((host, port))
-            .await
-            .map_err(|e| format!("dns: {e}"))?
-            .collect::<Vec<_>>();
-        let result = timeout(Duration::from_secs(5), TcpStream::connect(&addresses[..])).await;
-        match result {
-            Ok(Ok(_)) => return Ok(endpoint),
-            Ok(Err(e)) if started.elapsed() >= KNOCK => return Err(e.to_string()),
-            Err(_) if started.elapsed() >= KNOCK => return Err("timed out".into()),
-            _ => sleep(Duration::from_secs(1)).await,
-        }
+    let deadline = tokio::time::Instant::now() + KNOCK;
+    let mut failure = "dns: lookup timed out".to_string();
+    while tokio::time::Instant::now() < deadline {
+        let attempt = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+        let addresses = tokio::time::timeout_at(attempt, lookup_host((host.as_str(), port))).await;
+        failure = match addresses {
+            Ok(Ok(addrs)) => {
+                let addresses: Vec<_> = addrs.collect();
+                if addresses.is_empty() {
+                    "dns: no addresses".into()
+                } else {
+                    match tokio::time::timeout_at(attempt, TcpStream::connect(&addresses[..])).await
+                    {
+                        Ok(Ok(_)) => return Ok(endpoint),
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            "connection refused".into()
+                        }
+                        Ok(Err(e)) => e.to_string(),
+                        Err(_) => "timed out".into(),
+                    }
+                }
+            }
+            Ok(Err(e)) => format!("dns: {e}"),
+            Err(_) => "dns: lookup timed out".into(),
+        };
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)),
+        )
+        .await;
     }
+    Err(failure)
 }
 
 #[cfg(any(target_os = "macos", windows))]
