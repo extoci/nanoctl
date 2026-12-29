@@ -20,6 +20,10 @@ Auto reconnects without that codec. Select a specific codec before
 connecting to disable fallback.
 
 With control permission, you can use the keyboard, mouse and scroll wheel.
+**Controls** includes scroll speed, game mouse speed and **Release keys and mouse**.
+Select **Game mouse** for relative movement. Press Esc to release the pointer.
+On Windows the viewer displays the host cursor when the host sends it.
+
 If the host and browser support gamepads, select **Controllers** and press
 a button on each controller. The viewer forwards up to four standard-mapped
 controllers and plays rumble effects where supported. Switching away from

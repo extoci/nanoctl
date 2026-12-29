@@ -79,7 +79,14 @@
         opacity: 0.6;
         cursor: wait;
       }
+      #pointer {
+        position: absolute;
+        left: 0;
+        top: 0;
+        pointer-events: none;
+      }
       main {
+        position: relative;
         grid-template: minmax(0, 1fr) / minmax(0, 1fr);
         display: grid;
         place-items: center;
@@ -215,6 +222,26 @@
           <option value="5000">5 Mbps</option>
         </select></label
       >
+      <div id="input" hidden>
+        <label
+          >Scroll speed<select id="scroll">
+            <option value=".5">50%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.5">150%</option>
+            <option value="2">200%</option>
+          </select></label
+        >
+        <label
+          >Game mouse speed<select id="speed">
+            <option value=".5">50%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.5">150%</option>
+            <option value="2">200%</option>
+          </select></label
+        >
+        <button id="game">Game mouse</button>
+        <button id="release">Release keys and mouse</button>
+      </div>
     </aside>
     <main>
       <section>
@@ -230,6 +257,7 @@
       </section>
       <output id="notice" role="status" hidden></output>
       <canvas hidden tabindex="0" aria-label="Remote desktop"></canvas>
+      <canvas hidden id="pointer" aria-hidden="true"></canvas>
     </main>
   </body>
 </html>

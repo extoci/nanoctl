@@ -130,10 +130,53 @@ function start(offers, sound) {
     acknowledged = false;
   const paths = new Set();
 
+  const pointerImage = $("#pointer");
+  let hot, position;
+  function placeCursor() {
+    pointerImage.hidden = !position || !hot || canvas.hidden;
+    if (pointerImage.hidden) return;
+    const x = canvas.offsetLeft + canvas.clientWidth * position[0] - hot[0] / devicePixelRatio;
+    const y = canvas.offsetTop + canvas.clientHeight * position[1] - hot[1] / devicePixelRatio;
+    pointerImage.style.transform = "translate(" + x + "px," + y + "px)";
+  }
+  const layout = new ResizeObserver(placeCursor);
+  layout.observe(canvas);
+  layout.observe($("main"));
+  function cursor(message) {
+    if (message.image) {
+      const { width, height, rgba, hot: point } = message.image;
+      if (
+        !(width > 0 && width <= 128 && height > 0 && height <= 128) ||
+        rgba.length > 88000 ||
+        !point
+      )
+        return;
+      let pixels;
+      try {
+        pixels = Uint8ClampedArray.from(atob(rgba), (c) => c.charCodeAt(0));
+      } catch {
+        return;
+      }
+      if (pixels.length !== width * height * 4) return;
+      pointerImage.width = width;
+      pointerImage.height = height;
+      pointerImage.style.width = width / devicePixelRatio + "px";
+      pointerImage.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+      hot = point;
+    }
+    position = message.position;
+    canvas.style.cursor = !position || hot ? "none" : "";
+    placeCursor();
+  }
+
   function stop(reason, retry = false) {
     if (stopped) return;
     stopped = true;
     events.abort();
+    layout.disconnect();
+    pointerImage.hidden = $("#input").hidden = true;
+    canvas.style.cursor = "";
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     clearInterval(timer);
     clearTimeout(noticeTimer);
     remoteText = undefined;
@@ -448,6 +491,7 @@ function start(offers, sound) {
       if (canvas.hidden) {
         $("section").hidden = true;
         canvas.hidden = false;
+        placeCursor();
         fullscreen.hidden = !document.fullscreenEnabled;
         canvas.focus();
         if (control) controls();
@@ -480,9 +524,67 @@ function start(offers, sound) {
       return data;
     }
     const options = { signal: events.signal };
+    const locked = () => document.pointerLockElement === canvas;
+    const release = () => reliable(new Uint8Array([7]));
+    const menu = $("#controls");
+    const game = $("#game");
+    const speed = $("#speed");
+    const scroll = $("#scroll");
+    let fractionX = 0,
+      fractionY = 0;
+    $("#input").hidden = false;
+    game.hidden = !canvas.requestPointerLock;
+    game.addEventListener(
+      "click",
+      async () => {
+        menu.hidePopover();
+        canvas.focus();
+        try {
+          await canvas.requestPointerLock();
+          if (stopped && locked()) document.exitPointerLock();
+        } catch {
+          notify("Game mouse is unavailable in this browser.");
+        }
+      },
+      options,
+    );
+    $("#release").addEventListener(
+      "click",
+      () => {
+        release();
+        menu.hidePopover();
+        canvas.focus();
+      },
+      options,
+    );
+    document.addEventListener(
+      "pointerlockchange",
+      () => {
+        release();
+        fractionX = fractionY = 0;
+        if (locked()) notify("Game mouse on. Press Esc to release.");
+      },
+      options,
+    );
     canvas.addEventListener(
       "pointermove",
-      (event) => packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1)),
+      (event) => {
+        if (!locked())
+          return packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1));
+        fractionX += event.movementX * Number(speed.value);
+        fractionY += event.movementY * Number(speed.value);
+        const delta = (n) => Math.max(-32768, Math.min(32767, Math.trunc(n)));
+        const dx = delta(fractionX),
+          dy = delta(fractionY);
+        fractionX %= 1;
+        fractionY %= 1;
+        if (!dx && !dy) return;
+        const data = new Uint8Array(5);
+        data[0] = 14;
+        view(data).setInt16(1, dx, true);
+        view(data).setInt16(3, dy, true);
+        packet(wire.input, data);
+      },
       options,
     );
     canvas.addEventListener("contextmenu", (event) => event.preventDefault(), options);
@@ -490,6 +592,8 @@ function start(offers, sound) {
       event.preventDefault();
       if (event.button < 0 || event.button > 2) return;
       const down = event.type === "pointerdown";
+      if (locked())
+        return reliable(new Uint8Array([3, event.button | 64 | (down ? 0 : 128), 0, 0, 0, 0]));
       if (down) {
         canvas.focus();
         canvas.setPointerCapture(event.pointerId);
@@ -504,10 +608,11 @@ function start(offers, sound) {
       "wheel",
       (event) => {
         event.preventDefault();
-        const data = position(event, new Uint8Array(22), 1);
+        const data = locked() ? new Uint8Array(23) : position(event, new Uint8Array(22), 1);
+        if (locked()) data[22] = 64;
         data[0] = 4;
         data[5] = 0x88;
-        const scale = [1, 16, canvas.clientHeight][event.deltaMode];
+        const scale = [1, 16, canvas.clientHeight][event.deltaMode] * Number(scroll.value);
         view(data).setFloat64(6, event.deltaX * scale);
         view(data).setFloat64(14, event.deltaY * scale);
         reliable(data);
@@ -535,7 +640,6 @@ function start(offers, sound) {
     }
     window.addEventListener("keydown", keyboard, options);
     window.addEventListener("keyup", keyboard, options);
-    const release = () => reliable(new Uint8Array([7]));
     window.addEventListener("blur", release, options);
     canvas.addEventListener("blur", release, options);
     canvas.addEventListener("pointercancel", release, options);
@@ -549,6 +653,7 @@ function start(offers, sound) {
   try {
     const params = new URLSearchParams({
       web: "1",
+      cursor: "1",
       udp: "1",
       codecs: offers.map((offer) => offer.id).join(","),
       audio: player ? "1" : "0",
@@ -567,6 +672,7 @@ function start(offers, sound) {
       const offer = offers.find((offer) => offer.id === selected);
       if (!offer) return stop("No shared codec. Try Auto.");
       host = message.host;
+      if (/^(macos|darwin)$/i.test(host.platform)) canvas.style.cursor = "none";
       if (!message.udp.audio) {
         player?.close();
         player = null;
@@ -606,7 +712,8 @@ function start(offers, sound) {
       });
     } else if (message.type === "end") {
       stop("The host ended the connection.");
-    } else updateControls?.(message);
+    } else if (message.type === "cursor") cursor(message);
+    else updateControls?.(message);
   };
 }
 
