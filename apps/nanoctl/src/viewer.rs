@@ -1479,13 +1479,14 @@ fn picture(v: &Viewer) -> El {
     for (i, (name, about)) in PRESETS
         .iter()
         .map(|p| p.0)
-        .zip(["No limits", "Smooth, 20 Mbps", "60 fps, 10 Mbps"])
+        .zip(["Fit this window", "Smooth, 20 Mbps", "60 fps, 10 Mbps"])
         .enumerate()
     {
         body = body.child(option(name, about, p.preset() == name).on_press(
             move |s: &mut State, _: &mut Tx| {
                 let (_, fps, kbps) = PRESETS[i];
                 pick(s, |choices| {
+                    choices.picture.full_resolution = false;
                     choices.picture.resolution = None;
                     choices.picture.fps = fps;
                     choices.picture.kbps = kbps;
@@ -1493,17 +1494,27 @@ fn picture(v: &Viewer) -> El {
             },
         ));
     }
-    const SIZES: [Option<(u32, u32)>; 4] = [
+    const SIZES: [Option<(u32, u32)>; 5] = [
         None,
+        Some((3840, 2160)),
         Some((2560, 1440)),
         Some((1920, 1080)),
         Some((1280, 720)),
     ];
     body = body.child(heading("Maximum resolution")).child(segments(
         "resolution",
-        &["Max", "1440p", "1080p", "720p"],
-        SIZES.iter().position(|size| *size == p.resolution),
-        |s, i, _| pick(s, |choices| choices.picture.resolution = SIZES[i]),
+        &["Fit", "4K", "1440", "1080", "720", "Max"],
+        if p.full_resolution {
+            Some(SIZES.len())
+        } else {
+            SIZES.iter().position(|size| *size == p.resolution)
+        },
+        |s, i, _| {
+            pick(s, |choices| {
+                choices.picture.full_resolution = i == SIZES.len();
+                choices.picture.resolution = SIZES.get(i).copied().flatten();
+            })
+        },
     ));
     const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];

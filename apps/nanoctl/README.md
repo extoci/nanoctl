@@ -54,8 +54,10 @@ Text copied on the other computer only lands here with **Copy to this computer**
 - Press Ctrl+Alt+Shift+R to release remote keys and mouse buttons and leave game mouse mode.
 - From a Mac, left Cmd acts as Ctrl on Windows. Right Cmd sends the Windows key.
   Turn off **Cmd works as Ctrl** under Mouse to send both Command keys unchanged.
-- Under Picture, choose a maximum stream resolution per computer. Max removes
-  the viewer limit. Selecting a picture preset also clears the resolution limit.
+- Under Picture, **Fit** uses the window size in physical pixels when connecting.
+  The host preserves the picture’s shape and keeps its display settings.
+  Choose a fixed stream limit or **Max** to remove the viewer limit.
+  Selecting a picture preset returns to **Fit**.
 - Show stats reports the received size, network round trip (RTT) and packet loss.
   On Windows, GPU or CPU identifies the decoder. On both platforms, Draw
   measures the average time from decoder input to render completion. It excludes

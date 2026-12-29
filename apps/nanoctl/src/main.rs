@@ -59,6 +59,7 @@ use flow::{Flow, Page};
 struct State {
     wake: Option<rune::Waker>,
     viewer: Option<viewer::Viewer>,
+    viewport: std::cell::Cell<Option<(u32, u32)>>,
     home: home::Home,
     settings: settings::Settings,
     update: update::Update,
@@ -161,6 +162,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
+    s.viewport.set(stream::viewport(w, h, cx.env().scale));
     let root = el().key("window").size(w, h).fill(Color::BLACK);
     let still = cx.system_reduced_motion().then(|| s.flow.still());
     let f = still.as_ref().unwrap_or(&s.flow);

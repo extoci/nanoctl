@@ -110,7 +110,7 @@ impl Default for Choices {
     }
 }
 
-/// Limits on the stream. `None` leaves it to the other computer.
+/// Per-computer limits. The current window size stays local to this session.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Picture {
@@ -118,6 +118,9 @@ pub struct Picture {
     pub kbps: Option<u32>,
     pub codec: Option<String>,
     pub resolution: Option<(u32, u32)>,
+    pub full_resolution: bool,
+    #[serde(skip)]
+    pub viewport: Option<(u32, u32)>,
 }
 
 /// The phone app's presets.
@@ -127,15 +130,30 @@ pub const PRESETS: [(&str, Option<u32>, Option<u32>); 3] = [
     ("Balanced", Some(60), Some(10_000)),
 ];
 
+/// Convert view points to even video dimensions. Ignore minimized windows.
+pub fn viewport(w: f32, h: f32, scale: f32) -> Option<(u32, u32)> {
+    let even = |points: f32| ((points * scale * 0.5).ceil() as u32).saturating_mul(2);
+    let (w, h) = (even(w), even(h));
+    (w >= 320 && h >= 240).then_some((w, h))
+}
+
 impl Picture {
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        if self.full_resolution {
+            None
+        } else {
+            self.resolution.or(self.viewport)
+        }
+    }
+
     #[cfg(any(target_os = "macos", windows, test))]
     fn quality(&self) -> Vec<u8> {
-        let (width, height) = self.resolution.unzip();
+        let (width, height) = self.dimensions().unzip();
         crate::protocol::encode_quality(self.fps, self.kbps, width, height)
     }
 
     pub fn preset(&self) -> &'static str {
-        if self.resolution.is_some() {
+        if self.full_resolution || self.resolution.is_some() {
             return "Custom";
         }
         PRESETS
@@ -902,6 +920,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(endpoint.socket.port_or_known_default(), Some(addr.port()));
+    }
+
+    #[test]
+    fn fit_uses_backing_pixels_and_never_saves_a_window_size() {
+        let mut p = Picture {
+            viewport: viewport(1280., 800., 2.),
+            ..Picture::default()
+        };
+        assert_eq!(p.dimensions(), Some((2560, 1600)));
+        assert_eq!(viewport(1001., 701., 1.25), Some((1252, 878)));
+        assert_eq!(viewport(0., 0., 2.), None);
+        let saved: Picture = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(saved.viewport, None);
+        p.resolution = Some((1920, 1080));
+        assert_eq!(p.dimensions(), p.resolution);
+        p.resolution = None;
+        p.full_resolution = true;
+        assert_eq!(p.dimensions(), None);
     }
 
     #[test]
