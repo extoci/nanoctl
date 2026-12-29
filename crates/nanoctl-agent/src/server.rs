@@ -637,6 +637,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
             .route("/viewer.js", get(viewer))
             .route("/audio.js", get(viewer))
             .route("/controls.js", get(viewer))
+            .route("/fec.js", get(viewer))
             .route("/controllers.js", get(viewer))
             .route("/dualsense.js", get(viewer))
     } else {
@@ -673,6 +674,7 @@ async fn viewer(
         "/viewer.js" => Some(include_str!("web_viewer/viewer.js")),
         "/audio.js" => Some(include_str!("web_viewer/audio.js")),
         "/controls.js" => Some(include_str!("web_viewer/controls.js")),
+        "/fec.js" => Some(include_str!("web_viewer/fec.js")),
         "/dualsense.js" => Some(include_str!("web_viewer/dualsense.js")),
         "/controllers.js" => Some(include_str!("web_viewer/controllers.js")),
         _ => None,
@@ -2742,6 +2744,9 @@ mod tests {
                 ("/", 200),
                 ("/viewer", 200),
                 ("/viewer.js", 200),
+                ("/audio.js", 200),
+                ("/controls.js", 200),
+                ("/fec.js", 200),
                 ("/controllers.js", 200),
                 ("/dualsense.js", 200),
                 ("/v1/connect?web=1", 400),
