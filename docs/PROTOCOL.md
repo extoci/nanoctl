@@ -32,9 +32,10 @@ It adds touch, motion and battery reports. The viewer can apply lightbar
 and adaptive trigger feedback from the host. The current Windows driver
 emulates a DualShock 4 and does not generate adaptive trigger effects.
 
-Audio, clipboard and video forward error correction (FEC) are unavailable.
+Opus audio plays through WebCodecs and Web Audio. Mute stops transmission.
+Clipboard and video forward error correction (FEC) are unavailable.
 
-The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=0&maxFps=60` on
+The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=1&maxFps=60` on
 the existing WebSocket, with the codec list adjusted as described above.
 After `hello.udp`, each `web-path` message supplies a one-use URL,
 the SHA-256 certificate hash as an array of bytes and a `direct` boolean.
