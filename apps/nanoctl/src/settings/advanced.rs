@@ -1,8 +1,8 @@
-//! Settings most people never need. Nothing is saved until Apply.
-use super::{Page, State, Tx, group, muted, white, words};
+//! Changes to host options take effect together, with at most one restart.
+use super::{Page, State, Tx, group, muted, toggle, white, words};
 use crate::{
     helper::{self, Job},
-    setup_protocol::Advanced,
+    setup_protocol::{Advanced, EncoderPreference, LatencyMode},
     update::Update,
 };
 use rune::{Color, Cursor, El, col, el, row};
@@ -23,6 +23,18 @@ impl super::Settings {
         let prefs = Advanced {
             alpha: true,
             explicit_track: true,
+            auto_update: true,
+            host: crate::setup_protocol::HostOptions {
+                remote_input: true,
+                clipboard: true,
+                system_audio: true,
+                direct_connection: false,
+                encoder: EncoderPreference::Auto,
+                latency_mode: LatencyMode::Responsiveness,
+                max_fps: 0,
+                max_bitrate_kbps: 100_000,
+                resolution: (3840, 2160),
+            },
         };
         self.advanced.saved = Some(prefs);
         self.advanced.draft = Some(prefs);
@@ -37,11 +49,13 @@ impl Editor {
         self.saved != self.draft
     }
 
-    pub(super) fn notice(&self, update: &Update) -> &'static str {
+    pub(super) fn notice(&self, s: &State) -> &'static str {
         if self.busy() {
             "Applying…"
-        } else if update.busy() {
+        } else if s.update.busy() {
             "Wait for the update to finish."
+        } else if s.home.shared && self.saved.map(|v| v.host) != self.draft.map(|v| v.host) {
+            "Applying restarts sharing and disconnects viewers."
         } else {
             "Changes take effect when you apply."
         }
@@ -59,7 +73,7 @@ impl Editor {
             self.message = Some(if reply.is_some() {
                 "Saved."
             } else {
-                "Could not confirm changes. Reopen Advanced to check the saved settings."
+                "Could not confirm changes. Reopen Advanced to check the saved settings and sharing."
             });
         } else if reply.is_none() {
             self.message = Some("Could not read settings. Check config.toml and reopen Advanced.");
@@ -156,6 +170,8 @@ fn choice<T: Copy + Eq + 'static>(
 }
 
 pub(super) fn body(wide: f32, s: &State) -> El {
+    use EncoderPreference::*;
+    use LatencyMode::*;
     let editor = &s.settings.advanced;
     let mut page = col().w(wide).gap(22.);
     if let Some(message) = editor.message {
@@ -168,22 +184,146 @@ pub(super) fn body(wide: f32, s: &State) -> El {
             page
         };
     };
-    let updates = vec![choice(
+    let h = v.host;
+    let updates = vec![
+        choice(
+            wide,
+            "Update track",
+            if !v.explicit_track {
+                "Following the installed version. Select a track to keep it across releases."
+            } else if v.alpha {
+                "Get alpha builds and newer stable releases."
+            } else {
+                "Get stable releases only. Your current version stays installed until a newer release is available."
+            },
+            v.alpha,
+            &[("Stable", false), ("Alpha", true)],
+            |v, x| {
+                v.alpha = x;
+                v.explicit_track = true;
+            },
+        ),
+        #[cfg(windows)]
+        toggle(
+            "auto-update",
+            wide,
+            "Install updates at sign-in",
+            "Check for updates when sharing starts.",
+            v.auto_update,
+            |s, _| edit(s, |v| v.auto_update = !v.auto_update),
+        ),
+    ];
+    page = page.child(group(wide, "Updates", updates));
+    let mut access = vec![toggle(
+        "remote-input",
         wide,
-        "Update track",
-        if !v.explicit_track {
-            "Following the installed version. Select a track to keep it across releases."
-        } else if v.alpha {
-            "Get alpha builds and newer stable releases."
-        } else {
-            "Get stable releases only. Your current version stays installed until a newer release is available."
-        },
-        v.alpha,
-        &[("Stable", false), ("Alpha", true)],
-        |v, x| {
-            v.alpha = x;
-            v.explicit_track = true;
-        },
+        "Allow remote control",
+        "Turn off for view-only sessions. This also blocks clipboard sharing.",
+        h.remote_input,
+        |s, _| edit(s, |v| v.host.remote_input = !v.host.remote_input),
     )];
-    page.child(group(wide, "Updates", updates))
+    if h.remote_input {
+        access.push(toggle(
+            "clipboard",
+            wide,
+            "Share clipboard text",
+            "Allow viewers to copy and paste text.",
+            h.clipboard,
+            |s, _| edit(s, |v| v.host.clipboard = !v.host.clipboard),
+        ));
+    }
+    access.push(toggle(
+        "system-audio",
+        wide,
+        "Share system audio",
+        "Let viewers hear sound from this computer.",
+        h.system_audio,
+        |s, _| edit(s, |v| v.host.system_audio = !v.host.system_audio),
+    ));
+    access.push(toggle("direct", wide, "Allow direct connections",
+        "Let iPhones try a faster encrypted path when Tailscale uses a relay. This contacts a public STUN server. Tailscale access rules do not filter this path.", h.direct_connection,
+        |s, _| edit(s, |v| v.host.direct_connection = !v.host.direct_connection)));
+    page = page.child(group(wide, "When others connect to this computer", access));
+    let fps = if h.max_fps == 0 {
+        "Use this display’s refresh rate.".into()
+    } else {
+        format!("{} fps", h.max_fps)
+    };
+    page.child(group(
+        wide,
+        "Video from this computer",
+        vec![
+            choice(
+                wide,
+                "Encoder",
+                match h.encoder {
+                    Auto => "Prefer hardware. Use software if needed.",
+                    Hardware => "Connections can fail without a compatible hardware encoder.",
+                    Software => "Use the CPU. High resolutions can slow this computer.",
+                },
+                h.encoder,
+                &[
+                    ("Prefer GPU", Auto),
+                    ("GPU only", Hardware),
+                    ("CPU only", Software),
+                ],
+                |v, x| v.host.encoder = x,
+            ),
+            choice(
+                wide,
+                "Encoding priority",
+                "Higher quality can increase delay.",
+                h.latency_mode,
+                &[
+                    ("Low delay", Responsiveness),
+                    ("Balanced", Balanced),
+                    ("Quality", Quality),
+                ],
+                |v, x| v.host.latency_mode = x,
+            ),
+            choice(
+                wide,
+                "Maximum frame rate",
+                &fps,
+                h.max_fps,
+                &[
+                    ("Display", 0),
+                    ("30", 30),
+                    ("60", 60),
+                    ("120", 120),
+                    ("144", 144),
+                    ("240", 240),
+                ],
+                |v, x| v.host.max_fps = x,
+            ),
+            choice(
+                wide,
+                "Maximum bitrate",
+                &format!("{} Mbps", f64::from(h.max_bitrate_kbps) / 1000.),
+                h.max_bitrate_kbps,
+                &[
+                    ("5", 5000),
+                    ("10", 10000),
+                    ("20", 20000),
+                    ("50", 50000),
+                    ("100", 100000),
+                ],
+                |v, x| v.host.max_bitrate_kbps = x,
+            ),
+            choice(
+                wide,
+                "Maximum resolution",
+                &format!("{} × {}", h.resolution.0, h.resolution.1),
+                h.resolution,
+                &[
+                    ("720p", (1280, 720)),
+                    ("1080p", (1920, 1080)),
+                    ("1440p", (2560, 1440)),
+                    ("4K", (3840, 2160)),
+                    ("8K", (7680, 4320)),
+                ],
+                |v, x| v.host.resolution = x,
+            ),
+        ],
+    ))
 }

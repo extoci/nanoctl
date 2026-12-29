@@ -45,10 +45,14 @@ release, or `nanoctl update --version X.Y.Z` to select a specific version.
 
 In **Settings > Advanced**, select **Stable** or **Alpha** under **Update track**
 and click **Apply**. Selecting Stable keeps the current build until a newer
-stable release is available. Changing the track does not interrupt sharing.
+stable release is available. On Windows, you can also turn on **Install updates
+at sign-in**. Update preferences do not interrupt sharing.
 
-To set the same track (`service.update_channel` in `config.toml`) from the
-command line:
+The same page controls remote input, clipboard text, system audio, direct
+connections, encoding and video limits. Applying host changes restarts sharing
+once and disconnects active viewers.
+
+To set the same update track from the command line, use one of these commands.
 
 ```sh
 nanoctl update --track alpha   # stay on alpha + newer stable releases
@@ -77,7 +81,8 @@ when Tailscale already has a direct path. Tailscale ACLs do not filter this
 path, but it still needs an authorized session. Some mobile networks cannot be
 reached this way and stay on the relay. The Mac and Windows app does not use it.
 
-To turn it off, add this to the host's `config.toml` and restart the agent:
+To turn it off, disable **Allow direct connections** in **Settings > Advanced**
+and click **Apply**. Or add this to the host's `config.toml` and restart the agent:
 
 ```toml
 [features]

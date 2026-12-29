@@ -428,7 +428,7 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
                 .child(
                     words(
                         if advanced {
-                            t.advanced.notice(&s.update)
+                            t.advanced.notice(s)
                         } else if t.applying {
                             "Restarting sharing…"
                         } else {
@@ -596,7 +596,7 @@ fn main_body(wide: f32, s: &State) -> El {
             "set-advanced",
             wide,
             "Advanced",
-            "Choose stable or alpha updates.",
+            "Update track, remote access and video limits.",
             chevron(false, 12.),
             12.,
         )
