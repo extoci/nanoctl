@@ -55,6 +55,8 @@ Text copied on the other computer only lands here with **Copy to this computer**
 - From a Mac, left Cmd acts as Ctrl on Windows. Right Cmd sends the Windows key.
   Turn off **Cmd works as Ctrl** under Mouse to send both Command keys unchanged.
 - Under Picture, **Fit** uses the window size in physical pixels when connecting.
+  After a resize or display change, Fit waits 250 ms for the window to settle.
+  Opening the sidebar and minimizing the window keep the current stream size.
   The host preserves the picture’s shape and keeps its display settings.
   Choose a fixed stream limit or **Max** to remove the viewer limit.
   Selecting a picture preset returns to **Fit**.
