@@ -529,12 +529,8 @@ pub fn connect(s: &mut State, entry: &Entry, now: f32) {
             key: entry.key.clone(),
             name: entry.name.clone(),
             os: entry.os.clone(),
-            address: if entry.reachable() {
-                entry.address.clone()
-            } else {
-                // Its port may have changed since, so look for it again.
-                host(&entry.address).into()
-            },
+            // Discovery keeps the last working URL until the host answers again.
+            address: entry.address.clone(),
             offline: !entry.reachable(),
         },
         now,
