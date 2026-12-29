@@ -55,3 +55,11 @@ pub struct Lab {
     pub tradeoff: String,
     pub on: bool,
 }
+
+/// Settings shared by the window and host. No addresses, credentials or access lists.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Advanced {
+    /// The track in effect, which follows the installed version until one is chosen.
+    pub alpha: bool,
+    pub explicit_track: bool,
+}

@@ -43,8 +43,12 @@ restarted service stays healthy (rolling back automatically on failure). Use
 `nanoctl update --alpha` for a one-shot check/install of the latest alpha
 release, or `nanoctl update --version X.Y.Z` to select a specific version.
 
-To persist an update track in `config.toml` (`service.update_channel`) so manual
-and background auto-updates stay on it across releases:
+In **Settings > Advanced**, select **Stable** or **Alpha** under **Update track**
+and click **Apply**. Selecting Stable keeps the current build until a newer
+stable release is available. Changing the track does not interrupt sharing.
+
+To set the same track (`service.update_channel` in `config.toml`) from the
+command line:
 
 ```sh
 nanoctl update --track alpha   # stay on alpha + newer stable releases

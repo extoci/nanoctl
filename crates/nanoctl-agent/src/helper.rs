@@ -29,6 +29,11 @@ pub enum Action {
     Hosting,
     /// Start or stop sharing this computer.
     Share { mode: Share },
+    /// Read settings, or apply the original and edited values from stdin.
+    Advanced {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Install the newest release, or name it.
     Update {
         #[arg(long)]
@@ -79,6 +84,13 @@ pub async fn run(action: Action, config_path: &Path) -> Result<()> {
         Action::Find => print(&find(&config).await?)?,
         Action::Hosting => print(&hosting()?)?,
         Action::Share { mode } => share(mode, config_path).await?,
+        Action::Advanced { apply } => {
+            if apply {
+                let (before, after) = serde_json::from_reader(std::io::stdin().lock())?;
+                AgentConfig::save_advanced(config_path, before, after)?;
+            }
+            print(&AgentConfig::load_or_default(config_path)?.advanced())?;
+        }
         Action::Update { check: true } => {
             print(&crate::self_update::newer_release(config.service.update_channel).await?)?;
         }

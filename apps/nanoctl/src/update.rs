@@ -36,6 +36,12 @@ impl Update {
     pub fn checking(&self) -> bool {
         self.asking.is_some()
     }
+    pub fn track_changed(&mut self) {
+        // A check already in flight belongs to the old track.
+        self.asking = None;
+        self.ready = None;
+        self.check();
+    }
     pub fn check(&mut self) {
         if self.asking.is_none() && !self.busy() {
             self.failed = false;

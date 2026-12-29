@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::setup_protocol::Advanced;
 use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -223,6 +224,32 @@ impl AgentConfig {
         }
     }
 
+    pub fn advanced(&self) -> Advanced {
+        let channel = self.service.update_channel;
+        Advanced {
+            alpha: crate::self_update::effective_update_channel_for_current(channel)
+                == UpdateChannel::Alpha,
+            explicit_track: channel.is_some(),
+        }
+    }
+
+    /// Reject a stale window instead of overwriting newer choices.
+    pub fn save_advanced(path: &Path, before: Advanced, after: Advanced) -> Result<()> {
+        anyhow::ensure!(
+            Self::load_or_default(path)?.advanced() == before,
+            "settings changed while the window was open"
+        );
+        if before != after {
+            let channel = if after.alpha {
+                UpdateChannel::Alpha
+            } else {
+                UpdateChannel::Stable
+            };
+            crate::service_manager::set_update_channel(path, channel)?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.tailnet.port == 0 {
             bail!("tailnet.port must not be zero");
@@ -334,6 +361,34 @@ fn remove_key(table: &mut dyn toml_edit::TableLike, path: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_a_track_changes_nothing_else_and_rejects_a_stale_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut before = AgentConfig::default().advanced();
+        assert!(!before.explicit_track);
+        // Choosing the track already in effect still pins it.
+        for alpha in [before.alpha, !before.alpha, before.alpha] {
+            let after = Advanced {
+                alpha,
+                explicit_track: true,
+            };
+            AgentConfig::save_advanced(&path, before, after).unwrap();
+            let config = AgentConfig::load(&path).unwrap();
+            assert_eq!(config.advanced(), after);
+            assert_eq!(config.service.auto_update, None);
+            assert!(!fs::read_to_string(&path).unwrap().contains("quality"));
+            before = after;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let stale = Advanced {
+            alpha: !before.alpha,
+            ..before
+        };
+        assert!(AgentConfig::save_advanced(&path, stale, before).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
 
     #[test]
     fn legacy_configuration_loads() {
