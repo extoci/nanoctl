@@ -30,46 +30,13 @@ pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 
 #[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_SKIP_REPLAY: &str = "dxgi-skip-replay";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_DENSE_COPY: &str = "dxgi-dense-copy";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_GROUP_DAMAGE: &str = "dxgi-group-damage";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
-
-#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const GAMEPAD_FEEDBACK: &str = "gamepad-feedback";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 
 #[cfg(all(windows, feature = "media", feature = "udp"))]
 pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
 
 #[cfg(feature = "media")]
-pub(crate) const EARLY_REPAIR: &str = "early-repair";
-
-#[cfg(feature = "media")]
-pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
-
-#[cfg(feature = "media")]
-pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
-
-#[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
-
-#[cfg(feature = "media")]
-pub(crate) const CAPPED_FPS: &str = "capped-fps";
-
-#[cfg(feature = "media")]
-pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 
 #[cfg(feature = "web-viewer")]
 pub(crate) const WEB_VIEWER: &str = "web-viewer";
@@ -85,22 +52,6 @@ static ELEMENTS: &[Element] = &[
         tradeoff: "Connecting replaces the current session. No audio or clipboard. The host can try a direct path outside Tailscale unless disabled in config.toml.",
         conflicts: &[],
     },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: GAMEPAD_FEEDBACK,
-        title: "Send controller feedback sooner",
-        description: "Send rumble and lightbar updates when Windows reports them instead of waiting for the next 10 ms check.",
-        tradeoff: "Frequent feedback can wake the host more often.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: NV12_CALLER_ASSIST,
-        title: "Reduce video conversion stalls on busy CPUs",
-        description: "Let the encoder finish queued color conversion work when a worker is busy.",
-        tradeoff: "The encoder thread can use more CPU. Direct GPU capture skips this step.",
-        conflicts: &[],
-    },
     #[cfg(all(windows, feature = "media", feature = "udp"))]
     Element {
         id: UDP_SEGMENTATION,
@@ -111,74 +62,10 @@ static ELEMENTS: &[Element] = &[
     },
     #[cfg(feature = "media")]
     Element {
-        id: EARLY_REPAIR,
-        title: "Retry a missing video packet sooner",
-        description: "Allow one early retry per frame when the viewer still needs a single packet.",
-        tradeoff: "A delayed repair can cause one extra packet to be sent.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: COMPACT_REPAIR_CACHE,
-        title: "Reduce video repair cache memory",
-        description: "Start with smaller packet lists and fill memory as frames arrive.",
-        tradeoff: "Large frames can grow packet lists during streaming.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: UDP_FRAME_TAIL,
-        title: "Shorten the final wait for video packets",
-        description: "Wait less than 1 ms when the remaining packets can go out sooner. Applies to UDP delta frames without parity packets.",
-        tradeoff: "Timer precision varies by host. The sender can wake more often.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
         id: LAN_FRAME_CREDIT,
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: CAPPED_FPS,
-        title: "Recover frame rate at the bitrate cap",
-        description: "Restore the frame rate when a stable connection reaches a bitrate cap near 0.7, 2 or 5 Mbps.",
-        tradeoff: "More frames share the same bitrate. Image detail can decrease and encoder load can increase.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: SHARED_CPU_FRAMES,
-        title: "Share CPU frames with the hardware encoder",
-        description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
-        tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_DENSE_COPY,
-        title: "Skip large screen update history",
-        description: "Copy the screen once when a windowed game updates at least three quarters of the display.",
-        tradeoff: "Reads more pixels from the GPU. Small updates after a large one can require a full copy.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_GROUP_DAMAGE,
-        title: "Group nearby screen changes",
-        description: "Avoid converting unchanged pixels between separate updates such as counters and a minimap.",
-        tradeoff: "Grouping takes extra CPU time when many regions change. Full-screen motion benefits little.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_SPARE_FRAME,
-        title: "Keep one spare capture buffer",
-        description: "Reuse a spare screen buffer when Windows capture runs ahead of the encoder.",
-        tradeoff: "Can hold one extra frame in RAM, about 32 MiB at 4K. Helps only when frames finish in bursts.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
@@ -187,14 +74,6 @@ static ELEMENTS: &[Element] = &[
         title: "Read full desktop frames directly",
         description: "Read CPU pixels from the Windows capture buffer without first copying the entire screen.",
         tradeoff: "Can use more staging memory. Some drivers are slower when reading mapped textures.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: DXGI_SKIP_REPLAY,
-        title: "Skip redundant Windows capture copies",
-        description: "Skip old pixels that the next desktop update will overwrite in CPU memory.",
-        tradeoff: "Helps when the same area changes repeatedly. Checking scattered updates can add CPU work.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

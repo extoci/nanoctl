@@ -287,9 +287,6 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     split_copy: bool,
-    skip_replay: bool,
-    dense_copy: bool,
-    keep_spare: bool,
     spare: Option<Vec<u8>>,
     readback: Option<super::dxgi_readback::ReadbackPool>,
     /// Bounded retry state for GPU capture-copy failures. Texture
@@ -501,11 +498,15 @@ fn take_spare(
     frame_len: usize,
     log_base: u64,
 ) -> Option<Vec<u8>> {
+    // Bound the extra allocation even on displays larger than 4K.
+    const MAX_SPARE_BYTES: usize = 32 * 1024 * 1024;
     let (index, _) = recycled
         .iter()
         .enumerate()
         .filter(|(_, (generation, buf))| {
-            buf.len() == frame_len && *generation < log_base.saturating_sub(1)
+            buf.len() == frame_len
+                && buf.capacity() <= MAX_SPARE_BYTES
+                && *generation < log_base.saturating_sub(1)
         })
         .nth(1)?;
     Some(recycled.remove(index).1)
@@ -617,10 +618,7 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
-                        dense_copy: crate::labs::active().contains(crate::labs::DXGI_DENSE_COPY),
-                        keep_spare: crate::labs::active().contains(crate::labs::DXGI_SPARE_FRAME),
                         spare: None,
-                        skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
                             && (crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY)
                                 || crate::labs::active().contains(crate::labs::DXGI_SPLIT_COPY)),
@@ -673,6 +671,10 @@ impl Duplication {
             if info.LastPresentTime == 0 {
                 return Ok(None);
             }
+            latest
+                .stats
+                .desktop_updates
+                .fetch_add(u64::from(info.AccumulatedFrames), Ordering::Relaxed);
             let dirty_count = self.collect_frame_rects()?;
             if dirty_count == 0 {
                 return Ok(None);
@@ -767,9 +769,8 @@ impl Duplication {
             let frame_pixels = u64::from(self.width) * u64::from(self.height);
             let full_frame = dirty_pixels >= frame_pixels;
             // A near-full patch costs two writes now and another on each replay.
-            // Require one large clipped region so overlaps cannot trigger the Lab.
-            let dense_copy = self.dense_copy
-                && !full_frame
+            // Require one large clipped region so overlaps cannot trigger a full copy.
+            let dense_copy = !full_frame
                 && dirty.iter().any(|r| {
                     let area = u64::from(r.right - r.left) * u64::from(r.bottom - r.top);
                     area * 4 >= frame_pixels * 3
@@ -812,25 +813,20 @@ impl Duplication {
                     }
                 }
             }
-            // Include buffer selection and allocation on both sides of the Lab comparison.
+            // Include buffer selection and allocation in capture time.
             let copy_started = Instant::now();
             let mut returned = latest.take_recycled();
             if log_patches {
                 self.spare = None;
-            } else if self.keep_spare && self.spare.is_none() {
+            } else if self.spare.is_none() {
                 self.spare = take_spare(&mut returned, frame_len, self.log_base);
             }
             let recycled =
                 select_recycled_buffer(returned, frame_len, self.log_base, self.emit_gen);
             let (emit, logged) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) if !dense_copy => {
-                    let skipped = replay_patch_log(
-                        self.width,
-                        buf_gen,
-                        &self.patch_log,
-                        &mut buf,
-                        if self.skip_replay { &dirty } else { &[] },
-                    );
+                    let skipped =
+                        replay_patch_log(self.width, buf_gen, &self.patch_log, &mut buf, &dirty);
                     if skipped != 0 {
                         latest
                             .stats
@@ -1240,7 +1236,6 @@ pub(super) fn start(
     // failure here takes the xcap fallback instead of a dead capture thread.
     let dup = Duplication::new(h_monitor, gpu_requested)?;
     let latest = Arc::new(LatestFrame {
-        group_damage: crate::labs::active().contains(crate::labs::DXGI_GROUP_DAMAGE),
         stats,
         ..Default::default()
     });
