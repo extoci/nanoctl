@@ -122,6 +122,7 @@ pub struct Viewer {
     enlarge: bool,
     /// The size last drawn, to place the pointer on the picture.
     window: Cell<(f32, f32)>,
+    resize: Resize,
     remote_cursor: Option<Option<[f32; 2]>>,
     cursor_image: Option<(rune::Pixels, [f32; 2], f32, f32)>,
     active_codec: Option<&'static str>,
@@ -133,6 +134,22 @@ pub struct Viewer {
     sent_clipboard: Option<String>,
     #[cfg(any(target_os = "macos", windows))]
     game: Game,
+}
+
+/// Keep drawing locally during a drag. A new encode size forces a keyframe.
+#[derive(Default)]
+struct Resize(Option<f64>);
+
+impl Resize {
+    fn schedule(&mut self, now: f64) -> f64 {
+        let due = now + 0.25;
+        self.0 = Some(due);
+        due
+    }
+
+    fn settled(&mut self, now: f64) -> bool {
+        self.0.take_if(|due| now >= *due).is_some()
+    }
 }
 
 /// Everything the other computer believes is held down.
@@ -399,6 +416,7 @@ impl Viewer {
             report: None,
             did: None,
             window: Cell::default(),
+            resize: Resize::default(),
             remote_cursor: None,
             cursor_image: None,
             active_codec: None,
@@ -838,6 +856,22 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
         return false;
     };
     let mut changed = v.tick(now);
+    if v.resize.settled(tx.clock()) {
+        // Use the full window. Opening the temporary sidebar should not
+        // change encoder dimensions twice.
+        if let Some(size) = s.viewport.get() {
+            let picture = &mut v.choices.picture;
+            let previous = picture.dimensions();
+            picture.viewport = Some(size);
+            if previous != picture.dimensions()
+                && let Some(stream) = &v.stream
+            {
+                stream.choose(v.choices.clone());
+            }
+        }
+    } else if let Some(due) = v.resize.0 {
+        tx.wake_at(due);
+    }
     if let Some(text) = v.copied.take() {
         // It is there already, so a paste has no need to send it.
         v.sent_clipboard = Some(text.clone());
@@ -879,6 +913,16 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
         }
         return false;
     };
+    if matches!(
+        event,
+        WindowEvent::Resized { .. }
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::ScreenChanged
+    ) {
+        let due = v.resize.schedule(tx.clock());
+        tx.wake_at(due);
+        return false;
+    }
     if let WindowEvent::Focused(focused) = event {
         if !focused {
             v.release();
@@ -2019,6 +2063,19 @@ fn chord(s: &mut State, keys: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_resize_commits_once_after_the_last_event() {
+        let mut resize = Resize::default();
+        for step in 0..=100 {
+            let now = f64::from(step) / 100.;
+            resize.schedule(now);
+            assert!(!resize.settled(now));
+        }
+        assert!(!resize.settled(1.24));
+        assert!(resize.settled(1.25));
+        assert!(!resize.settled(2.));
+    }
 
     #[test]
     fn a_key_is_released_as_it_was_pressed() {
