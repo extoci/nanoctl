@@ -526,6 +526,7 @@ pub fn connect(s: &mut State, entry: &Entry, now: f32) {
     s.home.error = None;
     let mut choices = s.home.choices_for(&entry.key);
     choices.picture.viewport = s.viewport.get();
+    choices.picture.display_fps = crate::refresh::fps();
     s.viewer = Some(Viewer::open(
         Target {
             key: entry.key.clone(),

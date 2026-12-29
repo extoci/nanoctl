@@ -60,6 +60,9 @@ Text copied on the other computer only lands here with **Copy to this computer**
   The host preserves the picture’s shape and keeps its display settings.
   Choose a fixed stream limit or **Max** to remove the viewer limit.
   Selecting a picture preset returns to **Fit**.
+- **Display** follows the monitor showing the viewer, up to 240 fps. A fixed
+  frame rate overrides it. The host can still limit the stream. If the monitor
+  cannot be read, the previous rate stays in use or the host sets the limit.
 - Show stats reports the received size, network round trip (RTT) and packet loss.
   On Windows, GPU or CPU identifies the decoder. On both platforms, Draw
   measures the average time from decoder input to render completion. It excludes
