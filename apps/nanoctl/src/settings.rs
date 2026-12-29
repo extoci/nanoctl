@@ -576,6 +576,15 @@ fn main_body(wide: f32, s: &State) -> El {
                 c.ctrl_is_cmd,
                 |s, _| change(s, |c| c.ctrl_is_cmd = !c.ctrl_is_cmd),
             ),
+            #[cfg(target_os = "macos")]
+            toggle(
+                "set-command",
+                wide,
+                "Cmd works as Ctrl on Windows",
+                "Use left Cmd for Windows shortcuts.",
+                c.cmd_is_ctrl,
+                |s, _| change(s, |c| c.cmd_is_ctrl = !c.cmd_is_ctrl),
+            ),
             toggle("set-stats", wide, "Show stats", "", c.show_stats, |s, _| {
                 change(s, |c| c.show_stats = !c.show_stats)
             }),
