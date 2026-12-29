@@ -56,10 +56,42 @@ pub struct Lab {
     pub on: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderPreference {
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LatencyMode {
+    #[default]
+    Responsiveness,
+    Balanced,
+    Quality,
+}
+
 /// Settings shared by the window and host. No addresses, credentials or access lists.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Advanced {
-    /// The track in effect, which follows the installed version until one is chosen.
     pub alpha: bool,
     pub explicit_track: bool,
+    pub auto_update: bool,
+    pub host: HostOptions,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HostOptions {
+    pub remote_input: bool,
+    pub clipboard: bool,
+    pub system_audio: bool,
+    pub direct_connection: bool,
+    pub encoder: EncoderPreference,
+    pub latency_mode: LatencyMode,
+    pub max_fps: u16,
+    pub max_bitrate_kbps: u32,
+    pub resolution: (u32, u32),
 }

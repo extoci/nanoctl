@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::setup_protocol::Advanced;
 use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -102,23 +101,8 @@ pub enum CodecPreference {
     Av1,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum EncoderPreference {
-    #[default]
-    Auto,
-    Hardware,
-    Software,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LatencyMode {
-    #[default]
-    Responsiveness,
-    Balanced,
-    Quality,
-}
+use crate::setup_protocol::{Advanced, HostOptions};
+pub use crate::setup_protocol::{EncoderPreference, LatencyMode};
 
 impl Default for QualityConfig {
     fn default() -> Self {
@@ -225,29 +209,113 @@ impl AgentConfig {
     }
 
     pub fn advanced(&self) -> Advanced {
-        let channel = self.service.update_channel;
         Advanced {
-            alpha: crate::self_update::effective_update_channel_for_current(channel)
-                == UpdateChannel::Alpha,
-            explicit_track: channel.is_some(),
+            explicit_track: self.service.update_channel.is_some(),
+            alpha: crate::self_update::effective_update_channel_for_current(
+                self.service.update_channel,
+            ) == UpdateChannel::Alpha,
+            auto_update: self.service.auto_update == Some(true),
+            host: HostOptions {
+                remote_input: self.features.remote_input,
+                clipboard: self.features.clipboard,
+                system_audio: self.features.system_audio,
+                direct_connection: self.features.direct_connection,
+                encoder: self.quality.encoder,
+                latency_mode: self.quality.latency_mode,
+                max_fps: self.quality.max_fps,
+                max_bitrate_kbps: self.quality.max_bitrate_kbps,
+                resolution: (self.quality.max_width, self.quality.max_height),
+            },
         }
     }
 
-    /// Reject a stale window instead of overwriting newer choices.
+    /// Edit only fields the user changed. Reject a stale window instead of overwriting newer choices.
     pub fn save_advanced(path: &Path, before: Advanced, after: Advanced) -> Result<()> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut raw: toml::Value = toml::from_str(&text)?;
+        let ignored = drop_control_plane_defaults(&mut raw);
+        let current: Self = raw.try_into()?;
         anyhow::ensure!(
-            Self::load_or_default(path)?.advanced() == before,
+            current.advanced() == before,
             "settings changed while the window was open"
         );
-        if before != after {
-            let channel = if after.alpha {
-                UpdateChannel::Alpha
-            } else {
-                UpdateChannel::Stable
-            };
-            crate::service_manager::set_update_channel(path, channel)?;
+        let mut doc: toml_edit::DocumentMut = text.parse()?;
+        let mut header = String::new();
+        if before.host != after.host && doc.contains_key("control_plane_url") {
+            // Keep comments above the obsolete marker. Remove its ignored defaults
+            // so that new choices such as 60 fps or clipboard off are respected.
+            if let Some(prefix) = doc
+                .key("control_plane_url")
+                .and_then(|k| k.leaf_decor().prefix())
+            {
+                header.push_str(prefix.as_str().unwrap_or_default());
+            }
+            doc.remove("control_plane_url");
+            for key in ignored {
+                remove_key(doc.as_table_mut(), &key);
+            }
         }
-        Ok(())
+        let mut put = |section: &str, key: &str, mut value: toml_edit::Value| {
+            if !doc.contains_key(section) {
+                doc[section] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            if let Some(old) = doc[section].get(key).and_then(toml_edit::Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            doc[section][key] = toml_edit::value(value);
+        };
+        if before.alpha != after.alpha || before.explicit_track != after.explicit_track {
+            put(
+                "service",
+                "update_channel",
+                if after.alpha { "alpha" } else { "stable" }.into(),
+            );
+        }
+        if before.auto_update != after.auto_update {
+            put("service", "auto_update", after.auto_update.into());
+        }
+        let (old, new) = (before.host, after.host);
+        if old != new {
+            let edited = toml::to_string(&new)?.parse::<toml_edit::DocumentMut>()?;
+            macro_rules! field {
+                ($section:literal, $key:ident) => {
+                    if old.$key != new.$key {
+                        let key = stringify!($key);
+                        put(
+                            $section,
+                            key,
+                            edited[key].as_value().context("missing setting")?.clone(),
+                        );
+                    }
+                };
+            }
+            field!("features", remote_input);
+            field!("features", clipboard);
+            field!("features", system_audio);
+            field!("features", direct_connection);
+            field!("quality", encoder);
+            field!("quality", latency_mode);
+            field!("quality", max_fps);
+            field!("quality", max_bitrate_kbps);
+            if old.resolution != new.resolution {
+                put("quality", "max_width", i64::from(new.resolution.0).into());
+                put("quality", "max_height", i64::from(new.resolution.1).into());
+            }
+        }
+        let rendered = format!("{header}{doc}");
+        let mut raw: toml::Value = toml::from_str(&rendered)?;
+        drop_control_plane_defaults(&mut raw);
+        let saved: Self = raw.try_into()?;
+        saved.validate()?;
+        anyhow::ensure!(saved.advanced() == after, "settings did not round trip");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::service_manager::replace_config(path, &rendered)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -363,30 +431,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn choosing_a_track_changes_nothing_else_and_rejects_a_stale_window() {
+    fn track_only_changes_preserve_implicit_host_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut before = AgentConfig::default().advanced();
-        assert!(!before.explicit_track);
-        // Choosing the track already in effect still pins it.
         for alpha in [before.alpha, !before.alpha, before.alpha] {
             let after = Advanced {
                 alpha,
                 explicit_track: true,
+                ..before
             };
             AgentConfig::save_advanced(&path, before, after).unwrap();
             let config = AgentConfig::load(&path).unwrap();
             assert_eq!(config.advanced(), after);
+            assert!(config.service.update_channel.is_some());
             assert_eq!(config.service.auto_update, None);
             assert!(!fs::read_to_string(&path).unwrap().contains("quality"));
             before = after;
         }
+    }
+
+    #[test]
+    fn advanced_edits_preserve_host_access_and_reject_stale_or_invalid_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# keep me\ncontrol_plane_url = 'old'\n[tailnet]\nallow_tags = ['tag:gaming']\n[quality]\nmax_bitrate_kbps = 24000\nmax_width = 1700\n").unwrap();
+        let initial = AgentConfig::load(&path).unwrap().advanced();
+        let mut next = initial;
+        next.alpha = !initial.alpha;
+        next.explicit_track = true;
+        next.host.clipboard = false;
+        next.host.max_fps = 60;
+        next.host.encoder = EncoderPreference::Software;
+        AgentConfig::save_advanced(&path, initial, next).unwrap();
+        let saved = AgentConfig::load(&path).unwrap();
+        assert_eq!(saved.advanced(), next);
+        assert_eq!(saved.tailnet.allow_tags, ["tag:gaming"]);
+        assert_eq!(saved.quality.max_bitrate_kbps, 100_000);
         let text = fs::read_to_string(&path).unwrap();
-        let stale = Advanced {
-            alpha: !before.alpha,
-            ..before
-        };
-        assert!(AgentConfig::save_advanced(&path, stale, before).is_err());
+        assert!(text.contains("# keep me"));
+        assert!(AgentConfig::save_advanced(&path, initial, initial).is_err());
+        let mut invalid = next;
+        invalid.host.max_fps = 500;
+        assert!(AgentConfig::save_advanced(&path, next, invalid).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 

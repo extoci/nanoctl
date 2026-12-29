@@ -86,10 +86,19 @@ pub async fn run(action: Action, config_path: &Path) -> Result<()> {
         Action::Share { mode } => share(mode, config_path).await?,
         Action::Advanced { apply } => {
             if apply {
-                let (before, after) = serde_json::from_reader(std::io::stdin().lock())?;
-                AgentConfig::save_advanced(config_path, before, after)?;
+                use crate::setup_protocol::Advanced;
+                let (before, after): (Advanced, Advanced) =
+                    serde_json::from_reader(std::io::stdin().lock())?;
+                let save = || AgentConfig::save_advanced(config_path, before, after);
+                if before.host != after.host {
+                    crate::service_control::apply_and_restart(save).await?;
+                } else {
+                    save()?;
+                }
+                print(&AgentConfig::load(config_path)?.advanced())?;
+            } else {
+                print(&config.advanced())?;
             }
-            print(&AgentConfig::load_or_default(config_path)?.advanced())?;
         }
         Action::Update { check: true } => {
             print(&crate::self_update::newer_release(config.service.update_channel).await?)?;
