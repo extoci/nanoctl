@@ -279,9 +279,8 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                     if !toast.as_mut().is_some_and(|t| t.show(hwnd)) {
                         ShowWindow(hwnd, SW_HIDE);
                         toast = None;
-                    } else if toast.as_ref().is_some_and(Toast::moving)
-                        && windows::Win32::Graphics::Dwm::DwmFlush().is_ok()
-                    {
+                    } else if let Some(t) = toast.as_ref().filter(|t| t.moving()) {
+                        t.wait_for_frame();
                         PostMessageW(hwnd, FRAME, 0, 0);
                     } else {
                         SetTimer(hwnd, 1, 16, None);
