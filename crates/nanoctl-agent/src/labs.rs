@@ -49,7 +49,7 @@ static ELEMENTS: &[Element] = &[
         id: WEB_VIEWER,
         title: "Open the desktop in a browser",
         description: "Open /viewer at the host HTTPS address on your tailnet. Use a browser with WebTransport and WebCodecs.",
-        tradeoff: "Connecting replaces the current session. No audio or clipboard. The host can try a direct path outside Tailscale unless disabled in config.toml.",
+        tradeoff: "Connecting replaces the current session. No clipboard. The host can try a direct path outside Tailscale unless disabled in config.toml.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media", feature = "udp"))]

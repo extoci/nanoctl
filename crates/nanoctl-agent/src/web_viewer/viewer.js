@@ -1,3 +1,4 @@
+import { soundPlayer, supportsSound } from "./audio.js";
 import { enableControllers } from "./controllers.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -16,6 +17,7 @@ const wire = {
   ping: 0x43,
   pong: 0x44,
   video: 0x50,
+  audio: 0x51,
   input: 0x60,
   keyframe: 0x61,
   stats: 0x62,
@@ -46,10 +48,20 @@ async function probe(id) {
 }
 const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLength);
 
-function start(offers) {
+function start(offers, sound) {
   const events = new AbortController();
   let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
   let host, repairs;
+  const mute = $("#sound");
+  let player = !sound
+    ? null
+    : soundPlayer(
+        mute,
+        (on) => {
+          if (socket?.readyState === WebSocket.OPEN) socket.send(new Uint8Array([9, Number(on)]));
+        },
+        events.signal,
+      );
   let stopped = false,
     control = false,
     received = 0,
@@ -83,7 +95,7 @@ function start(offers) {
     stats.textContent = "Web viewer";
     if (retry) {
       const remaining = offers.filter((offer) => offer.id !== selected);
-      if (remaining.length) return start(remaining);
+      if (remaining.length) return start(remaining, sound);
     }
     codecChoice.disabled = false;
     connect.hidden = connect.disabled = false;
@@ -173,6 +185,7 @@ function start(offers) {
             lastPong = performance.now();
             rtt = Math.round(lastPong - view(data).getFloat64(10));
           }
+          if (data[0] === wire.audio) player?.receive(data.subarray(10));
           if (data[0] === wire.video) video(data.subarray(10));
           if (data[0] === wire.feedback) pads?.feedback(data.subarray(10));
         }
@@ -478,7 +491,7 @@ function start(offers) {
       web: "1",
       udp: "1",
       codecs: offers.map((offer) => offer.id).join(","),
-      audio: "0",
+      audio: player ? "1" : "0",
       maxFps: "60",
     });
     socket = new WebSocket("/v1/connect?" + params);
@@ -494,6 +507,11 @@ function start(offers) {
       const offer = offers.find((offer) => offer.id === selected);
       if (!offer) return stop("No shared codec. Try Auto.");
       host = message.host;
+      if (!message.udp.audio) {
+        player?.close();
+        player = null;
+      }
+      mute.hidden = !player;
       token = BigInt("0x" + message.udp.token);
       control = host.remoteInput && host.viewer.mayControl;
       videoConfig = { ...offer.config };
@@ -537,9 +555,13 @@ try {
   for (const { id } of offers) codecChoice.add(new Option(labels[id], id));
   $("label").hidden = offers.length < 2;
   status.textContent = "Connecting will end any other session on this computer.";
+  const sound = await supportsSound();
   connect.hidden = false;
   connect.onclick = () =>
-    start(offers.filter((offer) => !codecChoice.value || offer.id === codecChoice.value));
+    start(
+      offers.filter((offer) => !codecChoice.value || offer.id === codecChoice.value),
+      sound,
+    );
 } catch (error) {
   status.textContent = error.message;
 }

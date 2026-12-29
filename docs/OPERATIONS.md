@@ -123,7 +123,7 @@ Open the printed HTTPS address in a browser with
 WebTransport and WebCodecs. Use the host’s own HTTPS listener. Select
 **Connect** to replace the current session. The usual tailnet permissions
 apply. The [viewer](PROTOCOL.md#web-viewer) supports video and input.
-Audio and clipboard are unavailable. The host also tries a faster path when
+Select **Mute** to stop sound. Clipboard is unavailable. The host also tries a faster path when
 Tailscale uses a relay, unless you turn off [Direct](#direct-connection).
 
 Run `nanoctl labs disable web-viewer` and `nanoctl labs apply` to remove
