@@ -524,6 +524,8 @@ pub fn connect(s: &mut State, entry: &Entry, now: f32) {
         return;
     }
     s.home.error = None;
+    let mut choices = s.home.choices_for(&entry.key);
+    choices.picture.viewport = s.viewport.get();
     s.viewer = Some(Viewer::open(
         Target {
             key: entry.key.clone(),
@@ -535,7 +537,7 @@ pub fn connect(s: &mut State, entry: &Entry, now: f32) {
         },
         now,
         s.wake.clone(),
-        s.home.choices_for(&entry.key),
+        choices,
     ));
 }
 
