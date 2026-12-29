@@ -2,7 +2,10 @@ use super::{
     Viewer,
     art::{self, Card, Frame, ease},
 };
-use std::{ptr::null_mut, time::Instant};
+use std::{
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -20,6 +23,7 @@ pub(super) struct Toast {
     pressed: bool,
     tint: f32,
     last: f32,
+    fallback_period: Duration,
     still: bool,
     old_width: f32,
     reduced: bool,
@@ -42,6 +46,7 @@ impl Toast {
             pressed: false,
             tint: 0.,
             last: 0.,
+            fallback_period: primary_period(),
             still: false,
             old_width: Card::new(&v.name, v.control, false).width,
             reduced: motion == 0,
@@ -53,6 +58,18 @@ impl Toast {
             && (!self.still
                 || self.leaving.is_some()
                 || self.tint != if self.hover { 1. } else { 0. })
+    }
+
+    // This is the tray thread. Only wait here when the compositor clock fails.
+    // WM_TIMER rounds short delays up to at least 10 ms, even on a 240 Hz display.
+    pub fn wait_for_frame(&self) {
+        if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+            let since_paint = self
+                .start
+                .elapsed()
+                .saturating_sub(Duration::from_secs_f32(self.last));
+            std::thread::sleep(self.fallback_period.saturating_sub(since_paint));
+        }
     }
 
     pub fn click(&mut self, down: bool) -> bool {
@@ -124,6 +141,7 @@ impl Toast {
             } else if self.deadline.is_infinite() {
                 self.deadline = t + 2.;
             }
+            let was_hovered = self.hover;
             self.hover = inside
                 && !self.ended
                 && (12.0..12. + art::BUTTON).contains(&x)
@@ -138,7 +156,12 @@ impl Toast {
             if self.still && out.is_none() && self.tint == target {
                 return true;
             }
-            self.tint += (target - self.tint).clamp(-dt / 0.15, dt / 0.15);
+            // The idle poll interval predates this hover. Start at the current tint.
+            if self.reduced {
+                self.tint = target;
+            } else if self.hover == was_hovered {
+                self.tint += (target - self.tint).clamp(-dt / 0.15, dt / 0.15);
+            }
             self.still = enter >= 0.91 && (!self.ended || t >= 0.34);
             let frame = Frame {
                 width,
@@ -158,6 +181,22 @@ impl Toast {
             present(hwnd, pix, pos)
         }
     }
+}
+
+// The toast uses the primary work area. Query its current mode once per toast.
+fn primary_period() -> Duration {
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: null selects the primary display and mode owns the output buffer.
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    let hz = if ok != 0 && mode.dmDisplayFrequency >= 24 {
+        mode.dmDisplayFrequency
+    } else {
+        60
+    };
+    Duration::from_secs_f64(1. / f64::from(hz))
 }
 
 // UpdateLayeredWindow expects a top-down premultiplied BGRA DIB.
