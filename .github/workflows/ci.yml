@@ -27,6 +27,22 @@ jobs:
         with:
           bun-version: 1.3.14
       - run: bun install --frozen-lockfile
+      # The app's rune dependency is a git repository, and cloning its history takes most of the
+      # lockfile check. The key is its pinned commit, so a version bump does not save another copy.
+      - name: Find the pinned rune commit
+        id: rune
+        run: |
+          rev="$(sed -nE 's|^source = "git\+https://github.com/anomalyco/rune\?rev=[0-9a-f]+#([0-9a-f]{40})"$|\1|p' apps/nanoctl/Cargo.lock | sort -u)"
+          # Without one clear commit, the check below just clones as before.
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || rev=
+          echo "rev=$rev" >>"$GITHUB_OUTPUT"
+      - name: Restore the rune clone
+        id: rune-cache
+        if: steps.rune.outputs.rev != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/git/db
+          key: rune-git-${{ runner.os }}-${{ steps.rune.outputs.rev }}
       # Both checks use the toolchain pinned in apps/nanoctl, so the job installs only one.
       # The agent jobs still build with the agent's own version.
       - name: Check Cargo.lock freshness
@@ -35,6 +51,13 @@ jobs:
           rustup toolchain install
           cargo metadata --locked --manifest-path ../../crates/nanoctl-agent/Cargo.toml --format-version 1 -q >/dev/null
           cargo metadata --locked --format-version 1 -q >/dev/null
+      # Only master saves it. A pull request's copy would help no other branch.
+      - name: Save the rune clone
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.rune.outputs.rev != '' && steps.rune-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.rune-cache.outputs.cache-primary-key }}
       - name: Check version consistency
         run: |
           v=$(jq -r .version package.json)
