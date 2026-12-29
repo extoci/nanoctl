@@ -115,6 +115,8 @@ impl Default for Choices {
 #[serde(default)]
 pub struct Picture {
     pub fps: Option<u32>,
+    #[serde(skip)]
+    pub display_fps: Option<u32>,
     pub kbps: Option<u32>,
     pub codec: Option<String>,
     pub resolution: Option<(u32, u32)>,
@@ -138,6 +140,10 @@ pub fn viewport(w: f32, h: f32, scale: f32) -> Option<(u32, u32)> {
 }
 
 impl Picture {
+    pub fn frame_limit(&self) -> Option<u32> {
+        self.fps.or(self.display_fps)
+    }
+
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         if self.full_resolution {
             None
@@ -149,7 +155,7 @@ impl Picture {
     #[cfg(any(target_os = "macos", windows, test))]
     fn quality(&self) -> Vec<u8> {
         let (width, height) = self.dimensions().unzip();
-        crate::protocol::encode_quality(self.fps, self.kbps, width, height)
+        crate::protocol::encode_quality(self.frame_limit(), self.kbps, width, height)
     }
 
     pub fn preset(&self) -> &'static str {
@@ -571,9 +577,13 @@ async fn run(
         Err(error) => return out.send(Update::Ended(error)),
     };
     let _ = base.set(endpoint.key());
-    let settings = HostSettings {
-        codec: choices.lock().unwrap().picture.codec.clone(),
-        ..HostSettings::default()
+    let settings = {
+        let choices = choices.lock().unwrap();
+        HostSettings {
+            codec: choices.picture.codec.clone(),
+            max_fps: choices.picture.frame_limit(),
+            ..HostSettings::default()
+        }
     };
     let (events, incoming) = async_channel::bounded(32);
     let handle = session::run(endpoint, events, settings).await;
@@ -938,6 +948,23 @@ mod tests {
         p.resolution = None;
         p.full_resolution = true;
         assert_eq!(p.dimensions(), None);
+    }
+
+    #[test]
+    fn display_rate_follows_the_monitor_unless_overridden() {
+        let mut p = Picture {
+            display_fps: Some(120),
+            ..Picture::default()
+        };
+        let wire = |p: &Picture| serde_json::from_slice::<serde_json::Value>(&p.quality()).unwrap();
+        assert_eq!(wire(&p)["maxFps"], 120);
+        p.fps = Some(60);
+        p.display_fps = Some(144);
+        assert_eq!(wire(&p)["maxFps"], 60);
+        p.fps = None;
+        assert_eq!(wire(&p)["maxFps"], 144);
+        let saved: Picture = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(saved.frame_limit(), None);
     }
 
     #[test]

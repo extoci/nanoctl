@@ -11,6 +11,7 @@ mod panel;
 #[allow(dead_code)]
 mod protocol;
 mod recorder;
+mod refresh;
 mod settings;
 mod setup;
 #[path = "../../../crates/nanoctl-agent/src/setup_protocol.rs"]

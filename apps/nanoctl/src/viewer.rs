@@ -861,9 +861,10 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
         // change encoder dimensions twice.
         if let Some(size) = s.viewport.get() {
             let picture = &mut v.choices.picture;
-            let previous = picture.dimensions();
+            let previous = (picture.dimensions(), picture.frame_limit());
             picture.viewport = Some(size);
-            if previous != picture.dimensions()
+            picture.display_fps = crate::refresh::fps().or(picture.display_fps);
+            if previous != (picture.dimensions(), picture.frame_limit())
                 && let Some(stream) = &v.stream
             {
                 stream.choose(v.choices.clone());
@@ -918,6 +919,8 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
         WindowEvent::Resized { .. }
             | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::ScreenChanged
+            | WindowEvent::Moved { .. }
+            | WindowEvent::Focused(true)
     ) {
         let due = v.resize.schedule(tx.clock());
         tx.wake_at(due);
@@ -1560,13 +1563,13 @@ fn picture(v: &Viewer) -> El {
             })
         },
     ));
-    const FPS: [Option<u32>; 4] = [None, Some(120), Some(60), Some(30)];
+    const FPS: [Option<u32>; 5] = [None, Some(240), Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
     const CODEC: [&str; 3] = ["av1", "hevc", "h264"];
     body.child(heading("Frames per second"))
         .child(segments(
             "fps",
-            &["Max", "120", "60", "30"],
+            &["Display", "240", "120", "60", "30"],
             FPS.iter().position(|fps| *fps == p.fps),
             |s, i, _| pick(s, |choices| choices.picture.fps = FPS[i]),
         ))
@@ -1961,7 +1964,9 @@ pub fn segments(
     on: Option<usize>,
     press: fn(&mut State, usize, &mut Tx),
 ) -> El {
-    let wide = (WIDE - 6.) / labels.len() as f32;
+    // Leave room for "Display" alongside the short numeric rates.
+    let extra = if key == "fps" { 20. } else { 0. };
+    let wide = (WIDE - 6. - extra) / labels.len() as f32;
     row()
         .key(key)
         .w(WIDE)
@@ -1972,7 +1977,7 @@ pub fn segments(
         .children(labels.iter().enumerate().map(|(i, label)| {
             let on = on == Some(i);
             el().key(*label)
-                .size(wide, 28.)
+                .size(if i == 0 { wide + extra } else { wide }, 28.)
                 .center()
                 .radius(7.)
                 .fill(if on {
