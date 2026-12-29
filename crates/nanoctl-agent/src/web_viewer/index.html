@@ -46,6 +46,10 @@
         font-size: 12px;
         font-variant-numeric: tabular-nums;
       }
+      header,
+      nav {
+        flex-wrap: wrap;
+      }
       nav {
         margin-left: auto;
       }
@@ -106,6 +110,15 @@
         width: auto;
         touch-action: none;
       }
+      #notice {
+        position: absolute;
+        bottom: 24px;
+        background: #222426;
+        color: #fff;
+        border-radius: 8px;
+        padding: 8px 14px;
+        pointer-events: none;
+      }
       main:fullscreen {
         background: black;
       }
@@ -134,6 +147,12 @@
       <strong>nanoctl</strong>
       <output id="stats">Web viewer</output>
       <nav>
+        <button id="send-text" title="Copy local text to the remote clipboard" hidden>
+          Send text
+        </button>
+        <button id="copy-text" title="Copy remote clipboard text to this device" hidden>
+          Copy from host
+        </button>
         <button id="sound" hidden>Mute</button>
         <button id="controllers" aria-pressed="false" aria-label="Forward controllers" hidden>
           Controllers
@@ -157,6 +176,7 @@
         >
         <button id="connect" hidden>Connect</button>
       </section>
+      <output id="notice" role="status" hidden></output>
       <canvas hidden tabindex="0" aria-label="Remote desktop"></canvas>
     </main>
   </body>
