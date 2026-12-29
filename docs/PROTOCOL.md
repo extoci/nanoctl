@@ -40,7 +40,12 @@ require a click. The page never reads or writes your clipboard in the background
 
 Video forward error correction (FEC) is unavailable.
 
-The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=1&maxFps=60` on
+**Controls** lets you select a display, host audio output, resolution, frame rate
+and bitrate. Fit window follows the available physical pixels after a 250 ms
+resize pause. Display rate uses the browser animation clock, up to 240 fps.
+Host limits always apply. No physical display mode is changed.
+
+The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=1` on
 the existing WebSocket, with the codec list adjusted as described above.
 After `hello.udp`, each `web-path` message supplies a one-use URL,
 the SHA-256 certificate hash as an array of bytes and a `direct` boolean.
