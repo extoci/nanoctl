@@ -1,0 +1,37 @@
+{
+  "name": "nanoctl alpha",
+  "identifier": "ai.nanoctl.source.alpha",
+  "subtitle": "Lightweight, fast remote control and gaming.",
+  "iconURL": "https://raw.githubusercontent.com/extoci/nanoctl/master/apps/ios/Nanoctl/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "website": "https://github.com/extoci/nanoctl",
+  "apps": [
+    {
+      "name": "nanoctl alpha",
+      "bundleIdentifier": "ai.nanoctl.viewer",
+      "developerName": "extoci",
+      "subtitle": "Lightweight, fast remote control and gaming.",
+      "localizedDescription": "See and control your Mac or Windows computer over Tailscale. Install nanoctl on the computer first.",
+      "iconURL": "https://raw.githubusercontent.com/extoci/nanoctl/master/apps/ios/Nanoctl/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "3.1.0",
+          "buildVersion": "4133",
+          "marketingVersion": "3.1.0-alpha.3",
+          "date": "2026-12-30",
+          "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0-alpha.3",
+          "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0-alpha.3/nanoctl-ios.ipa",
+          "size": 701144,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Connect to your nanoctl host on your network."
+        }
+      }
+    }
+  ],
+  "news": []
+}
