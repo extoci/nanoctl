@@ -102,6 +102,20 @@ max_width = 1920
   Assert ((Invoke-Nanoctl $newExe @("stop")) -eq 0) "agent stops"
   Assert ((Invoke-Nanoctl $newExe @("service", "on")) -eq 0) "agent starts"
 
+  Write-Host "== Update while an older updater keeps the log open"
+  # Versions up to 3.1.0-alpha.2 pipe the installer into the host's own log. The new host must
+  # start anyway, or everyone on those versions is stuck.
+  $env:NANOCTL_UPDATE = "1"
+  $wrapper = Join-Path $env:RUNNER_TEMP "old-updater.ps1"
+  Set-Content -LiteralPath $wrapper -Value "& '$new' install --yes *>&1 | Add-Content -LiteralPath '$log' -Encoding utf8; exit `$LASTEXITCODE"
+  $started = Get-Date
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $wrapper | Out-Host
+  Assert ($LASTEXITCODE -eq 0) "older updater installs this version"
+  Assert (((Get-Date) - $started).TotalSeconds -lt 80) "host started without running into the timeout"
+  Assert (Get-RunningAgent $newExe) "agent runs after the older updater"
+  Assert ((Get-Content -LiteralPath (Join-Path $oldRoot "update.json") -Raw) -match '"done"') "installer reports that it is done"
+  Remove-Item Env:NANOCTL_UPDATE
+
   Write-Host "== Uninstall"
   Assert ((Invoke-Nanoctl $newExe @("uninstall", "--yes")) -eq 0) "uninstalled"
   for ($attempt = 0; $attempt -lt 100 -and (Test-Path -LiteralPath $newRoot); $attempt++) { Start-Sleep -Milliseconds 200 }

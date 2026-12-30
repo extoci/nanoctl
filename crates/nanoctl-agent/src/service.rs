@@ -7,9 +7,8 @@ pub async fn run(
     control: ServiceControl,
     ready_file: Option<PathBuf>,
     ready_token: Option<String>,
-    log_file: Option<PathBuf>,
 ) -> Result<()> {
-    run_until(config, ready_file, ready_token, log_file, async {
+    run_until(config, ready_file, ready_token, async {
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.context("cannot listen for Ctrl+C").map(|()| "Ctrl+C"),
             result = wait_for_stop_request(&control) => result,
@@ -27,7 +26,7 @@ pub(crate) async fn wait_for_stop_request(control: &ServiceControl) -> Result<&'
 pub(crate) async fn run_worker(config: AgentConfig) -> Result<()> {
     let mut interrupt = tokio::signal::windows::ctrl_c().context("cannot listen for Ctrl+C")?;
     let parent = crate::supervisor::parent_shutdown()?;
-    run_until(config, None, None, None, async {
+    run_until(config, None, None, async {
         tokio::select! {
             _ = interrupt.recv() => Ok("Ctrl+C"),
             result = parent => result.context("supervisor shutdown pipe stopped").map(|()| "supervisor"),
@@ -40,7 +39,6 @@ async fn run_until(
     config: AgentConfig,
     ready_file: Option<PathBuf>,
     ready_token: Option<String>,
-    log_file: Option<PathBuf>,
     shutdown_requested: impl Future<Output = Result<&'static str>>,
 ) -> Result<()> {
     #[cfg(all(windows, feature = "media"))]
@@ -49,11 +47,7 @@ async fn run_until(
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     if ready_file.is_some() && config.service.auto_update == Some(true) {
-        spawn_background_update(
-            log_file,
-            config.service.update_channel,
-            shutdown.subscribe(),
-        );
+        spawn_background_update(config.service.update_channel, shutdown.subscribe());
     }
     #[cfg(all(feature = "media", target_os = "macos"))]
     crate::media::prewarm_capture_display_lookup();
@@ -92,7 +86,6 @@ async fn run_until(
 }
 
 fn spawn_background_update(
-    log_file: Option<PathBuf>,
     update_channel: Option<crate::config::UpdateChannel>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -101,12 +94,10 @@ fn spawn_background_update(
         std::time::Duration::from_secs(3),
         move || async move {
             // Wi-Fi may still be connecting when Windows starts the sign-in task.
-            if let Err(error) =
-                crate::self_update::run_background_update(log_file.clone(), update_channel).await
-            {
+            if let Err(error) = crate::self_update::run_background_update(update_channel).await {
                 tracing::warn!(%error, "Startup update failed, retrying in one minute");
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                return crate::self_update::run_background_update(log_file, update_channel).await;
+                return crate::self_update::run_background_update(update_channel).await;
             }
             Ok(())
         },

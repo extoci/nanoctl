@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use semver::Version;
 
 use crate::config::UpdateChannel;
+use crate::update_progress::{self, Step};
 
 pub const DEFAULT_REPOSITORY: &str = "extoci/nanoctl";
 
@@ -68,7 +69,10 @@ pub async fn check_for_update(
         fetch_latest_release(client, repository, channel, &current).await?
     };
 
-    if requested_version.is_none() && latest <= current {
+    // An install that was cut off can leave the window behind the host. Offer the release again.
+    if requested_version.is_none()
+        && (latest < current || (latest == current && crate::windows_install::app_is_current()))
+    {
         return Ok(UpdateAvailability::UpToDate {
             current: current_version.to_owned(),
             latest: latest.to_string(),
@@ -85,6 +89,8 @@ fn update_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::limited(3))
+        // A download may take long, but not without receiving anything.
+        .read_timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("cannot initialize update client")
@@ -107,12 +113,19 @@ pub async fn newer_release(channel: Option<UpdateChannel>) -> Result<Option<Stri
 pub async fn update_from_app(channel: Option<UpdateChannel>) -> Result<()> {
     #[cfg(windows)]
     {
-        if !crate::windows_install::is_elevated() {
-            return crate::windows_install::run_elevated(&["helper", "update"]);
+        let result = async {
+            if !crate::windows_install::is_elevated() {
+                return crate::windows_install::run_elevated(&["helper", "update"]);
+            }
+            // Asking again is a reason to retry a release that failed before.
+            let _ = fs::remove_file(background_update_marker_path()?);
+            run_background_update(channel).await
         }
-        // Asking again is a reason to retry a release that failed before.
-        let _ = fs::remove_file(background_update_marker_path()?);
-        run_background_update(None, channel).await
+        .await;
+        if let Err(error) = &result {
+            update_progress::fail(&format!("{error:#}"));
+        }
+        result
     }
     #[cfg(not(windows))]
     {
@@ -121,16 +134,18 @@ pub async fn update_from_app(channel: Option<UpdateChannel>) -> Result<()> {
         if let UpdateAvailability::Available { tag, .. } =
             check_for_update(&client, DEFAULT_REPOSITORY, current, None, channel).await?
         {
-            install_release(&client, DEFAULT_REPOSITORY, &tag).await?;
+            let result = install_release(&client, DEFAULT_REPOSITORY, &tag, true).await;
+            if let Err(error) = &result {
+                update_progress::fail(&format!("{error:#}"));
+            }
+            return result;
         }
+        update_progress::write(&Step::Done);
         Ok(())
     }
 }
 
-pub async fn run_background_update(
-    log_file: Option<PathBuf>,
-    configured_channel: Option<UpdateChannel>,
-) -> Result<()> {
+pub async fn run_background_update(configured_channel: Option<UpdateChannel>) -> Result<()> {
     if !cfg!(windows) {
         return Ok(());
     }
@@ -155,6 +170,7 @@ pub async fn run_background_update(
     .await?;
     let UpdateAvailability::Available { latest, tag, .. } = update else {
         tracing::info!("nanoctl background auto-update found no newer release");
+        update_progress::write(&Step::Done);
         return Ok(());
     };
 
@@ -171,7 +187,7 @@ pub async fn run_background_update(
         }
         let binary = download_windows_release_binary(&client, &repository, &tag).await?;
         tracing::info!(%latest, %tag, "Starting nanoctl background auto-update");
-        let result = spawn_windows_background_installer(&binary, &tag, log_file);
+        let result = spawn_windows_background_installer(&binary, &tag);
         if result.is_err()
             && let Some(directory) = binary.parent()
         {
@@ -182,7 +198,7 @@ pub async fn run_background_update(
 
     #[cfg(not(windows))]
     {
-        let _ = (latest, tag, log_file);
+        let _ = (latest, tag);
         Ok(())
     }
 }
@@ -289,13 +305,19 @@ pub async fn run_update(
                 println!("Updating to nanoctl {latest} in the administrator window.");
                 return Ok(());
             }
-            install_release(&client, &repository, &tag).await?;
+            install_release(&client, &repository, &tag, false).await?;
         }
     }
     Ok(())
 }
 
-async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) -> Result<()> {
+/// `from_app` reports each step to the window instead of a terminal.
+async fn install_release(
+    client: &reqwest::Client,
+    repository: &str,
+    tag: &str,
+    from_app: bool,
+) -> Result<()> {
     println!(
         "Installing nanoctl {} with the verified release binary...",
         tag.trim_start_matches('v')
@@ -303,6 +325,7 @@ async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) 
 
     #[cfg(windows)]
     {
+        let _ = from_app;
         let binary = download_windows_release_binary(client, repository, tag).await?;
         match spawn_windows_installer(&binary, tag) {
             Err(error) => {
@@ -320,7 +343,7 @@ async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) 
         let _ = client;
         let installer = write_installer(tag)?;
         let installer_directory = installer.parent().map(Path::to_path_buf);
-        let result = run_installer(&installer, tag, repository).await;
+        let result = run_installer(&installer, tag, repository, from_app).await;
         if let Some(directory) = installer_directory {
             let _ = fs::remove_dir_all(directory);
         }
@@ -572,16 +595,32 @@ async fn download_windows_release_binary(
     let asset = windows_release_asset_name()?;
     let base_url = format!("https://github.com/{repository}/releases/download/{tag}");
 
-    let binary_bytes = client
+    update_progress::write(&Step::Downloading { percent: 0 });
+    let mut response = client
         .get(format!("{base_url}/{asset}"))
         .send()
         .await
         .context("could not download the nanoctl release binary")?
         .error_for_status()
-        .context("the selected release does not include this Windows binary")?
-        .bytes()
+        .context("the selected release does not include this Windows binary")?;
+    let total = response.content_length().unwrap_or(0);
+    let mut binary_bytes = Vec::with_capacity(total as usize);
+    let mut shown = 0;
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .context("could not read the nanoctl release binary")?;
+        .context("the download stopped before it was complete")?
+    {
+        binary_bytes.extend_from_slice(&chunk);
+        let percent = (binary_bytes.len() as u64 * 100)
+            .checked_div(total)
+            .map_or(0, |percent| percent.min(100) as u8);
+        if percent > shown {
+            shown = percent;
+            update_progress::write(&Step::Downloading { percent });
+        }
+    }
+    update_progress::write(&Step::Checking);
     let checksum_text = client
         .get(format!("{base_url}/{asset}.sha256"))
         .send()
@@ -648,7 +687,7 @@ fn write_installer(tag: &str) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-async fn run_installer(script: &Path, tag: &str, repository: &str) -> Result<()> {
+async fn run_installer(script: &Path, tag: &str, repository: &str, from_app: bool) -> Result<()> {
     let mut command = installer_command(script);
     command
         .env("NANOCTL_VERSION", tag)
@@ -667,15 +706,81 @@ async fn run_installer(script: &Path, tag: &str, repository: &str) -> Result<()>
     {
         command.env("NANOCTL_APP_DIR", folder);
     }
-    let status = command
-        .status()
-        .await
-        .context("could not start the nanoctl release installer")?;
+    let status = if from_app {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not start the nanoctl release installer")?;
+        if let Some(output) = child.stderr.take() {
+            follow_installer(output).await?;
+        }
+        child.wait().await?
+    } else {
+        command
+            .status()
+            .await
+            .context("could not start the nanoctl release installer")?
+    };
     if !status.success() {
         bail!("nanoctl release installer failed with {status}");
     }
     println!("nanoctl update completed.");
     Ok(())
+}
+
+#[cfg(unix)]
+async fn follow_installer(mut output: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let (mut buffer, mut line, mut last) = ([0; 1024], Vec::new(), None);
+    loop {
+        let read = output.read(&mut buffer).await?;
+        for &byte in &buffer[..read] {
+            // curl redraws its progress line with a carriage return.
+            if !matches!(byte, b'\r' | b'\n') {
+                line.push(byte);
+                continue;
+            }
+            let step = installer_step(&String::from_utf8_lossy(&line));
+            line.clear();
+            if step.is_some() && step != last {
+                if let Some(step) = &step {
+                    update_progress::write(step);
+                }
+                last = step;
+            }
+        }
+        if read == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Read one line that `install.sh` or its download wrote to stderr.
+#[cfg(unix)]
+fn installer_step(line: &str) -> Option<Step> {
+    if let Some(message) = line.strip_prefix("nanoctl installer: ") {
+        return match message {
+            "checking" => Some(Step::Checking),
+            "installing" => Some(Step::Installing),
+            "starting" => Some(Step::Starting),
+            // The reason came first. This only says what happened after it.
+            _ if message.starts_with("roll") => None,
+            error => Some(Step::Failed {
+                error: error.into(),
+            }),
+        };
+    }
+    if let Some(error) = line.strip_prefix("curl: ") {
+        return Some(Step::Failed {
+            error: format!("The download failed: {error}"),
+        });
+    }
+    // Total %, total size, received %, received size, ... as curl prints them.
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let percent = fields.first()?.parse().ok().filter(|p| *p <= 100)?;
+    (fields.len() >= 11).then_some(Step::Downloading { percent })
 }
 
 #[cfg(unix)]
@@ -770,6 +875,7 @@ fn render_windows_background_update_wrapper(
     binary: &Path,
     wrapper: &Path,
     log_file: &Path,
+    progress_file: &Path,
     marker_file: &Path,
     task_name: &str,
     tag: &str,
@@ -779,11 +885,17 @@ fn render_windows_background_update_wrapper(
         r#"$exitCode = 1
 $env:NANOCTL_UPDATE = '1'
 try {{
-  & {binary} install --yes *>&1 | Add-Content -LiteralPath {log_file} -Encoding utf8
+  # A log of its own. The pipeline keeps the file open until the new host has started,
+  # so the host must not need it.
+  & {binary} install --yes *>&1 | Out-File -LiteralPath {log_file} -Encoding utf8 -Width 500
   if ($LASTEXITCODE -ne 0) {{ throw "nanoctl install failed with exit code $LASTEXITCODE" }}
   $exitCode = 0
 }} catch {{
-  $_ | Add-Content -LiteralPath {log_file} -Encoding utf8
+  $_ | Out-File -LiteralPath {log_file} -Encoding utf8 -Width 500 -Append
+  # The installer says why it failed. This is for one that could not even do that.
+  if ((Get-Content -LiteralPath {progress_file} -Raw -ErrorAction SilentlyContinue) -notmatch '"failed"') {{
+    Set-Content -LiteralPath {progress_file} -Encoding ascii -ErrorAction SilentlyContinue -Value '{{"step":"failed","error":"The installer stopped unexpectedly."}}'
+  }}
 }} finally {{
   if ($exitCode -eq 0) {{
     Remove-Item -LiteralPath {marker_file} -Force -ErrorAction SilentlyContinue
@@ -801,6 +913,7 @@ exit $exitCode
         wrapper = powershell_literal(wrapper),
         directory = powershell_literal(directory),
         log_file = powershell_literal(log_file),
+        progress_file = powershell_literal(progress_file),
         marker_file = powershell_literal(marker_file),
         task_name = powershell_string_literal(task_name),
         tag = powershell_string_literal(tag),
@@ -833,11 +946,7 @@ Start-ScheduledTask -TaskName {task_name} -ErrorAction Stop
 }
 
 #[cfg(windows)]
-fn spawn_windows_background_installer(
-    binary: &Path,
-    tag: &str,
-    log_file: Option<PathBuf>,
-) -> Result<()> {
+fn spawn_windows_background_installer(binary: &Path, tag: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -846,15 +955,13 @@ fn spawn_windows_background_installer(
         .parent()
         .context("downloaded binary has no parent directory")?;
     let wrapper = directory.join("update-nanoctl-background.ps1");
-    let log_file = match log_file {
-        Some(path) => path,
-        None => crate::windows_install::data_root()?.join("agent.log"),
-    };
+    let data_root = crate::windows_install::data_root()?;
     let task_name = format!("nanoctl Update {}", uuid::Uuid::new_v4().simple());
     let content = render_windows_background_update_wrapper(
         binary,
         &wrapper,
-        &log_file,
+        &data_root.join("update.log"),
+        &data_root.join("update.json"),
         &background_update_marker_path()?,
         &task_name,
         tag,
@@ -1078,12 +1185,14 @@ mod tests {
     fn windows_background_wrapper_uses_hidden_one_off_task_and_logs() {
         let binary = Path::new("/tmp/nanoctl-update/nanoctl.exe");
         let wrapper = Path::new("/tmp/nanoctl-update/update-nanoctl-background.ps1");
-        let log = Path::new("/tmp/nanoctl/agent.log");
+        let log = Path::new("/tmp/nanoctl/update.log");
+        let progress = Path::new("/tmp/nanoctl/update.json");
         let marker = Path::new("/tmp/nanoctl/background-update-attempt");
         let rendered = render_windows_background_update_wrapper(
             binary,
             wrapper,
             log,
+            progress,
             marker,
             "nanoctl Update test",
             "v3.0.0-alpha.44",
@@ -1096,7 +1205,7 @@ mod tests {
             rendered.contains("Remove-Item -LiteralPath '/tmp/nanoctl/background-update-attempt'")
         );
         assert!(rendered.contains("& '/tmp/nanoctl-update/nanoctl.exe' install --yes"));
-        assert!(rendered.contains("Add-Content -LiteralPath"));
+        assert!(rendered.contains("Out-File -LiteralPath '/tmp/nanoctl/update.log'"));
         assert!(rendered.contains("$env:NANOCTL_UPDATE = '1'"));
         assert!(rendered.contains("Unregister-ScheduledTask"));
         let registration = render_windows_background_update_registration(
@@ -1117,12 +1226,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let binary = directory.path().join("nanoctl.exe");
         let wrapper = directory.path().join("update-nanoctl-background.ps1");
-        let log = directory.path().join("agent.log");
+        let log = directory.path().join("update.log");
+        let progress = directory.path().join("update.json");
         let marker = directory.path().join("background-update-attempt");
         let rendered = render_windows_background_update_wrapper(
             &binary,
             &wrapper,
             &log,
+            &progress,
             &marker,
             "nanoctl Update test",
             "v3.0.0-alpha.44",
@@ -1150,6 +1261,37 @@ mod tests {
         assert!(content.contains("& '/tmp/nano''ctl-update/nanoctl.exe' install --yes"));
         assert!(content.contains("Remove-Item -LiteralPath '/tmp/nano''ctl-update'"));
         assert!(content.contains("exit $exitCode"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_output_becomes_progress() {
+        assert_eq!(
+            installer_step(
+                " 65 78.8M   65 51.2M    0     0  11.3M      0  0:00:06  0:00:04  0:00:02 11.3M"
+            ),
+            Some(Step::Downloading { percent: 65 })
+        );
+        assert_eq!(
+            installer_step(
+                "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current"
+            ),
+            None
+        );
+        assert_eq!(
+            installer_step("nanoctl installer: starting"),
+            Some(Step::Starting)
+        );
+        assert_eq!(
+            installer_step("nanoctl installer: release checksum did not match"),
+            Some(Step::Failed {
+                error: "release checksum did not match".into()
+            })
+        );
+        assert_eq!(
+            installer_step("nanoctl installer: rolled back the failed installation"),
+            None
+        );
     }
 
     #[test]

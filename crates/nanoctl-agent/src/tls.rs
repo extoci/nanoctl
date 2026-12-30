@@ -297,6 +297,17 @@ pub fn previously_certified(dns: &str) -> bool {
     directory().is_ok_and(|root| public_leaf(&root, dns).is_ok())
 }
 
+/// Setup ends with a certificate, so one means that this computer was set up before.
+pub fn certified_before() -> bool {
+    directory()
+        .and_then(|root| Ok(fs::read_dir(root)?))
+        .is_ok_and(|files| {
+            files
+                .flatten()
+                .any(|file| file.path().extension().is_some_and(|ext| ext == "crt"))
+        })
+}
+
 fn load(cert: &Path, key: &Path, dns: &str) -> Result<(Arc<ServerConfig>, i64)> {
     private(cert, false)?;
     private(key, false)?;

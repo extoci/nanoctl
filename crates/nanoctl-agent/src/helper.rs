@@ -150,6 +150,7 @@ fn hosting() -> Result<Hosting> {
         running,
         // Asking Windows takes a second, and the answer only matters while sharing is on.
         at_sign_in: running && crate::service_manager::starts_at_sign_in()?,
+        set_up: running || crate::tls::certified_before(),
     })
 }
 

@@ -9,6 +9,11 @@ fail() {
   exit 1
 }
 
+# The app shows these while it updates.
+step() {
+  [ "${NANOCTL_UPDATE:-}" != 1 ] || printf 'nanoctl installer: %s\n' "$1" >&2
+}
+
 [ "$(id -u)" -ne 0 ] || fail "run this as the desktop user, not root"
 command -v uname >/dev/null 2>&1 || fail "uname is required"
 
@@ -82,6 +87,7 @@ else
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset" -o "$temporary/nanoctl"
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset.sha256" -o "$temporary/nanoctl.sha256"
 
+  step checking
   expected="$(awk '{print $1}' "$temporary/nanoctl.sha256")"
   case "$expected" in
     *[!0-9a-fA-F]*|'') fail "release checksum is invalid" ;;
@@ -153,6 +159,7 @@ fi
 trap 'exit 1' HUP INT TERM
 [ "$interrupted" -eq 0 ] || exit 1
 
+step installing
 "$candidate" config >/dev/null || fail "candidate configuration is invalid"
 (umask 077; mkdir -p "${config_path%/*}")
 
@@ -351,6 +358,7 @@ if [ "$leave_stopped" -eq 1 ]; then
   printf '\nnanoctl is installed. This computer is not shared.\n'
   exit 0
 fi
+step starting
 mv -f "$staging/service" "$service_path"
 if [ "$platform" = linux ]; then
   systemctl --user daemon-reload

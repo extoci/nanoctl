@@ -19,6 +19,9 @@ mod setup_protocol;
 mod store;
 mod stream;
 mod update;
+#[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
+#[allow(dead_code)]
+mod update_progress;
 mod viewer;
 
 // Connecting, decoding, sound and input. Linux builds the interface only, for headless checks.
@@ -289,6 +292,23 @@ fn main() {
             ("settings", |s| {
                 sample(s, &[("gaming-rig", "windows", true)]);
                 s.settings.sample(false);
+            }),
+            ("updating", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample(false);
+                s.update.sample(update_progress::Step::Downloading { percent: 65 });
+            }),
+            ("update-failed", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample(false);
+                s.update.sample(update_progress::Step::Failed {
+                    error: "the nanoctl agent did not become ready within 90s.".into(),
+                });
+            }),
+            ("sharing-off", |s| {
+                sample(s, &[("gaming-rig", "windows", true)]);
+                s.settings.sample(false);
+                (s.home.shared, s.home.set_up) = (false, true);
             }),
             ("advanced", |s| {
                 sample(s, &[("gaming-rig", "windows", true)]);

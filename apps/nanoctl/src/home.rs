@@ -49,6 +49,9 @@ struct Saved {
     shared: bool,
     #[serde(default)]
     startup_off: bool,
+    /// It has been shared before, so sharing again skips setup.
+    #[serde(default)]
+    set_up: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -96,6 +99,8 @@ pub struct Home {
     sharing: Option<Job<bool>>,
     /// Whether this computer is set up to be reached.
     pub shared: bool,
+    /// Whether sharing can be turned on without going through setup again.
+    pub set_up: bool,
     pub address: TextEdit,
     pub error: Option<String>,
     pub entered: f32,
@@ -223,21 +228,24 @@ impl Home {
             .unwrap_or_default();
         f.identity = self.saved.account.clone();
         (self.shared, f.startup_off) = (self.saved.shared, self.saved.startup_off);
+        self.set_up = self.saved.set_up || self.shared;
         if f.identity.is_none() {
             // The app is new here, but the host may have been running for months.
             let hosting = helper::hosting();
             self.shared = hosting.as_ref().is_some_and(|h| h.running);
+            self.set_up = hosting.as_ref().is_some_and(|h| h.set_up);
             f.startup_off = hosting.is_some_and(|h| h.running && !h.at_sign_in);
         } else {
             self.hosting = Some(Job::run(helper::hosting));
         }
-        f.identity.is_some() || self.shared
+        f.identity.is_some() || self.set_up
     }
 
     /// Setup has just switched sharing on.
     pub fn shared_now(&mut self, startup_off: bool) {
-        self.shared = true;
+        (self.shared, self.set_up) = (true, true);
         (self.saved.shared, self.saved.startup_off) = (true, startup_off);
+        self.saved.set_up = true;
         self.save();
     }
 
@@ -432,10 +440,14 @@ impl Home {
             changed = true;
             if let Some(now) = reply {
                 self.shared = now.running;
+                self.set_up |= now.set_up || now.running;
                 if now.running {
                     f.startup_off = !now.at_sign_in;
                 }
-                if (self.saved.shared, self.saved.startup_off) != (self.shared, f.startup_off) {
+                if (self.saved.shared, self.saved.startup_off, self.saved.set_up)
+                    != (self.shared, f.startup_off, self.set_up)
+                {
+                    self.saved.set_up = self.set_up;
                     (self.saved.shared, self.saved.startup_off) = (self.shared, f.startup_off);
                     self.save();
                 }
@@ -957,7 +969,8 @@ fn pressable(base: El, entry: &Entry, lifts: bool) -> El {
 }
 
 /// A compact button that is as wide as its label.
-pub fn small(label: &'static str, primary: bool) -> El {
+pub fn small(label: impl Into<String>, primary: bool) -> El {
+    let label = label.into();
     el().h(34.)
         .px(16.)
         .center()
@@ -974,7 +987,7 @@ pub fn small(label: &'static str, primary: bool) -> El {
         })
         .press_scale(0.975)
         .role("button")
-        .label(label)
+        .label(label.clone())
         .focusable(true)
         .focus_ring(2., 2., Color::srgb(0x8fcaff))
         .child(
@@ -1041,7 +1054,11 @@ fn field(w: f32, s: &State) -> El {
 /// Only there when there is something to install.
 fn update_pill(s: &State) -> Option<El> {
     if s.update.busy() {
-        return Some(small("Updating…", false).key("updating").disabled(true));
+        return Some(
+            small(s.update.label(), false)
+                .key("updating")
+                .disabled(true),
+        );
     }
     s.update.ready.as_ref().map(|version| {
         small("Update", true)

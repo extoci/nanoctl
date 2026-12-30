@@ -395,6 +395,20 @@ async fn format_report(
             let _ = writeln!(out, "This OS has no local data directory for logs.");
         }
     }
+
+    let _ = writeln!(out, "\n## Last update\n");
+    match crate::update_progress::read() {
+        Some(step) => {
+            let _ = writeln!(out, "{step:?}");
+        }
+        None => {
+            let _ = writeln!(out, "None recorded.");
+        }
+    }
+    let installer_log = crate::update_progress::path().map(|path| path.with_extension("log"));
+    if let Some(text) = installer_log.and_then(|path| tail(&path, 60)) {
+        let _ = writeln!(out, "```text\n{}\n```", text.trim_start_matches('\u{feff}'));
+    }
     out
 }
 
@@ -495,6 +509,7 @@ garbage";
             "## Configuration",
             "Path: `/tmp/c.toml`",
             "## Recent agent log",
+            "## Last update",
         ] {
             assert!(report.contains(section), "missing {section}:\n{report}");
         }

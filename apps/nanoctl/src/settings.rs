@@ -496,6 +496,27 @@ fn main_body(wide: f32, s: &State) -> El {
                 84.,
             ));
         }
+    } else if s.home.set_up {
+        let changing = s.home.changing();
+        let about = match (&s.home.error, changing) {
+            (_, true) => "Starting nanoctl.",
+            (Some(error), _) => error,
+            _ => "Sharing is off.",
+        };
+        this.push(entry(
+            "set-share",
+            wide,
+            "Reach this computer from others",
+            about,
+            home::small(if changing { "Turning on…" } else { "Turn on" }, true)
+                .key("share")
+                .disabled(changing)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.home.share(Some(!s.flow.startup_off));
+                    tx.wake_after(Duration::ZERO);
+                }),
+            110.,
+        ));
     } else {
         this.push(entry(
             "set-share",
@@ -705,7 +726,7 @@ fn main_body(wide: f32, s: &State) -> El {
     page = page.child(group(wide, "Logs", logs));
 
     let mut over = Vec::new();
-    if s.home.shared {
+    if s.home.shared || s.home.set_up {
         over.push(entry(
             "set-again",
             wide,
@@ -749,16 +770,16 @@ fn main_body(wide: f32, s: &State) -> El {
 fn version(wide: f32, s: &State) -> El {
     let u = &s.update;
     let about = match &u.ready {
-        _ if u.busy() => "Installing. nanoctl reopens when it’s done.".into(),
-        _ if u.failed => "The update didn’t finish. Try it again.".into(),
+        _ if u.busy() => u.about(s.viewer.is_some()).into(),
+        _ if u.failed.is_some() => {
+            format!("Update failed: {}", u.failed.as_deref().unwrap_or_default())
+        }
         Some(version) => format!("Version {version} is ready."),
         None if u.checking() => "Looking for updates…".into(),
         None => "Checks for updates by itself.".to_owned(),
     };
     let button = if u.busy() {
-        home::small("Updating…", false)
-            .key("updating")
-            .disabled(true)
+        home::small(u.label(), false).key("updating").disabled(true)
     } else if u.ready.is_some() {
         home::small("Update", true)
             .key("update")
@@ -772,7 +793,7 @@ fn version(wide: f32, s: &State) -> El {
             })
     };
     let title = format!("Version {}", env!("CARGO_PKG_VERSION"));
-    entry("set-version", wide, &title, &about, button, 110.)
+    entry("set-version", wide, &title, &about, button, 150.)
 }
 
 fn start_setup(s: &mut State, _: &mut Tx) {
