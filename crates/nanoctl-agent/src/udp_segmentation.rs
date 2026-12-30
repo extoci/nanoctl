@@ -6,6 +6,9 @@ use windows_sys::Win32::Networking::WinSock::{
     CMSGHDR, IPPROTO_UDP, UDP_SEND_MSG_SIZE, WSABUF, WSAMSG, WSASendMsg, getsockopt,
 };
 
+/// Most of the saving is there by 16 packets, and one group stays under 20 KB.
+const MAX_GROUP: u16 = 16;
+
 pub(super) fn supported(socket: &UdpSocket) -> bool {
     let mut value = 0u32;
     let mut len = size_of::<u32>() as i32;
@@ -92,27 +95,25 @@ impl UdpVideoSink {
         peer: SocketAddr,
         packet: &mut PooledUdpPacket<'_>,
     ) -> std::io::Result<u16> {
-        // Leave the timestamped first packet and variable tail to the regular path.
-        const COUNT: u16 = 4;
-        if first == 0 || frame.parts() - first <= COUNT || frame.chunk != UDP_VIDEO_CHUNK {
+        // The timestamped first packet and the shorter tail take the regular path.
+        if first == 0 || frame.chunk != UDP_VIDEO_CHUNK {
+            return Ok(0);
+        }
+        let stride = UDP_HEADER_LEN + frame.header_len_for_part(first) + frame.chunk;
+        // Never wait to form a group. Take what the pacer would release right now.
+        let count = self.pacing.lock().unwrap().take_ready(
+            stride,
+            (frame.parts() - first - 1).min(MAX_GROUP),
+            Instant::now(),
+        );
+        if count == 0 {
             return Ok(0);
         }
         let bytes = packet.bytes.as_mut().unwrap();
-        let stride = UDP_HEADER_LEN + frame.header_len_for_part(first) + frame.chunk;
-        let total = stride * usize::from(COUNT);
-        // Never wait to form a group. Charge once, including on fallback.
-        if !self
-            .pacing
-            .lock()
-            .unwrap()
-            .delay_for(total, Instant::now())
-            .is_zero()
-        {
-            return Ok(0);
-        }
+        let total = stride * usize::from(count);
         frame.write_datagram(first, self.token, bytes);
         bytes.reserve(total - stride);
-        for part in first + 1..first + COUNT {
+        for part in first + 1..first + count {
             bytes.extend_from_within(..UDP_HEADER_LEN);
             frame.append_part_into(part, frame.part_payload(part), bytes);
         }
@@ -120,7 +121,6 @@ impl UdpVideoSink {
             if error.kind() == std::io::ErrorKind::WriteZero {
                 return Err(error);
             }
-            self.segment_video.store(false, Ordering::Relaxed);
             for (part, packet) in (first..).zip(bytes.chunks_exact(stride)) {
                 send_datagram_fast(&self.socket, packet, peer).await?;
                 self.repair.lock().unwrap().remember_part(
@@ -131,7 +131,12 @@ impl UdpVideoSink {
                     Instant::now(),
                 );
             }
-            return Ok(COUNT);
+            // The same packets went out one at a time, so Windows refused the
+            // grouping itself. A full socket buffer is only temporary.
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                self.segment_video.store(false, Ordering::Relaxed);
+            }
+            return Ok(count);
         }
         let now = Instant::now();
         let mut cache = self.repair.lock().unwrap();
@@ -144,7 +149,7 @@ impl UdpVideoSink {
                 now,
             );
         }
-        Ok(COUNT)
+        Ok(count)
     }
 }
 

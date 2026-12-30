@@ -465,9 +465,24 @@ impl UdpPacer {
 
     /// Charges bytes only when the caller can send them. A caller that sleeps
     /// must check again with the actual wake time before sending.
-    #[cfg(any(test, all(windows, feature = "media")))]
+    #[cfg(test)]
     fn delay_for(&mut self, bytes: usize, now: Instant) -> Duration {
         self.delay_with_floor(bytes, now, Self::MIN_SLEEP, None)
+    }
+
+    /// Charges as many whole packets as the budget covers right now, up to `max`.
+    /// Returns 0 without charging when fewer than two fit.
+    #[cfg(all(windows, feature = "media"))]
+    fn take_ready(&mut self, stride: usize, max: u16, now: Instant) -> u16 {
+        self.refill(now);
+        let count = ((self.tokens / stride as f64) as u16).min(max);
+        if count < 2 {
+            return 0;
+        }
+        let bytes = (stride * usize::from(count)) as f64;
+        self.tokens -= bytes;
+        self.startup_credit = (self.startup_credit - bytes).max(0.0);
+        count
     }
 
     fn delay_with_floor(
@@ -2147,10 +2162,7 @@ impl UdpVideoSink {
         };
         Self {
             #[cfg(all(windows, feature = "media"))]
-            segment_video: AtomicBool::new(
-                crate::labs::active().contains(crate::labs::UDP_SEGMENTATION)
-                    && segmentation::supported(&socket),
-            ),
+            segment_video: AtomicBool::new(segmentation::supported(&socket)),
             socket,
             peer_addr,
             token,
