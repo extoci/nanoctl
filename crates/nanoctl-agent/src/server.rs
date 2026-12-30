@@ -1118,6 +1118,7 @@ async fn session(
 ) {
     let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
+    let timeline = crate::timeline::Session::start(&id);
     let mut recorder_session = crate::flight_recorder::set_session_id(&id);
     crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
 
@@ -1400,6 +1401,10 @@ async fn session(
                 }
             }
             _ = tick.tick() => {
+                #[cfg(feature = "media")]
+                if let Some(pipeline) = &media {
+                    pipeline.stats.sample_timeline(&timeline);
+                }
                 if recorder_session.is_none() {
                     recorder_session = crate::flight_recorder::set_session_id(&id);
                 }
@@ -1729,6 +1734,9 @@ async fn session(
         let _ = send(&mut ws, end_message(&reason)).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
     }
+    // The local debug CLI runs in another process. Keep the final window
+    // in the existing rotating log without writing to disk on each tick.
+    crate::diagnostics::save_session_samples(&timeline);
     crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
     tracing::info!(target: "nanoctl::status", %reason, "Viewer disconnected");
 }

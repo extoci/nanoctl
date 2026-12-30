@@ -667,7 +667,7 @@ fn main_body(wide: f32, s: &State) -> El {
     if s.home.shared {
         let about = match &t.log {
             LogState::Off => {
-                "For finding out why a connection to this computer stutters. Never what you type, see or hear."
+                "Detailed session recording. Includes names, logins and IPs. Share privately."
             }
             LogState::On => "Recording. Turn it off to save the file.",
             LogState::Saving => "Saving…",
@@ -712,7 +712,7 @@ fn main_body(wide: f32, s: &State) -> El {
         "set-report",
         wide,
         "Debug report",
-        "Versions, settings and recent events.",
+        "Recent activity and performance. May include names and IPs.",
         home::small(label, false)
             .key("copy-report")
             .on_press(|s: &mut State, tx: &mut Tx| {

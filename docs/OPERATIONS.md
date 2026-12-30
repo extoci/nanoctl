@@ -324,6 +324,33 @@ The agent always keeps a rotating info-level diagnostic log at
 `RUST_LOG` overrides its level. Native clients can also copy or export session
 diagnostics when connected with control permission.
 
+### Basic session history
+
+Use **Copy debug report** during a session. The desktop app and iOS include
+their own recent samples and request the host report. If the host is unreachable,
+you still get the local side. Reports can include names, IPs, logins and paths.
+Share them privately. The host writes the final window to its existing rotating
+diagnostic log at disconnect so a later `nanoctl debug` can see it.
+
+Look for `host.video` and `viewer.video` rows. Each endpoint keeps 60 samples
+in memory, normally about one minute. Match the numeric session prefix across
+devices. Compare consecutive counters on each device using its own elapsed time.
+A new pipeline can reset counters. Wall clocks can disagree.
+
+- Rising skipped-unchanged counts can explain a quiet desktop.
+- If capture advances and encoded frames stop, check attempts and backpressure.
+- If bytes sent advance while viewer feed stops, inspect loss and keyframe requests.
+- If feed advances while decode stops, inspect decoder events. On desktop,
+  `drawn_in_window` counts newly presented frames since the previous sample.
+
+For a new Lab or optimization, add numeric evidence to the existing stats tick
+in `PipelineStats::sample_timeline`, the desktop `Event::Stats` handler or iOS
+`collectStats`. Use cumulative counters for work, retries and drops. Include
+units in timing names. Keep field names static. Never include user data, raw
+errors, media or input values. The same sample goes into detailed recordings.
+Use the existing flight recorder for individual frames or decisions. Keep
+serialization, file writes and blocking calls off the frame path.
+
 ### Record everything
 
 `nanoctl run --dangerously-log-everything` records every step of a stream, from
@@ -337,9 +364,9 @@ The iPhone app can also start it: open Debug logs and turn on **Log everything**
 while connected. Turning it off saves the file on the host.
 
 So can the Mac and Windows app: open the controls beside the picture, then **Logs**.
-Its events carry the iPhone's role, with the real platform beside it.
+Older recording formats use the iPhone role for all viewers. Check `platform` for the actual OS.
 
-A connected iPhone or Windows viewer records too. It sends its events after
+A connected iPhone, Mac or Windows viewer records too. It sends its events after
 recording stops, and the host puts both sides on one clock. If the command itself started the agent,
 Ctrl+C also stops the agent. The file then has only host events.
 

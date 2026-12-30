@@ -143,6 +143,15 @@ where
     )
 }
 
+pub fn save_session_samples(session: &crate::timeline::Session) {
+    if let Some(log) = LOG.get().and_then(Option::as_ref) {
+        let samples = session.report();
+        if !samples.is_empty() {
+            let _ = log.write(format!("{} INFO session ended\n{samples}", now()).as_bytes());
+        }
+    }
+}
+
 /// Appends a raw line (panics, fatal command errors) once the diagnostics log is open.
 pub fn append(message: std::fmt::Arguments<'_>) {
     if let Some(log) = LOG.get().and_then(Option::as_ref) {
@@ -334,6 +343,7 @@ async fn format_report(
         serde_json::to_string_pretty(&capabilities).unwrap_or_default()
     );
 
+    out.push_str(&crate::timeline::report());
     let dumps = crate::recording::dumps();
     if !dumps.is_empty() {
         let _ = writeln!(out, "\n## Full recordings, newest first\n");

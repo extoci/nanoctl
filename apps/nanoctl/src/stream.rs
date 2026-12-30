@@ -601,6 +601,7 @@ async fn run(
     let mut next_probe = None;
     let mut last_route = None;
     let mut records = false;
+    let mut timeline = None;
     let mut host_notes = serde_json::Value::Null;
     while let Ok(event) = incoming.recv().await {
         let AppEvent::Session { event, .. } = event else {
@@ -651,6 +652,7 @@ async fn run(
                     out.send(Update::Showing);
                 }
             }
+            Event::Timeline(session) => timeline = Some(session),
             Event::Host(host) => {
                 next_probe = host.capabilities.route.then(Instant::now);
                 last_route = None;
@@ -736,7 +738,10 @@ async fn run(
                     Some(Route::Relay) => " · Relay",
                     None => "",
                 };
-                let (here, first_ms, gap_us) = here.draws.lock().unwrap().sample();
+                let (drawn, (here, first_ms, gap_us)) = {
+                    let mut draws = here.draws.lock().unwrap();
+                    (draws.count, draws.sample())
+                };
                 if let Some(first) = first_ms {
                     let mut line = format!("First draw {first} ms");
                     if let Some(gap) = gap_us {
@@ -745,8 +750,28 @@ async fn run(
                     out.send(Update::Timing(line));
                 }
                 let dimensions = size.load(Ordering::Relaxed);
+                let sample = timeline.as_ref().map(|session| {
+                    session.sample(
+                        "viewer.video",
+                        &[
+                            ("fed", Some(stats.fed as u64)),
+                            ("decoded", Some(id)),
+                            ("drawn_in_window", Some(drawn)),
+                            ("frame_gap_p95_us", gap_us),
+                            ("keyframe_requests", Some(stats.keyframe_requests as u64)),
+                            ("kbps", Some(u64::from(stats.bitrate_kbps))),
+                            ("rtt_ms", stats.rtt_ms),
+                            (
+                                "loss_ppm",
+                                Some((stats.packet_loss_percent * 10_000.) as u64),
+                            ),
+                            ("width", Some(dimensions >> 32)),
+                            ("height", Some(dimensions & 0xffff_ffff)),
+                        ],
+                    )
+                });
                 recorder::note("stream.stats", || {
-                    json!({"width": dimensions >> 32, "height": dimensions as u32,
+                    json!({"sample": sample, "width": dimensions >> 32, "height": dimensions as u32,
                         "route": route, "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here, "first_draw_ms": first_ms, "frame_gap_p95_us": gap_us,
                         "loss_percent": stats.packet_loss_percent, "codec": stats.codec})
                 });

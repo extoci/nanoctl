@@ -1826,7 +1826,7 @@ fn logs(v: &Viewer) -> El {
             },
         ));
         let copy = match v.log.0 {
-            Log::Off => "Records both computers. Never what you type, see or hear.".into(),
+            Log::Off => "Includes device names, logins and IPs. Share privately.".into(),
             Log::Starting => "Starting…".into(),
             Log::On => "Recording both computers. Turn it off to save.".into(),
             Log::Saving => "Saving…".into(),

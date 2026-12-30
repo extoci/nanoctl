@@ -64,6 +64,8 @@ fn encode_websocket_control(payload: Vec<u8>, binary_capability: Option<bool>) -
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamStats {
+    pub fed: usize,
+    pub keyframe_requests: usize,
     pub fps: usize,
     pub bitrate_kbps: u32,
     pub rtt_ms: Option<u64>,
@@ -77,6 +79,7 @@ pub enum Event {
     Cursor(Option<[f32; 2]>, Option<crate::protocol::CursorImage>),
     ActiveCodec(&'static str),
     EncoderNotice(Option<&'static str>),
+    Timeline(crate::timeline::Session),
     Host(Box<HostInfo>),
     Frame {
         generation: u64,
@@ -1520,10 +1523,15 @@ async fn connect_once_with_direct_udp(
     let first: ServerMessage = serde_json::from_str(&first).context("Invalid host hello")?;
     let (host, immediate_ready, resumed) = match first {
         ServerMessage::Hello {
-            sessionId: _,
+            sessionId: session_id,
             host,
             udp,
         } => {
+            let _ = events
+                .send(Event::Timeline(crate::timeline::Session::start(
+                    &session_id,
+                )))
+                .await;
             resume.token = None;
             resume.gamepad_sequence.store(0, Ordering::Relaxed);
             resume.critical_input_sequence.store(0, Ordering::Relaxed);
@@ -2446,6 +2454,8 @@ async fn connect_once_with_direct_udp(
                 let bitrate_kbps = ((udp_bytes_since_stats as f64 * 8.0) / elapsed / 1000.0).round() as u32;
                 udp_bytes_since_stats = 0;
                 let stats = StreamStats {
+                    fed: video.fed,
+                    keyframe_requests: video.kf_requests,
                     fps,
                     bitrate_kbps,
                     rtt_ms: rtt.current_ms(now),

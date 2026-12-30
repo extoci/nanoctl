@@ -167,6 +167,7 @@ pub fn report(stream: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
+    out.push_str(&crate::timeline::report());
     out
 }
 
