@@ -133,7 +133,9 @@ final class VideoView: UIView {
         activeLayer.pixelFormat = .bgra8Unorm
         activeLayer.colorspace = color
         activeLayer.framebufferOnly = false
-        activeLayer.maximumDrawableCount = 2
+        // With two, the next draw waits for the screen to give one back, which
+        // holds a 120 Hz iPhone to 60 frames a second.
+        activeLayer.maximumDrawableCount = 3
         backgroundColor = .black
         inBackground = UIApplication.shared.applicationState == .background
         syncCanRender()
