@@ -14,17 +14,23 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Half of what a host accepts.
 const LIMIT: usize = 512 * 1024 * 1024;
 
-struct Recording {
+// Even a stalled disk cannot queue more than 16 MiB of event text.
+const QUEUE: usize = 1024;
+const MAX_LINE: usize = 16 * 1024;
+
+pub struct Recording {
     id: u64,
     path: PathBuf,
-    lines: mpsc::Sender<String>,
-    writer: std::thread::JoinHandle<()>,
+    lines: mpsc::SyncSender<String>,
+    writer: std::thread::JoinHandle<std::io::Result<(BufWriter<File>, bool)>>,
+    dropped: u64,
+    started: Instant,
     sequence: u64,
 }
 
@@ -48,7 +54,8 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-pub fn active() -> Option<u64> {
+#[cfg(test)]
+fn active() -> Option<u64> {
     lock(&CURRENT).as_ref().map(|r| r.id)
 }
 
@@ -78,20 +85,24 @@ pub fn begin(id: u64) -> std::io::Result<()> {
             let _ = std::fs::remove_file(old.path());
         }
     }
-    let path = dir.join(format!("viewer-{id}.jsonl"));
-    let mut file = BufWriter::with_capacity(256 * 1024, File::create(&path)?);
-    let (lines, incoming) = mpsc::channel::<String>();
-    // The disk gets its own thread, so a slow write never holds up a picture.
+    let path = dir.join(format!("viewer-{id}-{}.jsonl", epoch_ms()));
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = BufWriter::with_capacity(256 * 1024, options.open(&path)?);
+    let (lines, incoming) = mpsc::sync_channel::<String>(QUEUE);
     let writer = std::thread::spawn(move || {
         let mut size = 0;
         for line in incoming {
             size += line.len() + 1;
-            if size > LIMIT || writeln!(file, "{line}").is_err() {
-                ON.store(false, Ordering::Relaxed);
-                break;
+            // Leave room for the receipt, even when the file fills up.
+            if size > LIMIT - MAX_LINE {
+                return Ok((file, true));
             }
+            writeln!(file, "{line}")?;
         }
-        let _ = file.flush();
+        Ok((file, false))
     });
     *current = Some(Recording {
         id,
@@ -99,18 +110,38 @@ pub fn begin(id: u64) -> std::io::Result<()> {
         lines,
         writer,
         sequence: 0,
+        dropped: 0,
+        started: Instant::now(),
     });
     ON.store(true, Ordering::Relaxed);
     Ok(())
 }
 
-/// Stop noting and return the finished file.
-pub fn end() -> Option<(u64, PathBuf)> {
+/// Detach synchronously. A delayed upload must never take the next session's file.
+pub fn take() -> Option<Recording> {
+    let mut current = lock(&CURRENT);
     ON.store(false, Ordering::Relaxed);
-    let recording = lock(&CURRENT).take()?;
-    drop(recording.lines);
-    let _ = recording.writer.join();
-    Some((recording.id, recording.path))
+    current.take()
+}
+
+impl Recording {
+    /// Drain off the UI thread. A disk error must not look like a successful save.
+    pub fn finish(self) -> Option<(u64, PathBuf)> {
+        drop(self.lines);
+        let (mut file, truncated) = self.writer.join().ok()?.ok()?;
+        let receipt = json!({
+            "role": "ios", "platform": std::env::consts::OS, "event": "viewer.recording_end",
+            "epoch_ms": epoch_ms(), "mono_us": self.started.elapsed().as_micros() as u64,
+            "dropped_count": self.dropped, "size_limit": truncated
+        });
+        writeln!(file, "{receipt}").ok()?;
+        file.flush().ok()?;
+        Some((self.id, self.path))
+    }
+}
+
+fn enqueue(lines: &mpsc::SyncSender<String>, line: String) -> bool {
+    line.len() <= MAX_LINE && lines.try_send(line).is_ok()
 }
 
 /// Note one event. `fields` is only built while recording.
@@ -123,18 +154,28 @@ pub fn note(event: &str, fields: impl FnOnce() -> Value) {
     let Some(recording) = current.as_mut() else {
         return;
     };
+    if recording.writer.is_finished() {
+        ON.store(false, Ordering::Relaxed);
+        return;
+    }
     recording.sequence += 1;
-    let mut line = Map::new();
+    let mut line = match fields {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
     // Released hosts accept only the phone's role from a viewer. `platform` says what this is.
     line.insert("role".into(), "ios".into());
     line.insert("platform".into(), std::env::consts::OS.into());
     line.insert("event".into(), event.into());
     line.insert("epoch_ms".into(), epoch_ms().into());
     line.insert("seq".into(), recording.sequence.into());
-    if let Value::Object(fields) = fields {
-        line.extend(fields);
+    line.insert(
+        "mono_us".into(),
+        (recording.started.elapsed().as_micros() as u64).into(),
+    );
+    if !enqueue(&recording.lines, Value::Object(line).to_string()) {
+        recording.dropped += 1;
     }
-    let _ = recording.lines.send(Value::Object(line).to_string());
 }
 
 /// Remember something worth knowing after a failure.
@@ -176,13 +217,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_disk_drops_instead_of_waiting_or_allocating_an_unbounded_queue() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(!enqueue(&tx, "x".repeat(MAX_LINE + 1)));
+        assert!(enqueue(&tx, "first".into()));
+        assert!(!enqueue(&tx, "second".into()));
+        assert_eq!(rx.recv().unwrap(), "first");
+    }
+
+    #[test]
     fn a_recording_holds_what_hosts_accept() {
         note("before", || unreachable!("nothing is recorded yet"));
         begin(41).unwrap();
         begin(41).unwrap();
         note("video.decode_complete", || json!({"decode_us": 900}));
         remember("connected");
-        let (id, path) = end().unwrap();
+        let (id, path) = take().unwrap().finish().unwrap();
         assert_eq!((id, active()), (41, None));
         note("after", || unreachable!("the recording ended"));
         let text = std::fs::read_to_string(&path).unwrap();
@@ -191,7 +241,10 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2]["event"], "viewer.recording_end");
+        assert_eq!(lines[2]["dropped_count"], 0);
+        assert_eq!(lines[2]["size_limit"], false);
         assert!(lines.iter().all(|l| l["role"] == "ios"
             && l["event"].is_string()
             && l["epoch_ms"].as_u64().is_some()));

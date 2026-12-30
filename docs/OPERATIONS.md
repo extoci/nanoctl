@@ -343,6 +343,12 @@ A new pipeline can reset counters. Wall clocks can disagree.
 - If feed advances while decode stops, inspect decoder events. On desktop,
   `drawn_in_window` counts newly presented frames since the previous sample.
 
+On the host and the desktop app, a stage that receives at least 5 frames between two
+samples and finishes none counts as a stall. The report keeps the last stall of each stage
+(`encoder`, `decoder`, `screen`) with about 20 seconds before it and 10 after it, however long
+ago it was in that session. A minimized window draws nothing, so check for that before
+blaming `screen`. To watch another stage, add its two counters to `STAGES` in `timeline.rs`.
+
 For a new Lab or optimization, add numeric evidence to the existing stats tick
 in `PipelineStats::sample_timeline`, the desktop `Event::Stats` handler or iOS
 `collectStats`. Use cumulative counters for work, retries and drops. Include
