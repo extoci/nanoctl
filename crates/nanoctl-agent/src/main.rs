@@ -538,6 +538,9 @@ enum Command {
     /// Print the configuration path used by this invocation.
     #[command(hide = true)]
     Paths,
+    /// The same as `--version`, which is what the help lists.
+    #[command(hide = true)]
+    Version,
     /// Show the host URL for the viewer.
     #[command(display_order = 2)]
     Url {
@@ -1035,6 +1038,7 @@ async fn run(cli: Cli) -> Result<()> {
             let config = AgentConfig::load_or_default(&config_path)?;
             print_viewer_url(&config.tailnet, wait).await?;
         }
+        Command::Version => println!("nanoctl {}", env!("CARGO_PKG_VERSION")),
         Command::Open => open_app()?,
         Command::VerifyUpdate {
             manifest,
