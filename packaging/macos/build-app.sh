@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
-OUT=${1:-"$ROOT/target/app/Nanoctl.app"}
+OUT=${1:-"$ROOT/target/app/nanoctl.app"}
 APP="$OUT"
 VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/apps/nanoctl/Cargo.toml" | head -n 1)
 if [ -z "$VERSION" ]; then
@@ -15,7 +15,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/apps/nanoctl/target/release/nanoctl-app" "$APP/Contents/MacOS/nanoctl-app"
 ICON_TMP=$(mktemp -d)
 trap 'rm -rf "$ICON_TMP"' EXIT
-ICONSET="$ICON_TMP/Nanoctl.iconset"
+ICONSET="$ICON_TMP/nanoctl.iconset"
 mkdir -p "$ICONSET"
 make_icon() {
   sips -z "$2" "$2" "$ROOT/apps/nanoctl/assets/icon.png" --out "$ICONSET/$1" >/dev/null
@@ -30,7 +30,7 @@ make_icon icon_256x256.png 256
 make_icon icon_256x256@2x.png 512
 make_icon icon_512x512.png 512
 make_icon icon_512x512@2x.png 1024
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Nanoctl.icns"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/nanoctl.icns"
 (
     . "$ROOT/packaging/build-svt.sh"
     build_svt
@@ -42,28 +42,25 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>Nanoctl</string>
-<key>CFBundleDisplayName</key><string>Nanoctl</string>
+<key>CFBundleName</key><string>nanoctl</string>
+<key>CFBundleDisplayName</key><string>nanoctl</string>
 <key>CFBundleIdentifier</key><string>dev.nanoctl.app</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleExecutable</key><string>nanoctl-app</string>
-<key>CFBundleIconFile</key><string>Nanoctl</string>
+<key>CFBundleIconFile</key><string>nanoctl</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
 chmod +x "$APP/Contents/MacOS/nanoctl-app" "$APP/Contents/MacOS/nanoctl"
+# macOS gives permissions to this identifier and certificate. Both programs share the identifier,
+# so what one of them was allowed counts for the other. Without a certificate, every build looks
+# like a different program.
 sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}
-sign_code() {
-  if [ "$sign_identity" = - ]; then
-    codesign --force --sign - "$1"
-  else
-    codesign --force --options runtime --timestamp --sign "$sign_identity" "$1"
-  fi
-}
-sign_code "$APP/Contents/MacOS/nanoctl"
-sign_code "$APP"
+for code in "$APP/Contents/MacOS/nanoctl" "$APP"; do
+  codesign --force --identifier dev.nanoctl.app --sign "$sign_identity" "$code"
+done
 codesign --verify --deep --strict "$APP"
 printf '%s\n' "$APP"

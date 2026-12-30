@@ -343,7 +343,8 @@ async fn install_release(
         let _ = client;
         let installer = write_installer(tag)?;
         let installer_directory = installer.parent().map(Path::to_path_buf);
-        let result = run_installer(&installer, tag, repository, from_app).await;
+        let command = release_command(&installer, tag, repository);
+        let result = run_installer(command, from_app).await;
         if let Some(directory) = installer_directory {
             let _ = fs::remove_dir_all(directory);
         }
@@ -687,25 +688,56 @@ fn write_installer(tag: &str) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-async fn run_installer(script: &Path, tag: &str, repository: &str, from_app: bool) -> Result<()> {
+fn release_command(script: &Path, tag: &str, repository: &str) -> tokio::process::Command {
     let mut command = installer_command(script);
     command
         .env("NANOCTL_VERSION", tag)
-        .env("NANOCTL_REPOSITORY", repository)
+        .env("NANOCTL_REPOSITORY", repository);
+    // Replace the app where the user put it, not where a new one would go.
+    #[cfg(target_os = "macos")]
+    if let Some(folder) =
+        crate::macos_app::bundle().and_then(|app| app.parent().map(Path::to_owned))
+    {
+        command.env("NANOCTL_APP_DIR", folder);
+    }
+    command
+}
+
+/// The app was opened from its disk image or the downloads folder. Put it where updates can reach
+/// it, in place of an older one.
+#[cfg(target_os = "macos")]
+pub async fn install_app() -> Result<PathBuf> {
+    let app = crate::macos_app::bundle().context("this program is not part of the app")?;
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    update_progress::clear();
+    let installer = write_installer(tag)?;
+    let mut command = installer_command(&installer);
+    command
+        .env("NANOCTL_VERSION", tag)
+        .env("NANOCTL_BINARY", app);
+    if let Some(old) = crate::service_manager::installed_app()
+        && let Some(folder) = old.parent()
+    {
+        command.env("NANOCTL_APP_DIR", folder);
+    }
+    let result = run_installer(command, true).await;
+    if let Some(directory) = installer.parent() {
+        let _ = fs::remove_dir_all(directory);
+    }
+    if let Err(error) = &result {
+        update_progress::fail(&format!("{error:#}"));
+    }
+    result?;
+    crate::service_manager::installed_app().context("the installed app is missing")
+}
+
+#[cfg(unix)]
+async fn run_installer(mut command: tokio::process::Command, from_app: bool) -> Result<()> {
+    command
         .env("NANOCTL_UPDATE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    // Replace the app where the user put it, not where a new one would go.
-    #[cfg(target_os = "macos")]
-    if let Some(folder) = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .ok()
-        .and_then(|exe| crate::service_manager::app_bundle(&exe))
-        .and_then(|app| app.parent().map(Path::to_owned))
-    {
-        command.env("NANOCTL_APP_DIR", folder);
-    }
     let status = if from_app {
         let mut child = command
             .stdin(Stdio::null())
@@ -726,7 +758,9 @@ async fn run_installer(script: &Path, tag: &str, repository: &str, from_app: boo
     if !status.success() {
         bail!("nanoctl release installer failed with {status}");
     }
-    println!("nanoctl update completed.");
+    if !from_app {
+        println!("nanoctl update completed.");
+    }
     Ok(())
 }
 

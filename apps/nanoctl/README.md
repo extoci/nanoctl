@@ -21,12 +21,24 @@ Settings and added computers are in `%LOCALAPPDATA%\nanoctl\app` on Windows and
 
 ## Build the download
 
-Run `packaging/release.sh` on a Mac or in Git Bash on Windows. It writes one file
-and its checksum to `dist`:
+Run `packaging/release.sh` on a Mac or in Git Bash on Windows. It writes these
+files and their checksums to `dist`:
 
 - `nanoctl-windows-x64.exe` is the host with the window packed inside. Opening it
   installs or updates nanoctl, then opens the window.
-- `nanoctl-macos-arm64.zip` holds `Nanoctl.app` with both programs.
+- `nanoctl-macos-arm64.dmg` is for people: open it and drag `nanoctl.app`, which holds
+  both programs, to Applications. Opened from the image, the app offers to install itself.
+- `nanoctl-macos-arm64.zip` holds the same app for updates and `install.sh`.
+
+### Mac signature
+
+macOS gives Screen Recording and Accessibility to one bundle identifier and certificate.
+CI signs every release with the certificate in `packaging/macos/signing-certificate.pem`,
+so an update keeps them. Its key is in the repository secrets `MACOS_SIGNING_P12` and
+`MACOS_SIGNING_PASSWORD`. It is self-signed: Apple does not know it, and Gatekeeper asks
+once after a download. A build without the key gets a one-off signature. When the host
+starts with a signature it has not seen, it clears the old permissions, since macOS would
+show them as allowed and refuse them, and asks again.
 
 ## Updates
 

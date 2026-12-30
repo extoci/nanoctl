@@ -7,6 +7,8 @@ mod helper;
 mod home;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod low_delay;
+#[cfg(target_os = "macos")]
+mod move_macos;
 mod panel;
 #[allow(dead_code)]
 mod protocol;
@@ -242,6 +244,10 @@ fn unfolded(s: &mut State, part: viewer::Part) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if !move_macos::settled() {
+        return;
+    }
     let spec = AppSpec {
         setup: Some(|s: &mut State, wake| s.wake = Some(wake)),
         min_size: Some((400., 460.)),

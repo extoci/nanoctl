@@ -355,7 +355,13 @@ jobs:
           Add-MpPreference -ExclusionProcess cargo.exe
           Add-MpPreference -ExclusionProcess rustc.exe
           Add-MpPreference -ExclusionProcess link.exe
-      - name: Build the release asset
+      - name: Import the Mac signing key
+        if: matrix.platform == 'macos'
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: packaging/macos/import-signing-key.sh
+      - name: Build the release assets
         shell: bash
         run: packaging/release.sh dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

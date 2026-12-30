@@ -135,6 +135,8 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
             .ok()
             .and_then(|path| changed_at(&path).map(|at| (path, at)));
         u.next_check = now + 3.;
+        #[cfg(target_os = "macos")]
+        std::thread::spawn(|| helper::ask(&["refresh"], &[]));
     }
     if now >= u.next_check {
         u.next_check = now + RETRY;

@@ -387,8 +387,8 @@ pub(crate) fn parse_launchctl_pid(output: &str) -> Option<u32> {
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn app_bundle(program: &Path) -> Option<std::path::PathBuf> {
     let app = program.parent()?.parent()?.parent()?;
-    (program.starts_with(app.join("Contents/MacOS")) && app.file_name()? == "Nanoctl.app")
-        .then(|| app.to_owned())
+    let ours = app.file_name()?.eq_ignore_ascii_case("nanoctl.app");
+    (ours && program.starts_with(app.join("Contents/MacOS"))).then(|| app.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -564,6 +564,29 @@ mod macos_service {
         Ok(())
     }
 
+    /// Dragging a new app over the old one leaves the old host running.
+    pub(crate) fn restart_replaced_host() -> Result<()> {
+        let target = format!("{}/{LABEL}", gui_domain()?);
+        let ours = fs::canonicalize(resolved_service_binary()?)?
+            == fs::canonicalize(std::env::current_exe()?)?;
+        if ours
+            && crate::service_control::service_is_running_default()?
+            && !crate::service_control::running_version_is_current()?
+            && launchctl_print(&target)?.is_some()
+        {
+            launchctl_run(&["kickstart", "-k", &target])?;
+        }
+        Ok(())
+    }
+
+    /// Where `install.sh` put the app before, if it did.
+    pub(crate) fn installed_app() -> Option<PathBuf> {
+        installed_binary_paths()
+            .ok()?
+            .into_iter()
+            .find_map(|path| app_bundle(&fs::canonicalize(path).ok()?))
+    }
+
     pub(super) async fn service_off() -> Result<()> {
         let booted_out = bootout_if_loaded()?;
         let plist = plist_path()?;
@@ -648,6 +671,9 @@ mod macos_service {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos_service::{installed_app, restart_replaced_host};
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn run_macos_uninstall(
@@ -896,6 +922,10 @@ mod tests {
         assert_eq!(
             app("/Applications/Nanoctl.app/Contents/MacOS/nanoctl"),
             Some("/Applications/Nanoctl.app".into())
+        );
+        assert_eq!(
+            app("/Applications/nanoctl.app/Contents/MacOS/nanoctl"),
+            Some("/Applications/nanoctl.app".into())
         );
         assert_eq!(app("/Users/me/.local/bin/nanoctl"), None);
         assert_eq!(app("/Applications/Other.app/Contents/MacOS/nanoctl"), None);

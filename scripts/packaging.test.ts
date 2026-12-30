@@ -8,6 +8,7 @@ import {
   readFile,
   readdir,
   readlink,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -235,7 +236,7 @@ testUnix("prints the macOS URL from its stable launch path", async () => {
 describeUnix("macOS app installer", () => {
   async function appFixture(version = "1.0.0") {
     const base = await fixture("Darwin");
-    const app = join(base.home, "../release/Nanoctl.app");
+    const app = join(base.home, "../release/nanoctl.app");
     await mkdir(join(app, "Contents/MacOS"), { recursive: true });
     const script = await Bun.file(base.source).text();
     async function release(next: string) {
@@ -248,7 +249,7 @@ describeUnix("macOS app installer", () => {
     await release(version);
     const apps = join(base.home, "Applications");
     const environment = { ...base.environment, NANOCTL_APP_DIR: apps };
-    const installed = join(apps, "Nanoctl.app/Contents/MacOS/nanoctl");
+    const installed = join(apps, "nanoctl.app/Contents/MacOS/nanoctl");
     const link = join(base.home, ".local/bin/nanoctl");
     return { ...base, app, apps, environment, installed, link, release };
   }
@@ -262,7 +263,7 @@ describeUnix("macOS app installer", () => {
     await release("1.1.0");
     expect((await installUnix(environment, app)).exit).toBe(0);
     expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
-    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+    expect(await readdir(apps)).toEqual(["nanoctl.app"]);
     expect((await readdir(join(home, ".local/bin"))).toSorted()).toEqual(["nanoctl"]);
   });
 
@@ -300,7 +301,26 @@ describeUnix("macOS app installer", () => {
     await release("2.0.0-broken");
     expect((await installUnix(environment, app)).exit).not.toBe(0);
     expect(await Bun.file(link).text()).toContain("nanoctl 1.1.0");
-    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+    expect(await readdir(apps)).toEqual(["nanoctl.app"]);
+  });
+
+  test("replaces an app with the old capital name, and keeps it if the new one fails", async () => {
+    const { home, app, apps, environment, link, release } = await appFixture();
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    const old = join(apps, "Nanoctl.app");
+    await rename(join(apps, "nanoctl.app"), old);
+    await rm(link);
+    await symlink(join(old, "Contents/MacOS/nanoctl"), link);
+
+    await release("2.0.0-broken");
+    expect((await installUnix(environment, app)).exit).not.toBe(0);
+    expect(await Bun.file(link).text()).toContain("nanoctl 1.0.0");
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.0.0\n");
+
+    await release("1.1.0");
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    expect(await readdir(apps)).toEqual(["nanoctl.app"]);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
   });
 
   test("rejects a host-only app before stopping the running service", async () => {
@@ -327,7 +347,7 @@ describeUnix("macOS app installer", () => {
     await writeFile(
       move,
       `#!/bin/sh
-if [ "$1" = "$NANOCTL_APP_DIR/Nanoctl.app" ]; then exit 1; fi
+if [ "$1" = "$NANOCTL_APP_DIR/nanoctl.app" ]; then exit 1; fi
 exec /bin/mv "$@"
 `,
     );
@@ -337,7 +357,7 @@ exec /bin/mv "$@"
     expect(await readFile(installed)).toEqual(original);
     expect(await readlink(link)).toBe(installed);
     expect(await readFile(join(home, "running"), "utf8")).toBe("nanoctl 1.0.0\n");
-    expect(await readdir(apps)).toEqual(["Nanoctl.app"]);
+    expect(await readdir(apps)).toEqual(["nanoctl.app"]);
   });
 
   test("an update does not start sharing a Mac that was not shared", async () => {
@@ -781,16 +801,11 @@ describe("release packaging", () => {
   test("seals and verifies the app bundle instead of shipping linker-signed executables", async () => {
     const script = await Bun.file(join(repository, "packaging/macos/build-app.sh")).text();
     expect(script).toContain("sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}");
-    expect(script).toContain('codesign --force --sign - "$1"');
-    expect(script).toContain(
-      'codesign --force --options runtime --timestamp --sign "$sign_identity" "$1"',
-    );
-    expect(script).toContain('sign_code "$APP/Contents/MacOS/nanoctl"');
-    expect(script).toContain('sign_code "$APP"');
+    const sign = 'codesign --force --identifier dev.nanoctl.app --sign "$sign_identity" "$code"';
+    expect(script).toContain('for code in "$APP/Contents/MacOS/nanoctl" "$APP"; do');
+    expect(script).toContain(sign);
     expect(script).toContain('codesign --verify --deep --strict "$APP"');
-    expect(script.indexOf("<key>CFBundlePackageType</key>")).toBeLessThan(
-      script.indexOf('sign_code "$APP"'),
-    );
+    expect(script.indexOf("<key>CFBundlePackageType</key>")).toBeLessThan(script.indexOf(sign));
   });
 
   testUnix.each([
@@ -805,18 +820,23 @@ describe("release packaging", () => {
       ) as { jobs: Record<string, { steps: Step[] }> };
       const dist = join(fixture.directory, "dist");
       await mkdir(dist);
-      const assets = ["nanoctl-macos-arm64.zip", "nanoctl-windows-x64.exe", "nanoctl-ios.ipa"];
+      const assets = [
+        "nanoctl-macos-arm64.zip",
+        "nanoctl-macos-arm64.dmg",
+        "nanoctl-windows-x64.exe",
+        "nanoctl-ios.ipa",
+      ];
       const archive = await fixture.run(
         `python3 - <<'PY'
 import os, zipfile
 with zipfile.ZipFile("dist/nanoctl-macos-arm64.zip", "w") as archive:
     for path in ["MacOS/nanoctl-app", "MacOS/nanoctl"]:
-        archive.writestr("Nanoctl.app/Contents/" + path, "signed")
+        archive.writestr("nanoctl.app/Contents/" + path, "signed")
     if os.environ["SIGNATURE_ENTRY"] == "1":
-        archive.writestr("Nanoctl.app/Contents/_CodeSignature/CodeResources", "signed")
-    archive.writestr("Nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
+        archive.writestr("nanoctl.app/Contents/_CodeSignature/CodeResources", "signed")
+    archive.writestr("nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
     for index in range(2048):
-        archive.writestr(f"Nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
+        archive.writestr(f"nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
 with zipfile.ZipFile("dist/nanoctl-ios.ipa", "w") as ipa:
     ipa.writestr("Payload/Nanoctl.app/Info.plist", "<string>1.0.0</string>")
 PY`,
@@ -853,6 +873,8 @@ PY`,
       for (const asset of [
         "nanoctl-macos-arm64.zip",
         "nanoctl-macos-arm64.zip.sha256",
+        "nanoctl-macos-arm64.dmg",
+        "nanoctl-macos-arm64.dmg.sha256",
         "nanoctl-windows-x64.exe",
         "nanoctl-windows-x64.exe.sha256",
         "nanoctl-ios.ipa",

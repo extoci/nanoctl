@@ -104,7 +104,9 @@ else
   [ "$expected" = "$actual" ] || fail "release checksum did not match"
   if [ "$platform" = macos ]; then
     ditto -x -k "$temporary/nanoctl" "$temporary/release" || fail "release archive is damaged"
-    app="$temporary/release/Nanoctl.app"
+    app="$temporary/release/nanoctl.app"
+    # Older releases spell it with a capital.
+    [ -d "$app" ] || app="$temporary/release/Nanoctl.app"
   fi
 fi
 if [ -n "$app" ]; then
@@ -124,11 +126,16 @@ if [ -n "$app" ]; then
     app_root="$HOME/Applications"
   fi
   mkdir -p "$app_root"
-  app_path="$app_root/Nanoctl.app"
+  app_path="$app_root/nanoctl.app"
+  installed_app="$app_path"
+  # Most Macs treat both spellings as one file. The rest would keep the old app.
+  [ -e "$app_path" ] || [ ! -e "$app_root/Nanoctl.app" ] || installed_app="$app_root/Nanoctl.app"
   # Copied next to its place first, so that swapping it is a rename.
   app_staging="$(mktemp -d "$app_root/.nanoctl.install.XXXXXX")"
-  cp -Rp "$app" "$app_staging/Nanoctl.app"
-  candidate="$app_staging/Nanoctl.app/Contents/MacOS/nanoctl"
+  cp -Rp "$app" "$app_staging/nanoctl.app"
+  # The user has already agreed to open a downloaded app when it gets here.
+  xattr -dr com.apple.quarantine "$app_staging/nanoctl.app" 2>/dev/null || true
+  candidate="$app_staging/nanoctl.app/Contents/MacOS/nanoctl"
 else
   cp "$temporary/nanoctl" "$candidate"
   chmod 755 "$candidate"
@@ -253,14 +260,14 @@ restore_install() {
     if [ -n "$app" ]; then
       # Both renames stay on the same volume. If the candidate is still
       # staged, the app at the destination is not ours to remove.
-      if ! path_exists "$app_staging/Nanoctl.app" && path_exists "$app_path"; then
-        mv "$app_path" "$app_staging/Nanoctl.app" || result=1
+      if ! path_exists "$app_staging/nanoctl.app" && path_exists "$app_path"; then
+        mv "$app_path" "$app_staging/nanoctl.app" || result=1
       fi
       if path_exists "$app_staging/previous"; then
         if path_exists "$app_path"; then
           result=1
         else
-          mv "$app_staging/previous" "$app_path" || result=1
+          mv "$app_staging/previous" "$installed_app" || result=1
         fi
       fi
     fi
@@ -342,11 +349,12 @@ fi
 
 files_changed=1
 if [ -n "$app" ]; then
-  if path_exists "$app_path"; then
-    [ -d "$app_path" ] || fail "expected an app directory at $app_path"
-    mv "$app_path" "$app_staging/previous"
+  if path_exists "$installed_app"; then
+    [ -d "$installed_app" ] || fail "expected an app directory at $installed_app"
+    mv "$installed_app" "$app_staging/previous" ||
+      fail "macOS did not let nanoctl replace itself. Allow it in System Settings, Privacy & Security, App Management, then update again"
   fi
-  mv "$app_staging/Nanoctl.app" "$app_path"
+  mv "$app_staging/nanoctl.app" "$app_path"
   ln -s "$app_path/Contents/MacOS/nanoctl" "$staging/link"
   mv -f "$staging/link" "$binary_path"
 else
@@ -406,7 +414,7 @@ case ":$PATH:" in
 esac
 if [ "$platform" = macos ]; then
   printf 'macOS may ask you to allow Screen Recording and Accessibility for nanoctl.\n'
-  [ -z "$app" ] || printf 'Open Nanoctl from %s to use it.\n' "$app_root"
+  [ -z "$app" ] || printf 'Open nanoctl from %s to use it.\n' "$app_root"
 fi
 
 if [ -f "$config_path" ]; then

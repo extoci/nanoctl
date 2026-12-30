@@ -39,6 +39,12 @@ pub enum Action {
         #[arg(long)]
         check: bool,
     },
+    /// Copy the app this belongs to into Applications and print where it went.
+    #[cfg(target_os = "macos")]
+    Install,
+    /// Start the host again if the app was replaced by hand while it ran.
+    #[cfg(target_os = "macos")]
+    Refresh,
     /// Labs, after replacing the selection with the list on stdin.
     Labs {
         #[arg(long)]
@@ -106,6 +112,10 @@ pub async fn run(action: Action, config_path: &Path) -> Result<()> {
         Action::Update { check: false } => {
             crate::self_update::update_from_app(config.service.update_channel).await?;
         }
+        #[cfg(target_os = "macos")]
+        Action::Install => println!("{}", crate::self_update::install_app().await?.display()),
+        #[cfg(target_os = "macos")]
+        Action::Refresh => crate::service_manager::restart_replaced_host()?,
         Action::Labs { choose } => {
             if choose {
                 let ids: Vec<String> = serde_json::from_reader(std::io::stdin().lock())?;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the one download for this computer's system, with its checksum, into a folder.
+# Build the downloads for this computer's system, with their checksums, into a folder.
 # Run it on a Mac or in Git Bash on Windows.
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
@@ -9,12 +9,15 @@ OUT=$(CDPATH='' cd -- "$OUT" && pwd)
 
 case "$(uname -s)" in
   Darwin)
-    asset=nanoctl-macos-arm64.zip
-    "$ROOT/packaging/macos/build-app.sh" "$ROOT/target/app/Nanoctl.app"
-    ditto -c -k --sequesterRsrc --keepParent "$ROOT/target/app/Nanoctl.app" "$OUT/$asset"
+    # Updates and install.sh use the zip. People use the disk image.
+    assets='nanoctl-macos-arm64.zip nanoctl-macos-arm64.dmg'
+    app="$ROOT/target/app/nanoctl.app"
+    "$ROOT/packaging/macos/build-app.sh" "$app"
+    ditto -c -k --sequesterRsrc --keepParent "$app" "$OUT/nanoctl-macos-arm64.zip"
+    "$ROOT/packaging/macos/build-dmg.sh" "$app" "$OUT/nanoctl-macos-arm64.dmg"
     ;;
   MINGW* | MSYS*)
-    asset=nanoctl-windows-x64.exe
+    assets=nanoctl-windows-x64.exe
     # The window has its own toolchain file, which only counts from inside its folder.
     (cd "$ROOT/apps/nanoctl" && cargo build --release --locked)
     (
@@ -24,8 +27,8 @@ case "$(uname -s)" in
           cargo build --release --locked --features svt-av1 \
           --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
     )
-    cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl.exe" "$OUT/$asset"
-    "$OUT/$asset" --version
+    cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl.exe" "$OUT/$assets"
+    "$OUT/$assets" --version
     ;;
   *)
     printf 'Releases are built on macOS and Windows.\n' >&2
@@ -34,9 +37,11 @@ case "$(uname -s)" in
 esac
 
 cd "$OUT"
-if command -v sha256sum >/dev/null; then
-  sha256sum "$asset" >"$asset.sha256"
-else
-  shasum -a 256 "$asset" >"$asset.sha256"
-fi
-printf '%s\n' "$OUT/$asset"
+for asset in $assets; do
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$asset" >"$asset.sha256"
+  else
+    shasum -a 256 "$asset" >"$asset.sha256"
+  fi
+  printf '%s\n' "$OUT/$asset"
+done
