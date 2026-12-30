@@ -20,6 +20,8 @@ enum Page {
     Labs,
 }
 
+/// How tall the bar with Apply is.
+const FOOT: f32 = 68.;
 const MOVE: f32 = 0.28;
 
 #[derive(Default)]
@@ -313,6 +315,7 @@ fn group(wide: f32, title: &str, rows: Vec<El>) -> El {
     let mut card = col()
         .w(wide)
         .radius(12.)
+        .clip_rounded(12.)
         .fill(Color::srgb(0x141413))
         .border(1., Color::srgb(0x262625));
     for (i, row) in rows.into_iter().enumerate() {
@@ -364,9 +367,17 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
     let slide =
         18. * (1. - out) + if t.page != Page::Main { 1. } else { -1. } * 18. * (1. - turned);
     let advanced = t.page == Page::Advanced;
+    let applied = t.page == Page::Labs && t.did("labs");
     let changed = (t.page == Page::Labs && (t.applying || t.picked != t.applied()))
         || (advanced && t.advanced.changed());
-    let foot = if changed { 68. } else { 0. };
+    let failed = t.page == Page::Labs && !t.applying && t.trouble.is_some();
+    let foot = if changed || applied { FOOT } else { 0. };
+    // The footer's room stays in the list, so its rows keep their place when it goes.
+    let spare = if t.page == Page::Main {
+        0.
+    } else {
+        FOOT - foot
+    };
     let mut page = el()
         .key("settings-page")
         .size(w, h)
@@ -411,12 +422,12 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
                         .w(w)
                         .pl((w - wide) / 2.)
                         .pt(10. + slide.max(0.))
-                        .pb(36.)
+                        .pb(36. + spare)
                         .opacity(turned)
                         .child(body),
                 ),
         );
-    if changed {
+    if foot > 0. {
         page = page.child(
             row()
                 .key("settings-foot")
@@ -431,26 +442,36 @@ pub fn render(root: El, w: f32, h: f32, s: &State) -> El {
                             t.advanced.notice(s)
                         } else if t.applying {
                             "Restarting sharing…"
+                        } else if !changed {
+                            "Applied."
+                        } else if let Some(trouble) = t.trouble {
+                            trouble
                         } else {
                             "Sharing restarts for a few seconds."
                         },
                         14.,
                         400.,
-                        muted(),
+                        if failed {
+                            Color::srgb(0xffb4a8)
+                        } else {
+                            muted()
+                        },
                     )
                     .max_w(wide - 130.),
                 )
-                .child(if advanced {
-                    home::small("Apply", true)
-                        .key("advanced-apply")
-                        .disabled(t.advanced.busy() || s.update.busy() || s.home.changing())
-                        .on_press(advanced::apply)
-                } else {
-                    home::small("Apply", true)
-                        .key("labs-apply")
-                        .disabled(t.applying)
-                        .on_press(apply_labs)
-                }),
+                .children(changed.then(|| {
+                    if advanced {
+                        home::small("Apply", true)
+                            .key("advanced-apply")
+                            .disabled(t.advanced.busy() || s.update.busy() || s.home.changing())
+                            .on_press(advanced::apply)
+                    } else {
+                        home::small("Apply", true)
+                            .key("labs-apply")
+                            .disabled(t.applying)
+                            .on_press(apply_labs)
+                    }
+                })),
         );
     }
     root.child(page)
@@ -812,13 +833,10 @@ fn labs_body(wide: f32, s: &State) -> El {
         )
         .max_w(wide),
     );
-    if let Some(trouble) = t.trouble {
-        page = page.child(words(trouble, 14., 400., Color::srgb(0xffb4a8)).max_w(wide));
-    }
-    if t.did("labs") {
-        page = page.child(words("Applied.", 14., 500., white()));
-    }
     if t.labs.is_empty() {
+        if let Some(trouble) = t.trouble {
+            return page.child(words(trouble, 14., 400., Color::srgb(0xffb4a8)).max_w(wide));
+        }
         let copy = if t.asking.is_some() {
             "Loading…"
         } else {
@@ -829,6 +847,7 @@ fn labs_body(wide: f32, s: &State) -> El {
     let mut card = col()
         .w(wide)
         .radius(12.)
+        .clip_rounded(12.)
         .fill(Color::srgb(0x141413))
         .border(1., Color::srgb(0x262625));
     for (i, lab) in t.labs.iter().enumerate() {
