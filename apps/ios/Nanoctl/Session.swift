@@ -1648,7 +1648,7 @@ final class Session {
             "keyframe_requests": Int(wire.kfRequests), "kbps": bitrateKbps,
             "width": Int(status.width), "height": Int(status.height),
             "lost_in_window": Int(lost), "fec_recovered": Int(wire.fecRecovered),
-        ]
+        ].merging(ProcessUsage.metrics()) { value, _ in value }
         var row: [String: Any] = [
             "schema": 1, "event": "viewer.video", "metrics": metrics,
             "epoch_ms": Int(Date().timeIntervalSince1970 * 1000),

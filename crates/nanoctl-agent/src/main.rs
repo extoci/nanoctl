@@ -240,6 +240,8 @@ mod udp_transport;
 mod update;
 #[allow(dead_code)]
 mod update_progress;
+#[cfg(feature = "media")]
+mod usage;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod vigem_ds4;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
