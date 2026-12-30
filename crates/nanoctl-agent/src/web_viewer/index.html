@@ -157,8 +157,42 @@
         padding: 8px 14px;
         pointer-events: none;
       }
-      main:fullscreen {
+      #toolbar-toggle {
+        display: none;
+      }
+      body:fullscreen {
+        grid-template-rows: minmax(0, 1fr);
         background: black;
+      }
+      body:fullscreen header {
+        position: absolute;
+        inset: 0 0 auto;
+        z-index: 1;
+        background: #101113;
+        max-height: 75dvh;
+        overflow: auto;
+      }
+      body:fullscreen #toolbar-toggle {
+        display: block;
+        margin: 0 auto;
+        padding: 5px 22px;
+        border-radius: 0 0 9px 9px;
+        line-height: 0;
+      }
+      body:fullscreen header:has([aria-expanded="false"]) {
+        width: fit-content;
+        margin: auto;
+        padding: 0;
+        min-height: 0;
+        background: transparent;
+        border: 0;
+      }
+      body:fullscreen #toolbar-toggle[aria-expanded="false"] ~ *,
+      body:fullscreen.locked header {
+        display: none;
+      }
+      #toolbar-toggle[aria-expanded="true"] svg {
+        transform: rotate(180deg);
       }
       @media (max-width: 800px) {
         header {
@@ -182,9 +216,26 @@
   </head>
   <body>
     <header>
+      <button
+        id="toolbar-toggle"
+        aria-label="Session toolbar"
+        aria-expanded="false"
+        aria-controls="session-tools"
+      >
+        <svg width="20" height="10" viewBox="0 0 20 10" aria-hidden="true">
+          <path
+            d="M3 2 10 8 17 2"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
       <strong>nanoctl</strong>
       <output id="stats">Web viewer</output>
-      <nav>
+      <nav id="session-tools">
         <button id="send-text" title="Copy local text to the remote clipboard" hidden>
           Send text
         </button>
