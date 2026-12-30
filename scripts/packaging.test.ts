@@ -894,3 +894,9 @@ PY`,
     }
   });
 });
+
+test("AltStore sources match the released iPhone app", () => {
+  const run = Bun.spawnSync(["python3", "scripts/test_altstore_source.py"], { stderr: "pipe" });
+  expect(run.stderr.toString()).toContain("OK");
+  expect(run.exitCode).toBe(0);
+});

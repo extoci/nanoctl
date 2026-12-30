@@ -31,3 +31,4 @@ Thumbs.db
 
 .perfbench-cache/
 artifacts/perfbench/
+__pycache__/

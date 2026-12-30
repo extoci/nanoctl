@@ -89,6 +89,9 @@ console diagnostics, or `nanoctl run --log-file <path>` to write to a file.
 - **Sideload `.ipa`:** Download `nanoctl-ios.ipa` from
   [Releases](https://github.com/extoci/nanoctl/releases/latest) and sign/install
   it with AltStore, SideStore, Sideloadly, or your own signing tool.
+- **AltStore or SideStore:** Add one of these sources, and new versions show up there as updates.
+  - Stable: `https://raw.githubusercontent.com/extoci/nanoctl/altstore/stable.json`
+  - Alpha: `https://raw.githubusercontent.com/extoci/nanoctl/altstore/alpha.json`
 
 Connect Tailscale on the iPhone to the same tailnet and enter the host's full
 HTTPS MagicDNS address (`https://<host>.<tailnet>.ts.net:7337`). Do not
