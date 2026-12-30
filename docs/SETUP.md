@@ -53,7 +53,12 @@ nanoctl run                           # run in the foreground (or print URL if a
 
 ### macOS (Apple Silicon)
 
-Run in Terminal:
+Open `nanoctl-macos-arm64.dmg` from
+[Releases](https://github.com/extoci/nanoctl/releases) and drag nanoctl to
+Applications. The first time, macOS blocks it because it is not notarized: choose
+**Open Anyway** in **System Settings → Privacy & Security**.
+
+Or run in Terminal:
 
 ```sh
 curl -fsSL https://extoci.lol/nanoctl/install | sh
@@ -61,7 +66,7 @@ curl -fsSL https://extoci.lol/nanoctl/install | sh
 
 What it does:
 
-- Verifies the SHA-256 checksum and puts `Nanoctl.app` in `/Applications`, or in
+- Verifies the SHA-256 checksum and puts `nanoctl.app` in `/Applications`, or in
   `~/Applications` if you can't change that folder.
 - Links `~/.local/bin/nanoctl` to the host inside the app (adding `~/.local/bin` to
   your shell profile if needed).
@@ -69,7 +74,8 @@ What it does:
   (`~/Library/LaunchAgents/dev.nanoctl.agent.plist`), rolling back to the
   previous app if startup fails.
 - Allow **Screen Recording** and **Accessibility** for `nanoctl` in **System
-  Settings → Privacy & Security** so capture and input work.
+  Settings → Privacy & Security** so capture and input work. Every release is signed with
+  the same certificate, so updates keep both.
 
 Use `NANOCTL_VERSION=v3.0.0` to install a specific release. Manage the
 LaunchAgent with `nanoctl service` (`status`, `on`, `off`), `nanoctl stop`, and

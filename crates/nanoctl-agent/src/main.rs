@@ -197,6 +197,8 @@ mod input_thread;
 mod labs;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;
+#[cfg(target_os = "macos")]
+mod macos_app;
 #[cfg(all(feature = "media", target_os = "macos"))]
 mod macos_audio;
 #[cfg(all(feature = "media", target_os = "macos"))]
@@ -809,6 +811,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             match service_control::ServiceControl::acquire()? {
                 service_control::StartOutcome::Acquired(control) => {
+                    #[cfg(target_os = "macos")]
+                    macos_app::settle(config.features.remote_input);
                     tracing::info!(target: "nanoctl::status", "nanoctl {} starting", env!("CARGO_PKG_VERSION"));
                     tracing::info!(target: "nanoctl::status", elements = ?labs::active(), "Labs");
                     #[cfg(windows)]

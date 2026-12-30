@@ -71,6 +71,8 @@ jobs:
           expected=(
             nanoctl-macos-arm64.zip
             nanoctl-macos-arm64.zip.sha256
+            nanoctl-macos-arm64.dmg
+            nanoctl-macos-arm64.dmg.sha256
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
             nanoctl-ios.ipa
@@ -86,10 +88,10 @@ jobs:
             (cd dist && sha256sum -c "$(basename "$checksum")")
           done
           version="${GITHUB_REF_NAME#v}"
-          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/MacOS/nanoctl-app'
-          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/MacOS/nanoctl'
-          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
-          unzip -p dist/nanoctl-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'nanoctl.app/Contents/MacOS/nanoctl-app'
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'nanoctl.app/Contents/MacOS/nanoctl'
+          unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'nanoctl.app/Contents/_CodeSignature/CodeResources'
+          unzip -p dist/nanoctl-macos-arm64.zip 'nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
           unzip -l dist/nanoctl-ios.ipa | grep -F 'Payload/Nanoctl.app/Info.plist' >/dev/null
 
   publish:
@@ -120,6 +122,8 @@ jobs:
             install.ps1
             nanoctl-macos-arm64.zip
             nanoctl-macos-arm64.zip.sha256
+            nanoctl-macos-arm64.dmg
+            nanoctl-macos-arm64.dmg.sha256
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
             nanoctl-ios.ipa

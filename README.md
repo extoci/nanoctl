@@ -27,14 +27,19 @@ irm https://extoci.lol/nanoctl/install.ps1 | iex
 
 ### macOS (Apple Silicon)
 
-Run in Terminal as your normal user (not `sudo`):
+Download `nanoctl-macos-arm64.dmg` from
+[Releases](https://github.com/extoci/nanoctl/releases), open it and drag nanoctl to
+Applications. nanoctl is not notarized by Apple, so the first time you open it, go to
+**System Settings → Privacy & Security** and choose **Open Anyway**.
+
+Or run this in Terminal as your normal user (not `sudo`), which skips that step and
+adds the `nanoctl` command:
 
 ```sh
 curl -fsSL https://extoci.lol/nanoctl/install | sh
 ```
 
-This puts `Nanoctl.app` in Applications and adds the `nanoctl` command. Allow
-**Screen Recording** and **Accessibility** when macOS asks.
+Allow **Screen Recording** and **Accessibility** when macOS asks. Updates keep them.
 
 nanoctl updates itself. `nanoctl update` does it now, `nanoctl service` manages
 background startup, `nanoctl url` prints this computer's address and

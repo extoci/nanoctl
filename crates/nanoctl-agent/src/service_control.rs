@@ -229,6 +229,7 @@ fn write_lock_owner(lock: &mut File) {
     let _ = lock.set_len(0);
     let _ = lock.seek(SeekFrom::Start(0));
     let _ = writeln!(lock, "pid={}", std::process::id());
+    let _ = writeln!(lock, "version={}", env!("CARGO_PKG_VERSION"));
     let _ = lock.flush();
 }
 
@@ -681,6 +682,15 @@ pub(crate) fn service_is_running_default() -> Result<bool> {
     service_is_running(&ServiceControlPaths::default()?)
 }
 
+/// Whether the running host is this version. Hosts up to 3.1.0-alpha.5 do not say.
+#[cfg(target_os = "macos")]
+pub(crate) fn running_version_is_current() -> Result<bool> {
+    let owner = std::fs::read_to_string(ServiceControlPaths::default()?.service_lock)?;
+    Ok(owner
+        .lines()
+        .any(|line| line.strip_prefix("version=") == Some(env!("CARGO_PKG_VERSION"))))
+}
+
 fn service_is_running(paths: &ServiceControlPaths) -> Result<bool> {
     let service_lock = paths.open_lock(&paths.service_lock)?;
     let state = try_lock(&service_lock).context("cannot inspect the nanoctl background agent")?;
@@ -1071,7 +1081,14 @@ mod tests {
         };
         drop(control);
         let owner = std::fs::read_to_string(&paths.service_lock).expect("read lock owner");
-        assert_eq!(owner, format!("pid={}\n", std::process::id()));
+        assert_eq!(
+            owner,
+            format!(
+                "pid={}\nversion={}\n",
+                std::process::id(),
+                env!("CARGO_PKG_VERSION")
+            )
+        );
 
         assert!(matches!(
             ServiceControl::acquire_with_paths(paths).expect("reacquire after clean drop"),
