@@ -774,11 +774,34 @@ function start(offers, sound) {
   };
 }
 
-fullscreen.onclick = () =>
-  $("main")
-    .requestFullscreen()
-    .then(() => canvas.focus())
-    .catch(() => (fullscreen.hidden = true));
+// Keep the toolbar in the fullscreen subtree without resizing the video when it opens.
+const toolbar = $("#toolbar-toggle");
+function collapseToolbar() {
+  toolbar.setAttribute("aria-expanded", "false");
+}
+toolbar.onclick = () => {
+  const opening = toolbar.getAttribute("aria-expanded") !== "true";
+  toolbar.setAttribute("aria-expanded", String(opening));
+  if (opening) toolbar.focus();
+  else canvas.focus();
+};
+canvas.addEventListener("focus", collapseToolbar);
+document.addEventListener("pointerlockchange", () => {
+  document.body.classList.toggle("locked", document.pointerLockElement === canvas);
+});
+document.addEventListener("fullscreenchange", () => {
+  collapseToolbar();
+  fullscreen.textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
+  if (!canvas.hidden) canvas.focus();
+});
+fullscreen.onclick = async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.body.requestFullscreen();
+  } catch {
+    canvas.focus();
+  }
+};
 try {
   if (!window.isSecureContext) throw Error("Open the host over HTTPS.");
   if (!window.WebTransport || !window.VideoDecoder)
