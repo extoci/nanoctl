@@ -36,6 +36,11 @@ downloads the release, checks it, swaps both programs and restores the old ones 
 the new host doesn't start. An open window restarts itself once nobody is connected
 through it.
 
+The button shows the download percentage and the current step. The host program and
+the installer write these to `update.json` in nanoctl's folder. If an update fails,
+settings show the reason. On Windows, `update.log` beside it has the installer's full
+output, and the debug report includes the end of it.
+
 ## Playing another computer
 
 The handle on the right edge opens the controls beside the picture: picture limits,

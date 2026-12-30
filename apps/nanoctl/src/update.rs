@@ -54,6 +54,11 @@ impl Update {
             }));
         }
     }
+    pub fn sample(&mut self, step: Step) {
+        self.ready = Some("3.1.0-alpha.3".into());
+        self.since = Some(0.);
+        self.follow(Some(step), 0.);
+    }
     /// What the button says while it runs.
     pub fn label(&self) -> String {
         match &self.step {

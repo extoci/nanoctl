@@ -771,18 +771,15 @@ fn version(wide: f32, s: &State) -> El {
     let u = &s.update;
     let about = match &u.ready {
         _ if u.busy() => u.about(s.viewer.is_some()).into(),
-        _ if u.failed.is_some() => format!(
-            "The update didn’t finish. {}",
-            u.failed.as_deref().unwrap_or_default()
-        ),
+        _ if u.failed.is_some() => {
+            format!("Update failed: {}", u.failed.as_deref().unwrap_or_default())
+        }
         Some(version) => format!("Version {version} is ready."),
         None if u.checking() => "Looking for updates…".into(),
         None => "Checks for updates by itself.".to_owned(),
     };
     let button = if u.busy() {
-        home::small(u.label(), false)
-            .key("updating")
-            .disabled(true)
+        home::small(u.label(), false).key("updating").disabled(true)
     } else if u.ready.is_some() {
         home::small("Update", true)
             .key("update")
