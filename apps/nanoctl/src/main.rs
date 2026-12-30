@@ -18,6 +18,9 @@ mod setup;
 mod setup_protocol;
 mod store;
 mod stream;
+#[path = "../../../crates/nanoctl-agent/src/timeline.rs"]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod timeline;
 mod update;
 #[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
 #[allow(dead_code)]

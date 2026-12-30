@@ -407,6 +407,61 @@ pub struct PipelineStats {
 }
 
 impl PipelineStats {
+    /// Sample on the control tick, even if video production itself is stuck.
+    pub fn sample_timeline(&self, timeline: &crate::timeline::Session) {
+        let counters = [
+            (
+                "frames_captured",
+                Some(self.frames_captured.load(Ordering::Relaxed)),
+            ),
+            (
+                "skipped_unchanged",
+                Some(self.skipped_unchanged.load(Ordering::Relaxed)),
+            ),
+            (
+                "encode_attempts",
+                Some(self.encode_attempts.load(Ordering::Relaxed)),
+            ),
+            (
+                "frames_encoded",
+                Some(self.frames_encoded.load(Ordering::Relaxed)),
+            ),
+            ("bytes_sent", Some(self.bytes_sent.load(Ordering::Relaxed))),
+            (
+                "backpressure_skips",
+                Some(self.backpressure_skips.load(Ordering::Relaxed)),
+            ),
+            (
+                "udp_backpressure_events",
+                Some(self.udp_backpressure_events.load(Ordering::Relaxed)),
+            ),
+            (
+                "target_fps",
+                Some(u64::from(self.target_fps.load(Ordering::Relaxed))),
+            ),
+            (
+                "target_kbps",
+                Some(u64::from(self.target_kbps.load(Ordering::Relaxed))),
+            ),
+            (
+                "encoded_width",
+                Some(u64::from(self.encoded_width.load(Ordering::Relaxed))),
+            ),
+            (
+                "encoded_height",
+                Some(u64::from(self.encoded_height.load(Ordering::Relaxed))),
+            ),
+        ];
+        let row = timeline.sample("host.video", &counters);
+        if crate::flight_recorder::enabled() {
+            crate::flight_recorder::record_json(
+                "session",
+                "session.sample",
+                serde_json::json!({"sample": row}),
+            );
+        }
+    }
+
     fn log(&self) {
         tracing::info!(
             desktop_updates = self.desktop_updates.load(Ordering::Relaxed),

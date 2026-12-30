@@ -231,6 +231,8 @@ mod setup_protocol;
 mod supervisor;
 mod tailnet;
 mod terminal;
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+mod timeline;
 mod tls;
 #[cfg(all(windows, feature = "media"))]
 mod tray;

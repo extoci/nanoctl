@@ -226,6 +226,9 @@ final class Session {
     private var task: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    // Same numeric schema as the desktop viewer. Kept after disconnect.
+    private var recentSamples: [String] = []
+    private var sampleStart: TimeInterval = 0
     private var statsTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var pathMonitorGeneration = UUID()
@@ -455,7 +458,7 @@ final class Session {
         let devices = controllers.map {
             "Controller \($0.slot) \($0.recognition) → \($0.hostDevice) · \($0.batteryLabel) · \($0.capabilities.joined(separator: ", "))"
         }
-        let client = ([BuildInfo.versionLine, state] + devices + [AppLog.shared.text()]).joined(separator: "\n")
+        let client = ([BuildInfo.versionLine, state] + devices + recentSamples + [AppLog.shared.text()]).joined(separator: "\n")
         return await DebugReport.collect(client: client, base: endpoint?.base, network: network)
     }
 
@@ -1336,6 +1339,8 @@ final class Session {
             try Self.checkHost(host)
             current.lastProgress = Date()
             current.id = id
+            recentSamples.removeAll(keepingCapacity: true)
+            sampleStart = ProcessInfo.processInfo.systemUptime
             current.host = host
             FlightRecorder.shared.setSessionId(id)
             if FlightRecorder.isEnabled {
@@ -1636,6 +1641,25 @@ final class Session {
                                                 ? current.routeLabel ?? "tailnet" : "direct",
                                             lossPercent: loss * 100, decoder: "VideoToolbox", dropped: status.dropped)
         if status.width > 0, status.height > 0 { diagnostics.resolution = "\(status.width)×\(status.height)" }
+        let prefix = current.id?.split(separator: "-").first
+        let session = prefix.flatMap { $0.count == 8 ? UInt32($0, radix: 16) : nil }
+        let metrics: [String: Int] = [
+            "fed": Int(wire.fed), "decoded": Int(status.decoded),
+            "keyframe_requests": Int(wire.kfRequests), "kbps": bitrateKbps,
+            "width": Int(status.width), "height": Int(status.height),
+            "lost_in_window": Int(lost), "fec_recovered": Int(wire.fecRecovered),
+        ]
+        var row: [String: Any] = [
+            "schema": 1, "event": "viewer.video", "metrics": metrics,
+            "epoch_ms": Int(Date().timeIntervalSince1970 * 1000),
+            "elapsed_ms": Int((now - sampleStart) * 1000),
+        ]
+        row["session"] = session
+        if let data = try? JSONSerialization.data(withJSONObject: row) {
+            if recentSamples.count == 60 { recentSamples.removeFirst() }
+            recentSamples.append(String(decoding: data, as: UTF8.self))
+        }
+        FlightRecorder.shared.record(cat: "session", event: "session.sample", fields: ["sample": row])
         statsLine = diagnostics.overlayText
         onChange?()
         directUdpSlot.flushGamepadSamples()
