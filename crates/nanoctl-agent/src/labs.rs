@@ -32,9 +32,6 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
-#[cfg(all(windows, feature = "media", feature = "udp"))]
-pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
-
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
@@ -50,14 +47,6 @@ static ELEMENTS: &[Element] = &[
         title: "Open the desktop in a browser",
         description: "Open /viewer at the host HTTPS address on your tailnet. Use a browser with WebTransport and WebCodecs.",
         tradeoff: "Connecting replaces the current session. Clipboard transfers are text only. The host can try a direct path outside Tailscale unless disabled in config.toml.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media", feature = "udp"))]
-    Element {
-        id: UDP_SEGMENTATION,
-        title: "Send video packets in groups on Windows",
-        description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
-        tradeoff: "Packets can arrive closer together. Loss protection can wake the sender more often.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
