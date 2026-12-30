@@ -249,6 +249,10 @@ struct UdpPacer {
 
 impl UdpPacer {
     const HEADROOM: f64 = 1.5;
+    /// Pace on a link that just proved clean. At the normal pace one large frame
+    /// takes most of a frame interval to leave, and the frames behind it wait.
+    /// Going faster than this mostly moves the wait into the network's queue.
+    const CLEAN_HEADROOM: f64 = 2.5;
     const MIN_TARGET_KBPS: u32 = 250;
     const BURST_BYTES: f64 = (4 * (UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17)) as f64;
     const TIMER_CREDIT: Duration = Duration::from_millis(3);
@@ -443,8 +447,18 @@ impl UdpPacer {
         f64::from(kbps.max(Self::MIN_TARGET_KBPS)) * 125.0 * Self::HEADROOM
     }
 
-    fn rate(&self) -> f64 {
-        self.target_bytes_per_second
+    fn clean(&self, now: Instant) -> bool {
+        self.clean_until.is_some_and(|until| now < until)
+            && self.congested_until.is_none_or(|until| now >= until)
+    }
+
+    fn rate(&self, now: Instant) -> f64 {
+        let boost = if self.clean(now) {
+            Self::CLEAN_HEADROOM / Self::HEADROOM
+        } else {
+            1.0
+        };
+        (self.target_bytes_per_second * boost)
             .max(self.frame_floor)
             .max(self.repair_floor)
     }
@@ -475,14 +489,14 @@ impl UdpPacer {
             }
             return Duration::ZERO;
         }
-        let deficit = Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate());
+        let deficit = Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate(now));
         // If the entire tail will fit before the normal timer floor, request
         // just that wait. Every packet still has to earn its own credit.
         if deficit < floor
             && let Some(left) = remaining
         {
             let tail =
-                Duration::from_secs_f64((left.max(bytes) as f64 - self.tokens) / self.rate());
+                Duration::from_secs_f64((left.max(bytes) as f64 - self.tokens) / self.rate(now));
             // Round up past fractional nanoseconds to cover the last byte.
             return (tail + Duration::from_nanos(1))
                 .max(Duration::from_micros(1))
@@ -495,7 +509,7 @@ impl UdpPacer {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.rate()).min(self.credit_ceiling(now));
+        self.tokens = (self.tokens + elapsed * self.rate(now)).min(self.credit_ceiling(now));
         self.last_refill = now;
     }
 
@@ -508,13 +522,11 @@ impl UdpPacer {
 
     fn burst(&self, now: Instant) -> f64 {
         // Preserve throughput when packet spacing is below timer resolution.
-        let base = Self::BURST_BYTES.max(self.rate() * Self::TIMER_CREDIT.as_secs_f64());
+        let base = Self::BURST_BYTES.max(self.rate(now) * Self::TIMER_CREDIT.as_secs_f64());
         // Fresh loss-free media delivery permits frame-sized credit between
         // frames. The normal refill rate still limits sustained traffic. Loss,
         // stale feedback and path changes restore the ordinary packet ceiling.
-        let bursting = self.clean_until.is_some_and(|until| now < until)
-            && self.congested_until.is_none_or(|until| now >= until);
-        if bursting {
+        if self.clean(now) {
             let cap = if self.lan_until.is_some_and(|until| now < until) {
                 self.frame_credit
             } else {
@@ -2275,9 +2287,10 @@ impl UdpVideoSink {
         loop {
             let (delay, rate_bps, can_confirm) = {
                 let mut pacing = self.pacing.lock().unwrap();
+                let now = Instant::now();
                 (
-                    pacing.delay_with_floor(bytes, Instant::now(), floor, remaining),
-                    pacing.rate() as u64,
+                    pacing.delay_with_floor(bytes, now, floor, remaining),
+                    pacing.rate(now) as u64,
                     pacing.startup_window.is_some() && !is_repair,
                 )
             };
@@ -4500,24 +4513,28 @@ mod tests {
         let mut pacer = UdpPacer::new(t0);
         pacer.start_frame(48_000, 20_000, false, t0);
         let base = pacer.burst(t0);
+        let base_rate = pacer.rate(t0);
         for (received, lost, rtt) in [(0, 0, 0), (0, 0, 10)] {
             pacer.note_link_stats(received, lost, rtt, t0);
             assert_eq!(pacer.burst(t0), base);
         }
         pacer.note_link_stats(60, 0, 10, t0);
         assert_eq!(pacer.burst(t0), 48_000.0);
+        assert!(pacer.rate(t0) > base_rate);
         let almost_stale = t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS - Duration::from_millis(1);
         pacer.note_link_stats(0, 0, 10, almost_stale);
         let stale = t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS;
         pacer.refill(stale);
         assert_eq!(pacer.burst(stale), base);
         assert!(pacer.tokens <= base);
+        assert_eq!(pacer.rate(stale), base_rate);
         pacer.note_link_stats(0, 0, 10, stale);
         assert_eq!(pacer.burst(stale), base);
         pacer.note_link_stats(60, 0, 10, stale);
         assert!(pacer.burst(stale) > base);
         pacer.note_link_stats(0, 0, 60, stale);
         assert_eq!(pacer.burst(stale), base);
+        assert_eq!(pacer.rate(stale), base_rate);
         let cooldown = stale + UdpPacer::CONGESTION_MEMORY;
         pacer.note_link_stats(0, 0, 10, cooldown);
         assert_eq!(pacer.burst(cooldown), base);
