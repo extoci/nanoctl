@@ -409,6 +409,7 @@ pub struct PipelineStats {
 impl PipelineStats {
     /// Sample on the control tick, even if video production itself is stuck.
     pub fn sample_timeline(&self, timeline: &crate::timeline::Session) {
+        let usage = crate::usage::sample();
         let counters = [
             (
                 "frames_captured",
@@ -451,6 +452,10 @@ impl PipelineStats {
                 "encoded_height",
                 Some(u64::from(self.encoded_height.load(Ordering::Relaxed))),
             ),
+            ("cpu_ms", usage.cpu_ms),
+            ("computer_cpu_ms", usage.computer_cpu_ms),
+            ("cpu_cores", crate::usage::cores()),
+            ("memory_mb", usage.memory_mb),
         ];
         let row = timeline.sample("host.video", &counters);
         if crate::flight_recorder::enabled() {

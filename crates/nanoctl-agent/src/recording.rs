@@ -749,6 +749,19 @@ struct Second {
     max_rtt_ms: u64,
     target_kbps: u64,
     lost: u64,
+    host_cpu_percent: Option<f64>,
+    computer_cpu_percent: Option<f64>,
+    viewer_cpu_percent: Option<f64>,
+}
+
+/// Use of the whole computer between two session samples, as Task Manager shows it.
+fn cpu_percent(previous: &Value, now: &Value, counter: &str) -> Option<f64> {
+    let passed = |a: &Value, b: &Value| b.as_u64()?.checked_sub(a.as_u64()?);
+    let elapsed = passed(&previous["elapsed_ms"], &now["elapsed_ms"]).filter(|ms| *ms > 0)?;
+    let used = passed(&previous["metrics"][counter], &now["metrics"][counter])?;
+    let cores = now["metrics"]["cpu_cores"].as_u64().filter(|n| *n > 0)?;
+    (previous["session"] == now["session"])
+        .then(|| (used as f64 * 1000.0 / (elapsed * cores) as f64).round() / 10.0)
 }
 
 #[derive(Default)]
@@ -811,6 +824,8 @@ struct Summary {
     problems: BTreeMap<String, u64>,
     host_events: u64,
     phone_events: u64,
+    host_sample: Value,
+    viewer_sample: Value,
 }
 
 impl Summary {
@@ -828,6 +843,8 @@ impl Summary {
             problems: BTreeMap::new(),
             host_events: 0,
             phone_events: 0,
+            host_sample: Value::Null,
+            viewer_sample: Value::Null,
         }
     }
 
@@ -885,6 +902,16 @@ impl Summary {
             "udp.link_stats" => {
                 self.second(at).lost += value["lost"].as_u64().unwrap_or_default();
             }
+            "session.sample" => {
+                let sample = &value["sample"];
+                let previous = std::mem::replace(&mut self.host_sample, sample.clone());
+                self.sample("host_memory_mb", &sample["metrics"]["memory_mb"]);
+                let second = self.second(at);
+                second.host_cpu_percent =
+                    cpu_percent(&previous, sample, "cpu_ms").or(second.host_cpu_percent);
+                second.computer_cpu_percent = cpu_percent(&previous, sample, "computer_cpu_ms")
+                    .or(second.computer_cpu_percent);
+            }
             "log.warn" | "log.error" => {
                 let message = value["message"].as_str().unwrap_or_default().to_owned();
                 *self.problems.entry(message).or_default() += 1;
@@ -910,6 +937,14 @@ impl Summary {
             "video.render_complete" => {
                 self.shown_at.push(at);
                 self.second(at).shown += 1;
+            }
+            "session.sample" => {
+                let sample = &value["sample"];
+                let previous = std::mem::replace(&mut self.viewer_sample, sample.clone());
+                self.sample("ios_memory_mb", &sample["metrics"]["memory_mb"]);
+                let second = self.second(at);
+                second.viewer_cpu_percent =
+                    cpu_percent(&previous, sample, "cpu_ms").or(second.viewer_cpu_percent);
             }
             "udp.rtt_sample" => {
                 if let Some(rtt) = self.sample("ios_rtt_ms", &value["rtt_ms"]) {
@@ -961,8 +996,18 @@ impl Summary {
                 )
             })
             .collect();
+        let average = |percent: fn(&Second) -> Option<f64>| {
+            let values: Vec<f64> = self.seconds.values().filter_map(percent).collect();
+            (!values.is_empty())
+                .then(|| (values.iter().sum::<f64>() / values.len() as f64 * 10.0).round() / 10.0)
+        };
         json!({
             "event": "dump.summary",
+            "average_cpu_percent": {
+                "host": average(|s| s.host_cpu_percent),
+                "host_computer": average(|s| s.computer_cpu_percent),
+                "viewer": average(|s| s.viewer_cpu_percent),
+            },
             "coverage": {"host": self.host.json(self.host_events), "viewer": self.viewer.json(self.phone_events)},
             "seconds": (ended_ms.saturating_sub(self.start)) as f64 / 1000.0,
             "freezes": self.freezes(),
@@ -981,6 +1026,8 @@ impl Summary {
                 "encoded_fps": s.encoded, "shown_fps": s.shown, "sent_kbps": s.sent_bytes * 8 / 1000,
                 "target_kbps": s.target_kbps, "max_encode_us": s.max_encode_us,
                 "max_rtt_ms": s.max_rtt_ms, "lost_frames": s.lost,
+                "host_cpu_percent": s.host_cpu_percent, "computer_cpu_percent": s.computer_cpu_percent,
+                "viewer_cpu_percent": s.viewer_cpu_percent,
             })
         })
     }
@@ -1019,6 +1066,13 @@ mod tests {
             let encode = if frame == 60 { 40_000 } else { 3_000 };
             host += &format!(
                 "{{\"role\":\"host\",\"event\":\"video.frame\",\"epoch_ms\":{at},\"frame_id\":{frame},\"encode_us\":{encode},\"target_kbps\":9000}}\n{{\"role\":\"host\",\"event\":\"video.transport\",\"epoch_ms\":{at},\"frame_id\":{frame},\"bytes_sent\":1000,\"send_us\":10}}\n"
+            );
+        }
+        // Two of eight cores for a second, then a new session starts its clock over.
+        for (session, elapsed, cpu) in [(1, 1_000, 500), (1, 2_000, 2_500), (2, 1_000, 2_600)] {
+            let at = id + 1_500 + cpu;
+            host += &format!(
+                "{{\"role\":\"host\",\"event\":\"session.sample\",\"epoch_ms\":{at},\"sample\":{{\"session\":{session},\"elapsed_ms\":{elapsed},\"metrics\":{{\"cpu_ms\":{cpu},\"cpu_cores\":8}}}}}}\n"
             );
         }
         host += "{\"role\":\"host\",\"event\":\"torn";
@@ -1065,7 +1119,9 @@ mod tests {
         let summary = &lines[1];
         assert_eq!(summary["coverage"]["viewer"]["reported_drops"], 12);
         assert_eq!(summary["coverage"]["viewer"]["size_limit"], true);
-        assert_eq!(summary["coverage"]["host"]["events"], 240);
+        assert_eq!(summary["coverage"]["host"]["events"], 243);
+        assert_eq!(summary["average_cpu_percent"]["host"], 25.0);
+        assert!(summary["average_cpu_percent"]["viewer"].is_null());
         let freezes = summary["freezes"].as_array().unwrap();
         assert_eq!(
             freezes.len(),

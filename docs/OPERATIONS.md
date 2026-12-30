@@ -378,7 +378,9 @@ Ctrl+C also stops the agent. The file then has only host events.
 
 The file starts with `dump.summary` (freezes, timing percentiles, slowest frames,
 warnings) and one `dump.second` line per second. The `nanoctl debug` report and
-every event follow. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
+every event follow. CPU use is a share of the whole computer or phone, as Task Manager shows
+it: `host_cpu_percent` is nanoctl, `computer_cpu_percent` is everything on the host (Windows
+only) and `viewer_cpu_percent` is the iPhone app. The summary has the averages. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
 newest five are kept.
 
 The file has no pixels, audio, typed text, clipboard contents or credentials. It
