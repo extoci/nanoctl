@@ -51,6 +51,17 @@ fn installed_app_path() -> Result<PathBuf> {
     Ok(install_root()?.join("nanoctl-app.exe"))
 }
 
+/// Whether the installed window is the one that came with this program.
+pub(crate) fn app_is_current() -> bool {
+    #[cfg(windows)]
+    if let Some(app) = APP {
+        return installed_app_path()
+            .and_then(|path| Ok(fs::read(path)?))
+            .is_ok_and(|installed| installed == app);
+    }
+    true
+}
+
 /// Downloads wait here until they are installed.
 #[cfg(windows)]
 pub(crate) fn update_staging_root() -> Result<PathBuf> {
@@ -374,7 +385,19 @@ pub(crate) async fn run_install(
 ) -> Result<()> {
     #[cfg(windows)]
     {
-        windows_impl::run_install(options, explicit_config, default_config).await
+        use crate::update_progress::{self, Step};
+        let updating = crate::service_manager::env_flag("NANOCTL_UPDATE");
+        if updating {
+            update_progress::write(&Step::Installing);
+        }
+        let result = windows_impl::run_install(options, explicit_config, default_config).await;
+        if updating {
+            match &result {
+                Ok(()) => update_progress::write(&Step::Done),
+                Err(error) => update_progress::fail(&format!("{error:#}")),
+            }
+        }
+        result
     }
     #[cfg(not(windows))]
     {
@@ -1756,6 +1779,9 @@ Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -Xml $xml -Force
             if leave_stopped {
                 check_health(&binary_path, &config_path, &log_path)?;
             } else {
+                if crate::service_manager::env_flag("NANOCTL_UPDATE") {
+                    crate::update_progress::write(&crate::update_progress::Step::Starting);
+                }
                 start_and_verify_agent(
                     &ready_path,
                     &binary_path,

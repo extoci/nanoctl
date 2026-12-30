@@ -7,6 +7,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Another program can have the log open, such as the updater of an older version.
+# That must never keep the host from starting.
+function Write-Log([string]$Message) {
+  try { Add-Content -LiteralPath $LogPath -Value $Message } catch { }
+}
 Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
@@ -108,7 +113,7 @@ public static class NanoctlJob {
 "@
 
 try {
-  Add-Content -LiteralPath $LogPath -Value "headless runner started"
+  Write-Log "headless runner started"
   Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
   $arguments = '--config "{0}" --log-file "{1}" --ready-file "{2}" --ready-token "{3}" run' -f `
     $ConfigPath, $LogPath, $ReadyPath, $ReadyToken
@@ -116,9 +121,9 @@ try {
   do {
     $exitCode = [NanoctlJob]::Run($BinaryPath, $arguments)
   } while ($exitCode -eq 75)
-  Add-Content -LiteralPath $LogPath -Value "headless runner child exited with code $exitCode"
+  Write-Log "headless runner child exited with code $exitCode"
   exit $exitCode
 } catch {
-  Add-Content -LiteralPath $LogPath -Value "headless runner error: $_"
+  Write-Log "headless runner error: $_"
   exit 1
 }

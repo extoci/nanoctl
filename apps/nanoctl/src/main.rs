@@ -19,6 +19,9 @@ mod setup_protocol;
 mod store;
 mod stream;
 mod update;
+#[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
+#[allow(dead_code)]
+mod update_progress;
 mod viewer;
 
 // Connecting, decoding, sound and input. Linux builds the interface only, for headless checks.

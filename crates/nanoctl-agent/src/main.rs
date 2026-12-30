@@ -236,6 +236,8 @@ mod tls;
 mod tray;
 mod udp_transport;
 mod update;
+#[allow(dead_code)]
+mod update_progress;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod vigem_ds4;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
@@ -811,14 +813,7 @@ async fn run(cli: Cli) -> Result<()> {
                             }
                         }
                     }
-                    service::run(
-                        config,
-                        control,
-                        cli.ready_file,
-                        cli.ready_token,
-                        cli.log_file.clone(),
-                    )
-                    .await?;
+                    service::run(config, control, cli.ready_file, cli.ready_token).await?;
                 }
                 service_control::StartOutcome::AlreadyRunning => {
                     if cli.ready_file.is_some() {

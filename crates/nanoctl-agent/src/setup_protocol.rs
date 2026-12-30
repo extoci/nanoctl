@@ -44,6 +44,9 @@ pub struct Hosting {
     pub running: bool,
     /// Only known while it is running.
     pub at_sign_in: bool,
+    /// It was shared before, so turning it on again needs no setup.
+    #[serde(default)]
+    pub set_up: bool,
 }
 
 /// One Labs Element, as the settings screen shows it.
