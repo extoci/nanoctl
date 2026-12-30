@@ -653,7 +653,11 @@ impl Iterator for Lines<'_> {
             let Some(host_ms) = value[key].as_u64() else {
                 continue;
             };
-            if self.range.contains(&host_ms) {
+            // The desktop writer drains *after* the host stops. Its receipt belongs
+            // to this recording-specific upload, outside the video time window.
+            if self.range.contains(&host_ms)
+                || (self.stamped && value["event"] == "viewer.recording_end")
+            {
                 let text = String::from_utf8_lossy(&bytes).trim().to_owned();
                 return Some(Line {
                     host_ms,
@@ -666,7 +670,8 @@ impl Iterator for Lines<'_> {
 }
 
 const README: &str = "One JSON object per line. host_ms is Unix time on the host clock for both \
-sides, so sort and join on it. role is host or ios. Phone clock error is about half the ping. \
+sides, so sort and join on it. role ios means viewer, including desktop. Check platform. \
+Read coverage first. Missing events do not prove a stage stalled. Clock alignment is approximate. \
 Join host frames with video.transport: frame_id gives udp_seq, which is frame_id on the phone. \
 Start with dump.summary, then dump.second (one line per second), then the events around the worst \
 moments. dump.report has the setup and the normal log.";
@@ -700,6 +705,10 @@ fn write_dump(
                 write_with_time(&mut writer, line.host_ms, &line.text)?;
             } else {
                 let line = phone.next().unwrap();
+                if line.value["event"] == "viewer.recording_end" {
+                    summary.viewer.receipt(&line.value);
+                    continue;
+                }
                 summary.phone(line.host_ms, &line.value);
                 writer.write_all(line.text.as_bytes())?;
                 writer.write_all(b"\n")?;
@@ -712,6 +721,8 @@ fn write_dump(
         header(json!({
             "event": "dump.header", "read_me": README, "version": env!("CARGO_PKG_VERSION"),
             "started_ms": id, "ended_ms": ended_ms, "has_phone_events": summary.phone_events > 0,
+            "has_viewer_events": summary.phone_events > 0, "schema_version": 2,
+            "privacy": "Private: may contain names, addresses, logins and file paths.",
         }))?;
         header(summary.summary(ended_ms))?;
         for second in summary.seconds() {
@@ -740,7 +751,56 @@ struct Second {
     lost: u64,
 }
 
+#[derive(Default)]
+struct Coverage {
+    reported_drops: u64,
+    sequence_gaps: u64,
+    previous: Option<u64>,
+    size_limit: Option<bool>,
+    platform: Option<&'static str>,
+}
+
+impl Coverage {
+    fn observe(&mut self, value: &Value) {
+        self.platform = match value["platform"].as_str() {
+            Some("windows") => Some("windows"),
+            Some("macos") => Some("macos"),
+            _ if value["build"]["os"] == "iOS" => Some("ios"),
+            _ => self.platform,
+        };
+        if value["event"] == "telemetry.dropped" {
+            self.add_drops(value);
+        }
+        if let Some(seq) = value["seq"].as_u64()
+            && let Some(prev) = self.previous.replace(seq)
+        {
+            self.sequence_gaps = self
+                .sequence_gaps
+                .saturating_add(seq.saturating_sub(prev).saturating_sub(1));
+        }
+    }
+
+    fn add_drops(&mut self, value: &Value) {
+        self.reported_drops = self
+            .reported_drops
+            .saturating_add(value["dropped_count"].as_u64().unwrap_or_default());
+    }
+
+    fn receipt(&mut self, value: &Value) {
+        self.add_drops(value);
+        self.size_limit = Some(self.size_limit.unwrap_or(false) || value["size_limit"] == true);
+    }
+
+    fn json(&self, events: u64) -> Value {
+        json!({"events": events, "reported_drops": self.reported_drops,
+            "sequence_gaps": self.sequence_gaps, "size_limit": self.size_limit,
+            "platform": self.platform})
+    }
+}
+
 struct Summary {
+    host: Coverage,
+    viewer: Coverage,
     start: u64,
     seconds: BTreeMap<u64, Second>,
     samples: BTreeMap<&'static str, Vec<u64>>,
@@ -757,6 +817,8 @@ impl Summary {
     fn new(start: u64) -> Self {
         Self {
             start,
+            host: Coverage::default(),
+            viewer: Coverage::default(),
             seconds: BTreeMap::new(),
             samples: BTreeMap::new(),
             counts: BTreeMap::new(),
@@ -791,6 +853,7 @@ impl Summary {
     }
 
     fn host(&mut self, at: u64, value: &Value) {
+        self.host.observe(value);
         self.host_events += 1;
         self.count("host", value);
         match value["event"].as_str().unwrap_or_default() {
@@ -831,6 +894,7 @@ impl Summary {
     }
 
     fn phone(&mut self, at: u64, value: &Value) {
+        self.viewer.observe(value);
         self.phone_events += 1;
         self.count("ios", value);
         match value["event"].as_str().unwrap_or_default() {
@@ -899,6 +963,7 @@ impl Summary {
             .collect();
         json!({
             "event": "dump.summary",
+            "coverage": {"host": self.host.json(self.host_events), "viewer": self.viewer.json(self.phone_events)},
             "seconds": (ended_ms.saturating_sub(self.start)) as f64 / 1000.0,
             "freezes": self.freezes(),
             "timings": timings,
@@ -973,6 +1038,8 @@ mod tests {
                 id + at + 5_000
             );
         }
+        // The writer's terminal receipt can arrive well after the host stops.
+        phone += r#"{"role":"ios","event":"viewer.recording_end","epoch_ms":1020000,"dropped_count":12,"size_limit":true}"#;
         assert!(append_phone_in(&paths, id, -5_000, false, &phone).is_err());
         std::fs::write(paths.started(id), b"").unwrap();
         assert!(append_phone_in(&paths, id, -5_000, true, &phone).unwrap() > 60);
@@ -996,6 +1063,9 @@ mod tests {
         assert_eq!(lines[0]["event"], "dump.header");
         assert_eq!(lines[0]["has_phone_events"], true);
         let summary = &lines[1];
+        assert_eq!(summary["coverage"]["viewer"]["reported_drops"], 12);
+        assert_eq!(summary["coverage"]["viewer"]["size_limit"], true);
+        assert_eq!(summary["coverage"]["host"]["events"], 240);
         let freezes = summary["freezes"].as_array().unwrap();
         assert_eq!(
             freezes.len(),

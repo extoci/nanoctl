@@ -331,17 +331,17 @@ impl Drop for Stream {
             link.disconnect();
         }
         // The other computer keeps recording for a minute after we leave, so our half still fits.
-        if recorder::active().is_some()
-            && let Some(base) = self.base.get().cloned()
+        if let Some(base) = self.base.get().cloned()
+            && let Some(recording) = recorder::take()
         {
-            std::thread::spawn(move || upload(&base));
+            std::thread::spawn(move || upload(&base, recording));
         }
     }
 }
 
 /// Send this computer's half of a finished recording.
-fn upload(base: &str) -> bool {
-    recorder::end().is_some_and(|(id, file)| {
+fn upload(base: &str, recording: recorder::Recording) -> bool {
+    recording.finish().is_some_and(|(id, file)| {
         helper::ask(
             &[
                 "send-recording",
@@ -690,13 +690,13 @@ async fn run(
             }
             // It can also say this right before it hears that we want one.
             Event::Recording(None) => {
-                if recorder::active().is_some()
-                    && let Some(base) = base.get().cloned()
+                if let Some(base) = base.get().cloned()
+                    && let Some(recording) = recorder::take()
                 {
                     out.send(Update::Log(Log::Saving));
                     let out = out.clone();
                     std::thread::spawn(move || {
-                        let sent = upload(&base);
+                        let sent = upload(&base, recording);
                         out.send(Update::Log(if sent { Log::Saved } else { Log::Failed }));
                     });
                 }
