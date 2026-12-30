@@ -355,6 +355,10 @@ final class UdpTransport {
         return Double(delta)
     }
 
+    /// Receives kept waiting at once. With only one, every packet of a burst
+    /// waits for the previous one to be handled and asked for again.
+    private static let receiveDepth = 32
+
     static func makeParameters() -> NWParameters {
         let params = NWParameters.udp
         params.serviceClass = .interactiveVoice
@@ -441,7 +445,9 @@ final class UdpTransport {
             case .ready:
                 self.log.info(isRebind ? "UDP rebound socket ready; migrating session token" : "UDP socket ready; sending HELLO")
                 self.startHelloLoop(for: conn, generation: generation, isRebind: isRebind)
-                self.receiveNext(for: conn, generation: generation)
+                conn.batch {
+                    for _ in 0..<Self.receiveDepth { self.receiveNext(for: conn, generation: generation) }
+                }
             case .failed(let error):
                 self.log.error("UDP connection failed: \(error.localizedDescription)")
                 let now = Self.monotonicNowMs()
