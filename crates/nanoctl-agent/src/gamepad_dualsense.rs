@@ -69,13 +69,12 @@ const DEVICE_DESCRIPTOR: [u8; 18] = [
     0x00, 0x01, // bcdDevice 1.00
     1,    // iManufacturer
     2,    // iProduct
-    3,    // iSerialNumber
+    0,    // iSerialNumber (a real one has none)
     1,    // bNumConfigurations
 ];
 
-/// Sony DualSense USB HID report descriptor (supports Input 0x01 64B with
-/// 6 axes, 4-bit D-pad hat, 14 buttons, and vendor telemetry; Output 0x02 48B;
-/// and Feature reports 0x05/0x09/0x20).
+/// The report descriptor of a real wired DualSense, byte for byte. Sony's
+/// controller library, which many games use, is picky about it.
 const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x05, // Usage (Game Pad)
@@ -110,49 +109,52 @@ const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x75, 0x04, //   Report Size (4)
     0x95, 0x01, //   Report Count (1)
     0x81, 0x42, //   Input (Data,Var,Abs,Null)
-    // Byte 8 high nibble + Byte 9 + Byte 10 low 2 bits: 14 Buttons
+    // Byte 8 high nibble + Byte 9 + Byte 10 low 3 bits: 15 Buttons
     0x65, 0x00, //   Unit (None)
     0x05, 0x09, //   Usage Page (Button)
     0x19, 0x01, //   Usage Minimum (1)
-    0x29, 0x0e, //   Usage Maximum (14)
+    0x29, 0x0f, //   Usage Maximum (15)
     0x15, 0x00, //   Logical Minimum (0)
     0x25, 0x01, //   Logical Maximum (1)
     0x75, 0x01, //   Report Size (1)
-    0x95, 0x0e, //   Report Count (14)
+    0x95, 0x0f, //   Report Count (15)
     0x81, 0x02, //   Input (Data,Var,Abs)
-    // Byte 10 high 6 bits: Vendor Defined padding
+    // Byte 10 high 5 bits + Byte 11: vendor defined
     0x06, 0x00, 0xff, // Usage Page (Vendor Defined 0xFF00)
     0x09, 0x21, //   Usage (0x21)
-    0x75, 0x06, //   Report Size (6)
-    0x95, 0x01, //   Report Count (1)
+    0x95, 0x0d, //   Report Count (13)
     0x81, 0x02, //   Input (Data,Var,Abs)
-    // Bytes 11..63: Vendor Defined (IMU, timestamp, 2-finger touchpad, battery)
+    // Bytes 12..63: sequence, IMU, timestamp, 2-finger touchpad, battery
+    0x06, 0x00, 0xff, // Usage Page (Vendor Defined 0xFF00)
     0x09, 0x22, //   Usage (0x22)
     0x15, 0x00, //   Logical Minimum (0)
     0x26, 0xff, 0x00, // Logical Maximum (255)
     0x75, 0x08, //   Report Size (8)
-    0x95, 0x35, //   Report Count (53) -> total 63 bytes + 1 ID = 64 bytes
+    0x95, 0x34, //   Report Count (52)
     0x81, 0x02, //   Input (Data,Var,Abs)
-    // Output Report 0x02 (47 payload bytes + 1 report ID = 48 bytes)
-    0x85, 0x02, //   Report ID (2)
-    0x09, 0x23, //   Usage (0x23)
-    0x95, 0x2f, //   Report Count (47)
-    0x91, 0x02, //   Output (Data,Var,Abs)
-    // Feature Report 0x05 (IMU calibration, 40 payload bytes)
-    0x85, 0x05, //   Report ID (5)
-    0x09, 0x24, //   Usage (0x24)
-    0x95, 0x28, //   Report Count (40)
-    0xb1, 0x02, //   Feature (Data,Var,Abs)
-    // Feature Report 0x09 (MAC / pairing info, 19 payload bytes)
-    0x85, 0x09, //   Report ID (9)
-    0x09, 0x25, //   Usage (0x25)
-    0x95, 0x13, //   Report Count (19)
-    0xb1, 0x02, //   Feature (Data,Var,Abs)
-    // Feature Report 0x20 (Firmware info, 63 payload bytes)
-    0x85, 0x20, //   Report ID (32)
-    0x09, 0x26, //   Usage (0x26)
-    0x95, 0x3f, //   Report Count (63)
-    0xb1, 0x02, //   Feature (Data,Var,Abs)
+    // Output report 0x02 (47 bytes)
+    0x85, 0x02, 0x09, 0x23, 0x95, 0x2f, 0x91, 0x02,
+    // Feature reports: ID, usage, length without the ID
+    0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02, // Motion calibration
+    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, //
+    0x85, 0x09, 0x09, 0x24, 0x95, 0x13, 0xb1, 0x02, // Addresses
+    0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02, //
+    0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02, // Firmware
+    0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02, //
+    0x85, 0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02, //
+    0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02, //
+    0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02, //
+    0x85, 0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0xf2, 0x09, 0x32, 0x95, 0x0f, 0xb1, 0x02, //
+    0x85, 0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02, //
+    0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, //
     0xc0, // End Collection
 ];
 
@@ -259,7 +261,7 @@ fn encode_input(
     report: PadReport,
     extended: &ExtendedPadState,
     tracking: [u8; 2],
-    counter: u8,
+    counter: u32,
     elapsed: Duration,
 ) -> [u8; 64] {
     let mut out = [0; 64];
@@ -268,9 +270,10 @@ fn encode_input(
     out[0] = 0x01;
     out[1..5].copy_from_slice(&pad.sticks);
     out[5..7].copy_from_slice(&pad.triggers);
-    out[7] = counter;
+    out[7] = counter as u8;
     out[8..10].copy_from_slice(&pad.buttons.to_le_bytes());
     out[10] = pad.special;
+    out[12..16].copy_from_slice(&counter.to_le_bytes());
 
     let (_, x, y, z) = extended.gyro.unwrap_or_default();
     for (axis, value) in [x, y, z].into_iter().enumerate() {
@@ -306,6 +309,8 @@ fn encode_input(
         BatteryState::Discharging | BatteryState::Unknown => 0,
     };
     out[53] = charge | (percent.min(100) / 10);
+    // Data and power come over USB.
+    out[54] = 0x18;
     out
 }
 
@@ -326,18 +331,33 @@ fn feature_report(id: u8, slot: u8) -> Option<Vec<u8>> {
         0x09 => {
             let mut out = vec![0; 20];
             out[..7].copy_from_slice(&[id, slot + 1, 0, 0x55, 0x80, 0x1a, 0]);
+            // Every real one has these. The paired console's address stays empty.
+            out[7..10].copy_from_slice(&[0x08, 0x25, 0]);
             out
         }
-        // Firmware. Games use the newer rumble mode from version 2.24.
+        // Firmware, as a real one describes itself. Games use the newer rumble
+        // mode from version 2.24.
         0x20 => {
             let mut out = vec![0; 64];
             out[0] = id;
             out[1..12].copy_from_slice(b"Jul  4 2025");
-            out[12..20].copy_from_slice(b"10:00:00");
-            out[44..46].copy_from_slice(&0x0224_u16.to_le_bytes());
+            out[12..20].copy_from_slice(b"10:10:32");
+            // Type and series, hardware, main firmware, then its parts.
+            out[20..36]
+                .copy_from_slice(&[2, 0, 4, 0, 0x11, 7, 0, 0, 0x2a, 0, 0x10, 1, 0, 0xa8, 1, 0]);
+            out[44..46].copy_from_slice(&0x0630_u16.to_le_bytes());
+            out[48..57].copy_from_slice(&[0x3c, 0, 1, 0, 0x0a, 0, 2, 0, 6]);
             out
         }
-        _ => return None,
+        // Reports the descriptor lists but nobody outside Sony has explained.
+        _ => {
+            let length = HID_REPORT_DESCRIPTOR
+                .windows(8)
+                .find(|item| item[..2] == [0x85, id] && item[6..] == [0xb1, 0x02])?[5];
+            let mut out = vec![0; usize::from(length) + 1];
+            out[0] = id;
+            out
+        }
     })
 }
 
@@ -481,7 +501,7 @@ struct State {
     extended: ExtendedPadState,
     touch: TouchTracking,
     changed: bool,
-    counter: u8,
+    counter: u32,
     last_report: Option<Instant>,
     /// Windows' waiting reads: sequence and length.
     reads: VecDeque<(u32, usize)>,
@@ -495,6 +515,19 @@ struct State {
     haptics_frames: VecDeque<GamepadHapticsFrame>,
     connection: Option<TcpStream>,
     connected: bool,
+}
+
+impl State {
+    fn input(&mut self, elapsed: Duration) -> [u8; 64] {
+        let down = self.extended.touches.map(|touch| touch.is_some());
+        encode_input(
+            self.report,
+            &self.extended,
+            self.touch.update(down),
+            self.counter,
+            elapsed,
+        )
+    }
 }
 
 struct Shared {
@@ -759,6 +792,7 @@ fn read_requests(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()>
     let mut header = [0; HEADER_LEN];
     let mut data = Vec::new();
     let mut packets = Vec::new();
+    let mut asked = Vec::new();
     loop {
         match stream.read_exact(&mut header) {
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -823,7 +857,28 @@ fn read_requests(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()>
                 }
             }
             (0, _) => {
-                let answer = control(&header[40..48], shared.slot);
+                let setup = &header[40..48];
+                let answer = if setup[..4] == [0xa1, 0x01, 0x01, 0x01] {
+                    // The current state, for games that poll instead of waiting.
+                    Some(shared.state().input(shared.started.elapsed()).to_vec())
+                } else {
+                    control(setup, shared.slot)
+                };
+                // Shows how far a game got when it ignores the controller.
+                if matches!(setup[..2], [0xa1, 0x01] | [0x21, 0x09]) {
+                    let request = (setup[0], setup[3], setup[2]);
+                    if !asked.contains(&request) {
+                        asked.push(request);
+                        tracing::info!(
+                            slot = shared.slot,
+                            write = setup[0] == 0x21,
+                            kind = setup[3],
+                            report = format_args!("{:#04x}", setup[2]),
+                            answered = answer.is_some(),
+                            "a program used a DualSense report"
+                        );
+                    }
+                }
                 // SET_REPORT carries the same data as the output endpoint.
                 if header[40..42] == [0x21, 0x09] {
                     game_output(shared, &data);
@@ -927,11 +982,10 @@ fn control(setup: &[u8], slot: u8) -> Option<Vec<u8>> {
             (0x03, 0) => vec![4, 0x03, 0x09, 0x04],
             (0x03, 1) => encode_usb_string_descriptor("Sony Interactive Entertainment"),
             (0x03, 2) => encode_usb_string_descriptor("DualSense Wireless Controller"),
-            (0x03, 3) => encode_usb_string_descriptor(&format!("NANOCTLDS{}", slot + 1)),
             (0x22, _) => HID_REPORT_DESCRIPTOR.to_vec(),
             _ => return None,
         },
-        (0xa1, 0x01) => feature_report(value as u8, slot)?,
+        (0xa1, 0x01) if value >> 8 == 3 => feature_report(value as u8, slot)?,
         // GET_STATUS and GET_INTERFACE.
         (0x80..=0x82, 0x00) => vec![0, 0],
         (0x81, 0x0a) => vec![0],
@@ -1003,14 +1057,7 @@ fn next_report(state: &mut State, started: Instant, now: Instant) -> Vec<u8> {
     state.changed = false;
     state.last_report = Some(now);
     state.counter = state.counter.wrapping_add(1);
-    let down = state.extended.touches.map(|touch| touch.is_some());
-    let input = encode_input(
-        state.report,
-        &state.extended,
-        state.touch.update(down),
-        state.counter,
-        now - started,
-    );
+    let input = state.input(now - started);
     let length = length.min(input.len());
     let mut reply = submit_reply(sequence, 0, length, 0, 0);
     reply.extend_from_slice(&input[..length]);
@@ -1113,6 +1160,20 @@ mod tests {
             at += usize::from(config[at]);
         }
         assert_eq!(at, config.len());
+    }
+
+    /// Games can ignore a controller that does not answer like the real one.
+    #[test]
+    fn it_identifies_itself_as_a_real_dualsense() {
+        assert_eq!(HID_REPORT_DESCRIPTOR.len(), 273);
+        let ask = |id: u8| control(&[0xa1, 1, id, 3, 3, 0, 64, 0], 1);
+        for (id, length) in [(0x05, 41), (0x09, 20), (0x20, 64), (0x22, 64), (0xf5, 4)] {
+            let answer = ask(id).unwrap();
+            assert_eq!((answer[0], answer.len()), (id, length));
+        }
+        assert_eq!(ask(0x09).unwrap()[7..10], [0x08, 0x25, 0]);
+        assert_ne!(ask(0x09), control(&[0xa1, 1, 9, 3, 3, 0, 64, 0], 0));
+        assert_eq!(ask(0x77), None);
     }
 
     #[test]
