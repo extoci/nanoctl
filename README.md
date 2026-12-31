@@ -1,82 +1,95 @@
-# nanoctl
+<p align="center">
+  <img src="apps/nanoctl/assets/icon.png" width="104" height="104" alt="">
+</p>
 
-Native remote desktop over Tailscale. Windows and macOS hosts stream video,
-audio, and input directly to native clients over UDP with AV1, HEVC, and H.264.
-No nanoctl account or relay service is required. The experimental
-[web viewer](docs/OPERATIONS.md#web-viewer) is available in Labs and is off by default.
+<h1 align="center">nanoctl</h1>
 
-If Tailscale can only reach your PC through its relay, the iPhone app looks for a
-faster [direct connection](docs/OPERATIONS.md#direct-connection).
+<p align="center">
+  Play games and control your PC or Mac from another computer or your iPhone.
+</p>
 
-## Install on a computer
+<p align="center">
+  <a href="https://github.com/extoci/nanoctl/releases"><strong>Downloads</strong></a> ·
+  <a href="#first-connection">First connection</a> ·
+  <a href="docs/OPERATIONS.md#troubleshooting">Troubleshooting</a> ·
+  <a href="docs/SECURITY.md">Security</a>
+</p>
 
-One download has everything: share this computer, and play your others. Sign your
-devices into the same Tailscale network, and enable **DNS → HTTPS Certificates**
-in the Tailscale admin console.
+Play a game on your Windows PC from the couch, or open a file on your Mac
+while you're away. nanoctl streams the screen and sound to your device and
+sends your keyboard, mouse and controller input back.
+[Tailscale](https://tailscale.com/download) connects your devices and handles
+sign-in. You don't need a nanoctl account.
 
-### Windows (x64)
+## Download
 
-Download `nanoctl-windows-x64.exe` from [Releases](https://github.com/extoci/nanoctl/releases/latest)
-and open it. It installs nanoctl, adds it to Start and opens it.
+Install nanoctl on both devices. On Windows and Mac, one app lets you share
+your computer and connect to others.
 
-Or run this in **PowerShell as Administrator**, under your own account:
+Open the [newest release](https://github.com/extoci/nanoctl/releases) and choose
+the file for your device under **Assets**.
 
-```powershell
-irm https://extoci.lol/nanoctl/install.ps1 | iex
-```
+| Device                    | Download                  | How to install                                                                               |
+| ------------------------- | ------------------------- | -------------------------------------------------------------------------------------------- |
+| Windows 10 or 11 (x64)    | `nanoctl-windows-x64.exe` | Run the installer. It adds nanoctl to Start.                                                 |
+| macOS 14+ (Apple Silicon) | `nanoctl-macos-arm64.dmg` | Open the disk image and drag nanoctl to Applications.                                        |
+| iPhone (iOS 17+)          | `nanoctl-ios.ipa`         | [Sign and sideload the app, or build it with Xcode](apps/ios/README.md#install-and-connect). |
 
-### macOS (Apple Silicon)
+<details>
+<summary>Opening nanoctl on a Mac for the first time</summary>
 
-Download `nanoctl-macos-arm64.dmg` from
-[Releases](https://github.com/extoci/nanoctl/releases), open it and drag nanoctl to
-Applications. nanoctl is not notarized by Apple, so the first time you open it, go to
-**System Settings → Privacy & Security** and choose **Open Anyway**.
+Apple hasn't notarized nanoctl. If macOS blocks it, open **System Settings →
+Privacy & Security** and choose **Open Anyway**.
 
-Or run this in Terminal as your normal user (not `sudo`), which skips that step and
-adds the `nanoctl` command:
+To share your Mac, grant nanoctl **Screen Recording** so you can see the desktop
+and **Accessibility** so you can control it.
 
-```sh
-curl -fsSL https://extoci.lol/nanoctl/install | sh
-```
+</details>
 
-Allow **Screen Recording** and **Accessibility** when macOS asks. Updates keep them.
+Can't install an app on the device you're using? Enable the
+[web viewer](docs/OPERATIONS.md#web-viewer) in Labs on the computer you want to control.
 
-nanoctl updates itself. `nanoctl update` does it now, `nanoctl service` manages
-background startup, `nanoctl url` prints this computer's address and
-`nanoctl doctor` checks that it is ready. See [Setup](docs/SETUP.md) for details.
+## First connection
 
-## Install on an iPhone (iOS 17+)
+1. **On both devices**, install [Tailscale](https://tailscale.com/download) and
+   sign in to the same network. In the [Tailscale DNS settings](https://login.tailscale.com/admin/dns),
+   enable **HTTPS Certificates** once for that network.
+2. **On the computer you want to control**, open nanoctl and choose **Set up this computer**.
+   Leave it awake with your desktop account signed in.
+3. **On the device you're using**, open nanoctl and connect.
+   - **Windows or Mac** · Choose **Connect to my computer**, then select the computer under **Your computers**.
+   - **iPhone** · Enter the address shown in nanoctl settings on the computer you set up.
 
-Bring your own Xcode, or sideload the `.ipa` from
-[Releases](https://github.com/extoci/nanoctl/releases/latest):
+By default, only you can connect. [Grant someone else access](docs/SECURITY.md#authorization)
+if you want them to watch or take control. A new connection ends the previous session.
 
-- **Xcode:** Install Xcode 26+ and `brew install xcodegen`, run
-  `cd apps/ios && xcodegen generate`, open `Nanoctl.xcodeproj`, select your
-  signing team, and run on your iPhone.
-- **Sideload:** Download `nanoctl-ios.ipa` from Releases and sign it
-  with your preferred tool (AltStore, SideStore, Sideloadly, etc.).
+## Playing games
 
-See [iPhone instructions](apps/ios/README.md) for controls, AirPlay external
-display, and gamepad support.
+Pair your controller with the device you're playing on. For a Windows gaming PC,
+install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) on that PC.
+You can use up to four controllers at once.
 
-## Streaming, input, and controllers
+For **DualSense** adaptive triggers and haptics, enable the
+[DualSense Lab](docs/OPERATIONS.md#dualsense-windows-experimental) on the Windows PC.
+Pair the controller over Bluetooth with a Mac or Windows viewer for full haptics.
 
-Video, Opus audio, and high-frequency input run over direct UDP with selective
-packet repair and FEC. Receiver loss and round-trip time drive bitrate and frame
-rate while keeping the negotiated codec. Reliable control, clipboard, display
-switching, and controller setup use an authenticated WebSocket.
+On **iPhone**, [use the screen as a trackpad or play on a TV with AirPlay](apps/ios/README.md#controls-and-features).
 
-Only one viewer is active at a time; a new connection replaces the previous
-viewer and releases held input. The host owner has access by default;
-`allow_users`, `allow_tags`, and Tailscale grants extend access or grant
-view-only access. See [Security](docs/SECURITY.md).
+## Help and settings
 
-Windows gamepad forwarding requires
-[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases). Pair up to four
-controllers with the client device; the host exposes independent virtual Xbox
-360 or DualShock 4 controllers.
+| I want to…                            | Where to start                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Find this computer's address          | Run `nanoctl url` on it.                                                                     |
+| Check why a connection fails          | Run `nanoctl doctor`, then see [Troubleshooting](docs/OPERATIONS.md#troubleshooting).        |
+| Update now or change startup settings | Run `nanoctl update` or see [Service and upgrades](docs/OPERATIONS.md#service-and-upgrades). |
+| Record a session for troubleshooting  | See [Log everything](docs/OPERATIONS.md#record-everything).                                  |
 
-## Develop
+## Development
+
+The native apps stream AV1, HEVC or H.264 video and Opus audio over UDP.
+nanoctl adjusts bitrate and frame rate as network conditions change.
+See [Architecture](docs/ARCHITECTURE.md) and [Protocol](docs/PROTOCOL.md)
+for how streaming, input and packet recovery work.
 
 ```sh
 bun install --frozen-lockfile
@@ -84,12 +97,4 @@ bun run check
 bun run build:agent
 ```
 
-Releases have one file each for Windows x64, macOS arm64 and iOS.
-
-- [Setup](docs/SETUP.md)
-- [Operations](docs/OPERATIONS.md)
-- [Platforms](docs/PLATFORMS.md)
-- [Security](docs/SECURITY.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Protocol](docs/PROTOCOL.md)
-- [Testing](docs/TESTING.md)
+[Setup](docs/SETUP.md) · [Platform requirements](docs/PLATFORMS.md) · [Run the desktop app](apps/nanoctl/README.md#run-it-from-the-checkout) · [Testing](docs/TESTING.md) · [MIT license](LICENSE)
