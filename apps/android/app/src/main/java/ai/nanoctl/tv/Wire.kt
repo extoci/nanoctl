@@ -12,15 +12,20 @@ object Wire {
     const val PONG = 0x04
     const val VIDEO = 0x10
     const val AUDIO = 0x11
+    const val VIDEO_FEC = 0x12
+    const val RTT_REPORT = 0x25
+    const val VIDEO_PROGRESS = 0x27
     const val INPUT = 0x20
     const val KEYFRAME_REQUEST = 0x21
     const val LINK_STATS = 0x22
+    const val FEEDBACK = 0x23
+    const val HAPTICS = 0x26
     const val VIDEO_REPAIR = 0x24
     private const val VERSION = 1
 
     fun packet(kind: Int, token: Long, payload: ByteArray = ByteArray(0)): ByteArray =
         buffer(HEADER + payload.size)
-            .put((VERSION shl 6 or kind).toByte()).put(0).putLong(token).put(payload).array()
+            .put((VERSION shl 6 or kind).toByte()).put(if (kind == HELLO) 0x05 else 0).putLong(token).put(payload).array()
 
     /** The packet kind, or null when the packet is not from this session. */
     fun kind(data: ByteArray, length: Int, token: Long): Int? {
@@ -55,6 +60,7 @@ data class Pad(
     val rightX: Int = 0,
     val rightY: Int = 0,
     val kind: Int = XBOX,
+    val rumble: Boolean = false,
     val leftTriggerClick: Boolean = false,
     val rightTriggerClick: Boolean = false,
     val touchpadClick: Boolean = false,
@@ -65,7 +71,9 @@ data class Pad(
         const val DUALSENSE = 3
 
         /** Input kind 15: tells the PC which controller to imitate. */
-        fun arrival(slot: Int, kind: Int): ByteArray = byteArrayOf(15, slot.toByte(), kind.toByte(), 0, 0, 0)
+        fun arrival(slot: Int, kind: Int, rumble: Boolean = false): ByteArray =
+            byteArrayOf(15, slot.toByte(), kind.toByte(), 0, if (rumble) 1 else 0,
+                if (rumble && kind == DUALSENSE) 1 else 0)
 
         /** Input kind 2: the complete state of every slot. */
         fun full(sequence: Int, pads: Map<Int, Pad>): ByteArray {
@@ -116,4 +124,33 @@ data class Pad(
         else 1 or (if (leftTriggerClick) 2 else 0) or (if (rightTriggerClick) 4 else 0) or (if (touchpadClick) 8 else 0)
 
     private fun axes() = intArrayOf(leftX, leftY, rightX, rightY)
+}
+
+/** Only acknowledge contiguous groups of five full fragments of the opening keyframe. */
+class VideoProgress {
+    private var frame: Pair<Int, Int>? = null
+    private var confirmed = 0
+    private var received = 0
+
+    fun receipt(data: ByteArray, length: Int): ByteArray? {
+        val offset = Wire.HEADER
+        if (length < offset + 9 || data[1].toInt() and 2 == 0) return null
+        val flags = data[offset + 4].toInt()
+        if (flags != 3 && flags != 7) return null
+        if (length != offset + 1160 + (if (flags == 7) 17 else 9)) return null
+        val input = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val seq = input.getInt(offset)
+        val part = input.getShort(offset + 5).toInt() and 65535
+        val total = input.getShort(offset + 7).toInt() and 65535
+        val bit = part - confirmed
+        if (bit !in 0..31 || part + 1 >= total) return null
+        if (frame == null) frame = seq to total
+        if (frame?.first != seq || frame?.second != total) return null
+        received = received or (1 shl bit)
+        val count = received.inv().countTrailingZeroBits() / 5 * 5
+        if (count == 0) return null
+        received = received ushr count
+        confirmed += count
+        return Wire.buffer(6).putInt(seq).putShort(confirmed.toShort()).array()
+    }
 }

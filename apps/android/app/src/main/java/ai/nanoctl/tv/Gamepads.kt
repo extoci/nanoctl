@@ -1,5 +1,7 @@
 package ai.nanoctl.tv
 
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -11,22 +13,46 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
     private val slots = HashMap<Int, Int>()
     private val pads = HashMap<Int, Pad>()
 
+    private val motors = HashMap<Int, Vibrator>()
+
+    fun rumble(effect: Rumble) {
+        val motor = motors[effect.slot] ?: return
+        runCatching {
+            if (effect.amplitude == 0) motor.cancel()
+            else motor.vibrate(VibrationEffect.createOneShot(effect.durationMs, effect.amplitude))
+        }
+    }
+
+
+    fun reset() {
+        motors.values.forEach { runCatching { it.cancel() } }
+        pads.replaceAll { _, pad -> Pad(kind = pad.kind, rumble = pad.rumble) }
+    }
+
     fun snapshot(): Map<Int, Pad> = HashMap(pads)
 
     /** Shows connected controllers to the PC before their first button press. */
     fun refresh() {
         val present = InputDevice.getDeviceIds().filter { InputDevice.getDevice(it)?.let(::isGamepad) == true }
-        val before = pads.keys.toSet()
-        slots.keys.filter { it !in present }.forEach { pads.remove(slots.remove(it)) }
+        val before = slots.toMap()
+        slots.keys.filter { it !in present }.forEach {
+            val slot = slots.remove(it) ?: return@forEach
+            pads.remove(slot)
+            runCatching { motors.remove(slot)?.cancel() }
+        }
         present.forEach(::slot)
-        if (pads.keys != before) onChange(snapshot())
+        if (slots != before) onChange(snapshot())
     }
 
     private fun slot(device: Int): Int? {
         slots[device]?.let { return it }
         val free = (0..3).firstOrNull { it !in slots.values } ?: return null
         slots[device] = free
-        pads[free] = Pad(kind = kind(InputDevice.getDevice(device)))
+        val input = InputDevice.getDevice(device)
+        @Suppress("DEPRECATION")
+        val motor = input?.vibrator?.takeIf { it.hasVibrator() }
+        if (motor != null) motors[free] = motor
+        pads[free] = Pad(kind = kind(input), rumble = motor != null)
         return free
     }
 
@@ -91,6 +117,7 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
     }
 
     companion object {
+        fun menuHeld(pads: Collection<Pad>) = pads.any { it.buttons and 0x330 == 0x330 }
         private val LEFT_TRIGGERS = intArrayOf(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE)
         private val RIGHT_TRIGGERS = intArrayOf(MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS)
         private val BUTTONS = mapOf(

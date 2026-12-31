@@ -18,6 +18,10 @@ class FrameAssembler(
 ) {
     private class Frame(val isKey: Boolean, count: Int, val firstSeen: Long) {
         val parts = arrayOfNulls<Slice>(count)
+        var parity: VideoFec? = null
+        fun recover() {
+            if (parity?.recover(parts, parts.size - received) == true) received = parts.size
+        }
         var received = 0
         var highest = 0
         var lastSeen = firstSeen
@@ -41,6 +45,26 @@ class FrameAssembler(
         private set
 
     fun takeStats(): Pair<Int, Int> = (received to lost).also { received = 0; lost = 0 }
+
+    fun parity(data: ByteArray, start: Int, length: Int, now: Long) {
+        if (length !in 13..1172) return
+        val header = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val sequence = header.getInt(start)
+        if (expected?.let { sequence - it < 0 } == true) return
+        val flags = data[start + 4].toInt()
+        val row = header.getShort(start + 5).toInt() and 65535
+        val count = header.getShort(start + 7).toInt() and 65535
+        val total = data[start + 9].toInt()
+        if (flags !in 16..17 || count !in 2..239 || total !in 1..16 || row >= total) return
+        val key = flags and KEY != 0
+        val frame = frames.getOrPut(sequence) { Frame(key, count, now) }
+        if (frame.isComplete || frame.parts.size != count || frame.isKey != key) return
+        val fec = frame.parity ?: VideoFec(total, length - 10).also { frame.parity = it }
+        fec.add(row, total, data, start + 10, length - 10)
+        frame.recover()
+        if (frame.isComplete) deliver()
+        maintain(now)
+    }
 
     /** `data` is kept until the frame is decoded. */
     fun receive(data: ByteArray, start: Int, length: Int, now: Long) {
@@ -78,6 +102,7 @@ class FrameAssembler(
         if (frame.parts[part] == null) {
             frame.parts[part] = Slice(data, at, end - at)
             frame.received++
+            frame.recover()
         }
         deliver()
         maintain(now)
