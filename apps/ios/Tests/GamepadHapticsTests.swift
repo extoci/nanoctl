@@ -8,7 +8,7 @@ import os
 final class GamepadHapticsTests: XCTestCase {
     func testInitialRumbleStartsEngineAndUpdatesTheSamePlayer() throws {
         let engine = FakeHapticEngine()
-        let lane = HapticLane(engine: engine)
+        let lane = HapticLane(makeEngine: { engine }, clock: secondsApart())
         defer { lane.stop() }
         XCTAssertEqual(engine.startCount, 1)
         XCTAssertTrue(engine.players.isEmpty)
@@ -29,7 +29,7 @@ final class GamepadHapticsTests: XCTestCase {
         for callback in FakeHapticCallback.allCases {
             let engine = FakeHapticEngine()
             let cleanups = HapticCleanupQueue()
-            let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+            let lane = HapticLane(makeEngine: { engine }, clock: secondsApart(), scheduleCleanup: { cleanups.enqueue($0) })
             defer { lane.stop() }
             lane.update(intensity: 1, sharpness: 0)
             let oldPlayer = try XCTUnwrap(engine.players.first)
@@ -54,7 +54,7 @@ final class GamepadHapticsTests: XCTestCase {
         for callback in FakeHapticCallback.allCases {
             let engine = FakeHapticEngine()
             let cleanups = HapticCleanupQueue()
-            let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+            let lane = HapticLane(makeEngine: { engine }, clock: secondsApart(), scheduleCleanup: { cleanups.enqueue($0) })
             defer { lane.stop() }
             lane.update(intensity: 1, sharpness: 0)
             let oldPlayer = try XCTUnwrap(engine.players.first)
@@ -90,7 +90,7 @@ final class GamepadHapticsTests: XCTestCase {
     func testDelayedCallbacksAfterAPlayerErrorLeaveRecoveryPlayerControllable() throws {
         let engine = FakeHapticEngine()
         let cleanups = HapticCleanupQueue()
-        let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+        let lane = HapticLane(makeEngine: { engine }, clock: secondsApart(), scheduleCleanup: { cleanups.enqueue($0) })
         defer { lane.stop() }
         lane.update(intensity: 1, sharpness: 0)
         let oldPlayer = try XCTUnwrap(engine.players.first)
@@ -114,7 +114,7 @@ final class GamepadHapticsTests: XCTestCase {
 
     func testStopAndZeroIntensityReleasePlayerWithoutRestartingEngine() throws {
         let engine = FakeHapticEngine()
-        let lane = HapticLane(engine: engine)
+        let lane = HapticLane(makeEngine: { engine }, clock: secondsApart())
         defer { lane.stop() }
         for zeroIntensity in [false, true] {
             lane.update(intensity: 1, sharpness: 0)
@@ -137,7 +137,7 @@ final class GamepadHapticsTests: XCTestCase {
         for failStart in [false, true] {
             let engine = FakeHapticEngine()
             if failStart { engine.failNextPlayerStart() }
-            let lane = HapticLane(engine: engine)
+            let lane = HapticLane(makeEngine: { engine }, clock: secondsApart())
             defer { lane.stop() }
             lane.update(intensity: 1, sharpness: 0)
             let failedPlayer = try XCTUnwrap(engine.players.first)
@@ -157,33 +157,43 @@ final class GamepadHapticsTests: XCTestCase {
         }
     }
 
-    func testEngineStartErrorRetriesOnNextFeedback() throws {
-        let engine = FakeHapticEngine()
-        let cleanups = HapticCleanupQueue()
-        let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+    /// iOS refused every restart of an engine it had stopped (error -4810).
+    func testAStoppedEngineIsReplacedAndFailedStartsArePaced() throws {
+        var engines: [FakeHapticEngine] = []
+        var now: TimeInterval = 100
+        var failStart = false
+        let lane = HapticLane(makeEngine: {
+            let engine = FakeHapticEngine()
+            if failStart { engine.failNextStart() }
+            engines.append(engine)
+            return engine
+        }, clock: { now })
         defer { lane.stop() }
         lane.update(intensity: 1, sharpness: 0)
-        let oldPlayer = try XCTUnwrap(engine.players.first)
-        engine.fire(.reset)
-        engine.failNextStart()
-        lane.update(intensity: 0.75, sharpness: 0)
-        XCTAssertEqual(oldPlayer.stopCount, 1)
-        XCTAssertFalse(oldPlayer.isPlaying)
-        XCTAssertEqual(engine.startCount, 2)
-        XCTAssertEqual(engine.players.count, 1)
+        let oldPlayer = try XCTUnwrap(engines[0].players.first)
 
+        now += 18
+        engines[0].fire(.stopped)
+        failStart = true
+        lane.update(intensity: 0.75, sharpness: 0)
+        XCTAssertFalse(oldPlayer.isPlaying)
+        XCTAssertEqual(engines.count, 2)
+
+        failStart = false
+        lane.update(intensity: 0.75, sharpness: 0)
+        XCTAssertEqual(engines.count, 2)
+
+        now += HapticLane.retryInterval
         lane.update(intensity: 0.5, sharpness: 0.25)
-        cleanups.runAll()
-        XCTAssertEqual(engine.startCount, 3)
-        XCTAssertEqual(engine.players.count, 2)
-        let replacement = try XCTUnwrap(engine.players.last)
+        XCTAssertEqual(engines.map(\.startCount), [1, 1, 1])
+        let replacement = try XCTUnwrap(engines[2].players.first)
         XCTAssertTrue(replacement.isPlaying)
-        XCTAssertEqual(replacement.stopCount, 0)
+        XCTAssertEqual(replacement.updates, [.init(intensity: 0.5, sharpness: 0.25)])
     }
 
     func testDeinitStopsActivePlayerAndEngine() throws {
         let engine = FakeHapticEngine()
-        var lane: HapticLane? = HapticLane(engine: engine)
+        var lane: HapticLane? = HapticLane(makeEngine: { engine }, clock: secondsApart())
         lane?.update(intensity: 1, sharpness: 0)
         let player = try XCTUnwrap(engine.players.first)
         weak var weakLane = lane
@@ -192,6 +202,15 @@ final class GamepadHapticsTests: XCTestCase {
         XCTAssertEqual(player.stopCount, 1)
         XCTAssertFalse(player.isPlaying)
         XCTAssertEqual(engine.stopCount, 1)
+    }
+}
+
+/// Engine starts are paced. This clock keeps the pacing out of the other tests.
+private func secondsApart() -> () -> TimeInterval {
+    var now: TimeInterval = 0
+    return {
+        now += 1
+        return now
     }
 }
 

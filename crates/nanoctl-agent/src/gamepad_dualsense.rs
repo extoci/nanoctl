@@ -46,6 +46,9 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(4);
 const MAX_QUEUED_REPORTS: usize = 8;
 const MAX_QUEUED_FEEDBACK: usize = 64;
 const MAX_QUEUED_HAPTICS: usize = 32;
+/// Bluetooth controllers queue every colour they get, so a fast fade would
+/// still be playing long after the game finished it.
+const LIGHT_INTERVAL: Duration = Duration::from_millis(33);
 const HAPTICS_RATE_HZ: u16 = 3_000;
 /// 48 kHz to 3 kHz.
 const HAPTICS_DECIMATION: i32 = 16;
@@ -398,6 +401,27 @@ impl Output {
     }
 }
 
+/// Keeps only the newest colour until the next one may go out.
+#[derive(Default)]
+struct Light {
+    waiting: Option<FeedbackMessage>,
+    sent: Option<Instant>,
+}
+
+impl Light {
+    fn take(&mut self, now: Instant) -> Option<FeedbackMessage> {
+        if self
+            .sent
+            .is_some_and(|sent| now.duration_since(sent) < LIGHT_INTERVAL)
+        {
+            return None;
+        }
+        let light = self.waiting.take()?;
+        self.sent = Some(now);
+        Some(light)
+    }
+}
+
 /// Takes the actuator channels out of the controller's 48 kHz audio.
 #[derive(Default)]
 struct Haptics {
@@ -465,6 +489,7 @@ struct State {
     audio: Vec<AudioReply>,
     audio_due: [Option<Instant>; 2],
     output: Output,
+    light: Light,
     haptics: Haptics,
     feedback: Vec<FeedbackMessage>,
     haptics_frames: VecDeque<GamepadHapticsFrame>,
@@ -531,6 +556,7 @@ impl Device {
                 audio: Vec::new(),
                 audio_due: [None; 2],
                 output: Output::default(),
+                light: Light::default(),
                 haptics: Haptics::default(),
                 feedback: Vec::new(),
                 haptics_frames: VecDeque::new(),
@@ -581,7 +607,10 @@ impl Device {
     }
 
     pub(super) fn take_feedback(&self) -> Vec<FeedbackMessage> {
-        std::mem::take(&mut self.shared.state().feedback)
+        let mut state = self.shared.state();
+        let mut feedback = std::mem::take(&mut state.feedback);
+        feedback.extend(state.light.take(Instant::now()));
+        feedback
     }
 
     pub(super) fn take_haptics(&self) -> Vec<GamepadHapticsFrame> {
@@ -827,7 +856,13 @@ fn game_output(shared: &Shared, data: &[u8]) {
     if changes.is_empty() {
         return;
     }
-    state.feedback.extend(changes);
+    for change in changes {
+        if matches!(change, FeedbackMessage::Led { .. }) {
+            state.light.waiting = Some(change);
+        } else {
+            state.feedback.push(change);
+        }
+    }
     let excess = state.feedback.len().saturating_sub(MAX_QUEUED_FEEDBACK);
     state.feedback.drain(..excess);
     drop(state);
@@ -1210,6 +1245,29 @@ mod tests {
         assert_eq!((reply[0], reply[1]), (RET_UNLINK, 3));
         assert_eq!(reply[5] as i32, expected);
         driver.input(4);
+    }
+
+    #[test]
+    fn a_fast_fade_sends_the_newest_colour_without_a_backlog() {
+        let colour = |red| FeedbackMessage::Led {
+            slot: 0,
+            red,
+            green: 0,
+            blue: 0,
+        };
+        let start = Instant::now();
+        let mut light = Light::default();
+        let mut sent = Vec::new();
+        // One change per millisecond for 200 ms, then the game stops.
+        for ms in 0..=250_u8 {
+            if ms < 200 {
+                light.waiting = Some(colour(ms));
+            }
+            sent.extend(light.take(start + Duration::from_millis(ms.into())));
+        }
+        assert!(sent.len() <= 8, "{} colours", sent.len());
+        assert_eq!(sent.first(), Some(&colour(0)));
+        assert_eq!(sent.last(), Some(&colour(199)));
     }
 
     #[test]
