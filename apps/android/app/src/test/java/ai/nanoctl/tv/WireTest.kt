@@ -32,6 +32,16 @@ class WireTest {
         assertEquals("0c0102" + "81" + "808001" + "0d", hex(Pad.sparse(1, pads)))
     }
 
+    @Test fun shareAndCrossWorkWithBothSonyLayouts() {
+        for (raw in listOf(false, true)) {
+            val share = if (raw) KeyEvent.KEYCODE_BUTTON_L2 else KeyEvent.KEYCODE_BUTTON_SELECT
+            val cross = if (raw) KeyEvent.KEYCODE_BUTTON_B else KeyEvent.KEYCODE_BUTTON_A
+            assertEquals(KeyEvent.KEYCODE_BUTTON_SELECT, Gamepads.mappedKey(share, raw))
+            assertEquals(KeyEvent.KEYCODE_DPAD_CENTER, Gamepads.navigationKey(Gamepads.mappedKey(cross, raw)))
+        }
+        assertEquals(KeyEvent.KEYCODE_BUTTON_THUMBL, Gamepads.mappedKey(KeyEvent.KEYCODE_BUTTON_SELECT, true))
+    }
+
     @Test fun anUnmappedDualSenseStillHasEveryButton() {
         val keys = Gamepads.SONY_KEYS.values
         assertEquals("no two buttons share a meaning", keys.size, keys.toSet().size)

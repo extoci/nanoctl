@@ -17,11 +17,11 @@ the computer again to reconnect.
 
 ## During a game
 
-- Press OK on the remote to open the panel. Back opens it with **Disconnect**
+- Press OK or a direction on the remote to open the panel. Back opens it with **Disconnect**
   selected. Press OK to confirm, or Back again to keep playing.
-- On a controller, hold Start, Select and both shoulder buttons together for
-  just over half a second. On a PlayStation controller use Options, Create
-  (or Share), L1 and R1.
+- Press **Share** on a DualShock, **Create** on a DualSense or **View/Select**
+  on another controller to open or close the panel. This button stays local.
+  The panel lists each connected controller by player slot.
 - Picture, frame limit, bitrate and resolution apply live. Switching codec
   reconnects. The TV remembers your choices for each PC.
 - Quality leaves bitrate up to the host. Performance caps it at 20 Mbps.

@@ -22,7 +22,7 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
     }
     private var host = ""
     private var stream: Session? = null
-    private var motors = false
+    private var controllers = emptyMap<Int, Pad>()
     private var page = ""
     private val supported = VideoDecoder.supported()
     private var forcedCodec: String? = null
@@ -67,9 +67,9 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
         if (prefs.getString(key("codec"), null) == codec) prefs.edit().remove(key("codec")).apply()
     }
 
-    fun open(session: Session, hasMotors: Boolean, focusLeave: Boolean) {
+    fun open(session: Session, pads: Map<Int, Pad>, focusLeave: Boolean) {
         stream = session
-        motors = hasMotors
+        controllers = pads
         visibility = VISIBLE
         animate().cancel()
         translationX = ui.dp(344).toFloat()
@@ -77,8 +77,8 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
         menu(if (focusLeave) "Disconnect" else "Resume")
     }
 
-    fun refresh(hasMotors: Boolean) {
-        motors = hasMotors
+    fun refresh(pads: Map<Int, Pad>) {
+        controllers = pads
         if (stream != null && page.isEmpty()) menu(findFocus()?.tag as? String ?: "Resume")
     }
 
@@ -126,6 +126,14 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
         page = ""
         clear(host.substringBefore('.'))
         fun flag(value: Boolean) = if (value) "On" else "Off"
+        controllers.toSortedMap().forEach { (slot, pad) ->
+            val model = when (pad.kind) {
+                Pad.DUALSHOCK_4 -> "DualShock 4"
+                Pad.DUALSENSE -> "DualSense"
+                else -> "Controller"
+            }
+            list.addView(ui.text("P${slot + 1}   ·   $model", 14, muted = true), ui.row(24))
+        }
         item("Resume") { close() }
         val selected = when {
             prefs.getInt(key("height"), 0) != 0 -> null
@@ -181,7 +189,7 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
         if (session.outputs.isNotEmpty()) item("Audio output") {
             choices("Audio output", mapOf("" to "System default") + session.outputs) { session.output(it.ifEmpty { null }) }
         }
-        if (motors) item("Rumble", flag(vibration)) {
+        if (controllers.values.any { it.rumble }) item("Rumble", flag(vibration)) {
             prefs.edit().putBoolean(key("rumble"), !vibration).apply()
             silence()
             menu("Rumble")

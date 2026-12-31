@@ -56,13 +56,11 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         return free
     }
 
-    fun onKey(event: KeyEvent): Boolean {
-        if (event.device?.let(::isGamepad) != true) return false
+    fun onKey(event: KeyEvent, key: Int, unmapped: Boolean): Boolean {
         val slot = slot(event.deviceId) ?: return true
         val pad = pads.getValue(slot)
         val down = event.action == KeyEvent.ACTION_DOWN
-        val unmapped = isUnmapped(event.device)
-        val next = when (val key = if (unmapped) SONY_KEYS[event.keyCode] ?: event.keyCode else event.keyCode) {
+        val next = when (key) {
             KeyEvent.KEYCODE_BUTTON_L2 -> pad.copy(leftTriggerClick = down,
                 leftTrigger = if (unmapped) pad.leftTrigger else analog(event, pad.leftTrigger, down, LEFT_TRIGGERS))
             KeyEvent.KEYCODE_BUTTON_R2 -> pad.copy(rightTriggerClick = down,
@@ -83,7 +81,8 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         if (axes.any { event.device.getMotionRange(it) != null }) value else if (down) 255 else 0
 
     fun onMotion(event: MotionEvent): Boolean {
-        if (event.action != MotionEvent.ACTION_MOVE || event.device?.let(::isGamepad) != true) return false
+        if (event.action != MotionEvent.ACTION_MOVE || !event.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
+            event.device?.let(::isGamepad) != true) return false
         val slot = slot(event.deviceId) ?: return true
         var buttons = pads.getValue(slot).buttons
         if (event.device.getMotionRange(MotionEvent.AXIS_HAT_X) != null) {
@@ -117,14 +116,20 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
     }
 
     companion object {
-        fun menuHeld(pads: Collection<Pad>) = pads.any { it.buttons and 0x330 == 0x330 }
+        fun mappedKey(code: Int, unmapped: Boolean) = if (unmapped) SONY_KEYS[code] ?: code else code
+
+        fun navigationKey(key: Int) = when (key) {
+            KeyEvent.KEYCODE_BUTTON_A -> KeyEvent.KEYCODE_DPAD_CENTER
+            KeyEvent.KEYCODE_BUTTON_B -> KeyEvent.KEYCODE_BACK
+            else -> key
+        }
+
         private val LEFT_TRIGGERS = intArrayOf(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE)
         private val RIGHT_TRIGGERS = intArrayOf(MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS)
         private val BUTTONS = mapOf(
             KeyEvent.KEYCODE_DPAD_UP to 0x0001, KeyEvent.KEYCODE_DPAD_DOWN to 0x0002,
             KeyEvent.KEYCODE_DPAD_LEFT to 0x0004, KeyEvent.KEYCODE_DPAD_RIGHT to 0x0008,
             KeyEvent.KEYCODE_BUTTON_START to 0x0010, KeyEvent.KEYCODE_MENU to 0x0010,
-            KeyEvent.KEYCODE_BUTTON_SELECT to 0x0020, KeyEvent.KEYCODE_BACK to 0x0020,
             KeyEvent.KEYCODE_BUTTON_THUMBL to 0x0040, KeyEvent.KEYCODE_BUTTON_THUMBR to 0x0080,
             KeyEvent.KEYCODE_BUTTON_L1 to 0x0100, KeyEvent.KEYCODE_BUTTON_R1 to 0x0200,
             KeyEvent.KEYCODE_BUTTON_MODE to 0x0400,
@@ -152,7 +157,7 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         )
 
         /** Android 11 has no DualSense layout. No mapped controller has C and Z. */
-        private fun isUnmapped(device: InputDevice): Boolean =
+        fun isUnmapped(device: InputDevice): Boolean =
             device.vendorId == SONY &&
                 device.hasKeys(KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_Z).all { it }
 
@@ -167,7 +172,7 @@ class Gamepads(private val onChange: (Map<Int, Pad>) -> Unit) {
         /** TV remotes can claim to be gamepads, but they have no sticks. */
         fun isGamepad(device: InputDevice): Boolean =
             !device.isVirtual && device.supportsSource(InputDevice.SOURCE_JOYSTICK) &&
-                device.getMotionRange(MotionEvent.AXIS_X) != null
+                device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null
 
         fun stick(value: Float): Int {
             // Resting sticks report small values. The game applies its own dead zone.

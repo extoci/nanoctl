@@ -33,18 +33,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
     private var resuming = false
     private var foreground = false
     private var waitingToOpen = false
-    private val panelChord: Runnable = Runnable {
-        if (streaming && !panel.showing && Gamepads.menuHeld(gamepads.snapshot().values)) showPanel(false)
-    }
     private lateinit var stats: TextView
     private lateinit var wifi: WifiManager.WifiLock
     private val gamepads: Gamepads = Gamepads {
         if (!streaming) home.controllers(it.size)
-        if (panel.showing) panel.refresh(it.values.any { pad -> pad.rumble })
+        if (panel.showing) panel.refresh(it)
         session?.setPads(it)
-        if (Gamepads.menuHeld(it.values)) {
-            if (!main.hasCallbacks(panelChord)) main.postDelayed(panelChord, 600)
-        } else main.removeCallbacks(panelChord)
     }
     private var session: Session? = null
     private var host: String? = null
@@ -155,7 +149,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
 
     private fun close() {
         main.removeCallbacks(reconnect)
-        main.removeCallbacks(panelChord)
         waitingToOpen = false
         streaming = false
         panel.close(true)
@@ -189,12 +182,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
         val current = session ?: return
         gamepads.reset()
         current.setPads(gamepads.snapshot())
-        panel.open(current, gamepads.snapshot().values.any { it.rumble }, focusLeave)
+        panel.open(current, gamepads.snapshot(), focusLeave)
     }
 
     override fun onStartingVideo() { host?.let(home::startingVideo) }
 
-    override fun onOptions() = panel.refresh(gamepads.snapshot().values.any { it.rumble })
+    override fun onOptions() = panel.refresh(gamepads.snapshot())
 
     override fun onRumble(effect: Rumble) {
         if (foreground && streaming && !panel.showing && panel.vibration) gamepads.rumble(effect)
@@ -208,10 +201,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
         home.reveal()
         stats.text = ""
         showStats(panel.showStats)
-        if (!preferences.getBoolean("panelHint", false) && gamepads.snapshot().isNotEmpty()) {
-            android.widget.Toast.makeText(this, "Hold Start + Select + L1 + R1 for stream controls",
+        if (!preferences.getBoolean("shareHint", false) && gamepads.snapshot().isNotEmpty()) {
+            android.widget.Toast.makeText(this, "Press Share, Create or View for stream controls",
                 android.widget.Toast.LENGTH_LONG).show()
-            preferences.edit().putBoolean("panelHint", true).apply()
+            preferences.edit().putBoolean("shareHint", true).apply()
         }
     }
 
@@ -236,14 +229,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val back = event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_BUTTON_B
+        val controller = event.device?.takeIf(Gamepads::isGamepad)
+        val unmapped = controller?.let(Gamepads::isUnmapped) == true
+        val key = Gamepads.mappedKey(event.keyCode, unmapped)
+        if (streaming && (key == KeyEvent.KEYCODE_BUTTON_SELECT ||
+                controller != null && (key == KeyEvent.KEYCODE_MEDIA_RECORD || key == KeyEvent.KEYCODE_BACK))) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (panel.showing) panel.close() else showPanel(false)
+            }
+            return true
+        }
+        if (streaming && !panel.showing && controller != null && gamepads.onKey(event, key, unmapped)) return true
+        val navigation = Gamepads.navigationKey(key)
+        val back = navigation == KeyEvent.KEYCODE_BACK
         val released = event.action == KeyEvent.ACTION_UP
         if (panel.showing) {
             if (back) {
                 if (released) panel.back()
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            return dispatchNavigation(event, navigation)
         }
         if (!streaming) {
             if (host != null) {
@@ -254,15 +259,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
                 if (released) home.idle()
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            return dispatchNavigation(event, navigation)
         }
-        if (gamepads.onKey(event)) return true
-        when (event.keyCode) {
+        when (navigation) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU ->
                 if (released) showPanel(back)
             else -> return super.dispatchKeyEvent(event)
         }
         return true
+    }
+
+    private fun dispatchNavigation(event: KeyEvent, code: Int): Boolean {
+        if (code == event.keyCode) return super.dispatchKeyEvent(event)
+        return super.dispatchKeyEvent(KeyEvent(event.downTime, event.eventTime, event.action, code,
+            event.repeatCount, event.metaState, event.deviceId, event.scanCode, event.flags, event.source))
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
