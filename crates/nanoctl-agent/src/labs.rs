@@ -24,6 +24,9 @@ struct Element {
 }
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const GENERATED_FRAMES: &str = "generated-frames";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 
 #[cfg(all(windows, feature = "media"))]
@@ -55,6 +58,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: GENERATED_FRAMES,
+        title: "Stream frames made by frame generation",
+        description: "Keep an invisible one-pixel window above the game, so Windows shows every frame to the capture.",
+        tradeoff: "While someone watches, the monitor on this computer can lag one more frame and lose G-Sync. Exclusive full screen is not affected.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
