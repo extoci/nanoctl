@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "ai.nanoctl.tv"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
     defaultConfig {
         applicationId = "ai.nanoctl.tv"
         minSdk = 29
