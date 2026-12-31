@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{BufWriter, Write},
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -17,8 +17,12 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Half of what a host accepts.
-const LIMIT: usize = 512 * 1024 * 1024;
+use crate::log_file;
+
+/// Compressed, so together more than ten hours of streaming and half of what a host accepts.
+/// After that the oldest part goes, because a problem is usually at the end.
+const PART: u64 = 128 * 1024 * 1024;
+const PARTS: usize = 4;
 
 // Even a stalled disk cannot queue more than 16 MiB of event text.
 const QUEUE: usize = 1024;
@@ -26,12 +30,64 @@ const MAX_LINE: usize = 16 * 1024;
 
 pub struct Recording {
     id: u64,
-    path: PathBuf,
     lines: mpsc::SyncSender<String>,
-    writer: std::thread::JoinHandle<std::io::Result<(BufWriter<File>, bool)>>,
+    writer: std::thread::JoinHandle<std::io::Result<Parts>>,
     dropped: u64,
     started: Instant,
     sequence: u64,
+}
+
+/// The files of one recording, oldest first. The last one is being written.
+struct Parts {
+    name: PathBuf,
+    limit: u64,
+    files: VecDeque<PathBuf>,
+    made: usize,
+    writer: log_file::Writer,
+}
+
+impl Parts {
+    fn create(name: PathBuf, limit: u64) -> std::io::Result<Self> {
+        let (path, writer) = Self::part(&name, 0)?;
+        Ok(Self {
+            name,
+            limit,
+            files: [path].into(),
+            made: 1,
+            writer,
+        })
+    }
+
+    fn part(name: &Path, number: usize) -> std::io::Result<(PathBuf, log_file::Writer)> {
+        let path = name.with_extension(format!("{number}.jsonl.gz"));
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
+        Ok((path, log_file::Writer::new(file)))
+    }
+
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        let more = line.len() as u64 + 1;
+        if self.writer.size() + more > self.limit {
+            // Until this, everything counts as if it did not compress.
+            self.writer.flush()?;
+            if self.writer.size() + more > self.limit {
+                self.writer.finish()?;
+                let (path, writer) = Self::part(&self.name, self.made)?;
+                self.files.push_back(path);
+                self.made += 1;
+                self.writer = writer;
+                if self.files.len() > PARTS
+                    && let Some(oldest) = self.files.pop_front()
+                {
+                    let _ = std::fs::remove_file(oldest);
+                }
+            }
+        }
+        writeln!(self.writer, "{line}")
+    }
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -81,32 +137,20 @@ pub fn begin(id: u64) -> std::io::Result<()> {
             .metadata()
             .and_then(|m| m.modified())
             .map(|at| at.elapsed());
-        if ours && age.is_ok_and(|age| age.is_ok_and(|age| age.as_secs() > 3600)) {
+        if ours && age.is_ok_and(|age| age.is_ok_and(|age| age.as_secs() > 24 * 3600)) {
             let _ = std::fs::remove_file(old.path());
         }
     }
-    let path = dir.join(format!("viewer-{id}-{}.jsonl", epoch_ms()));
-    let mut options = File::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = BufWriter::with_capacity(256 * 1024, options.open(&path)?);
+    let mut parts = Parts::create(dir.join(format!("viewer-{id}-{}", epoch_ms())), PART)?;
     let (lines, incoming) = mpsc::sync_channel::<String>(QUEUE);
     let writer = std::thread::spawn(move || {
-        let mut size = 0;
         for line in incoming {
-            size += line.len() + 1;
-            // Leave room for the receipt, even when the file fills up.
-            if size > LIMIT - MAX_LINE {
-                return Ok((file, true));
-            }
-            writeln!(file, "{line}")?;
+            parts.write(&line)?;
         }
-        Ok((file, false))
+        Ok(parts)
     });
     *current = Some(Recording {
         id,
-        path,
         lines,
         writer,
         sequence: 0,
@@ -126,17 +170,17 @@ pub fn take() -> Option<Recording> {
 
 impl Recording {
     /// Drain off the UI thread. A disk error must not look like a successful save.
-    pub fn finish(self) -> Option<(u64, PathBuf)> {
+    pub fn finish(self) -> Option<(u64, Vec<PathBuf>)> {
         drop(self.lines);
-        let (mut file, truncated) = self.writer.join().ok()?.ok()?;
+        let mut parts = self.writer.join().ok()?.ok()?;
         let receipt = json!({
             "role": "ios", "platform": std::env::consts::OS, "event": "viewer.recording_end",
             "epoch_ms": epoch_ms(), "mono_us": self.started.elapsed().as_micros() as u64,
-            "dropped_count": self.dropped, "size_limit": truncated
+            "dropped_count": self.dropped, "size_limit": parts.made > PARTS
         });
-        writeln!(file, "{receipt}").ok()?;
-        file.flush().ok()?;
-        Some((self.id, self.path))
+        parts.write(&receipt.to_string()).ok()?;
+        parts.writer.finish().ok()?;
+        Some((self.id, parts.files.into()))
     }
 }
 
@@ -232,10 +276,11 @@ mod tests {
         begin(41).unwrap();
         note("video.decode_complete", || json!({"decode_us": 900}));
         remember("connected");
-        let (id, path) = take().unwrap().finish().unwrap();
+        let (id, files) = take().unwrap().finish().unwrap();
         assert_eq!((id, active()), (41, None));
         note("after", || unreachable!("the recording ended"));
-        let text = std::fs::read_to_string(&path).unwrap();
+        let [path] = &files[..] else { panic!() };
+        let text = log_file::read_to_string(path);
         std::fs::remove_file(path).unwrap();
         let lines: Vec<Value> = text
             .lines()
@@ -250,5 +295,31 @@ mod tests {
             && l["epoch_ms"].as_u64().is_some()));
         assert_eq!(lines[0]["decode_us"], 900);
         assert!(report("").contains("connected"));
+    }
+    #[test]
+    fn a_full_recording_keeps_its_end() {
+        let dir = std::env::temp_dir().join(format!("nanoctl-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parts = Parts::create(dir.join("viewer"), 4096).unwrap();
+        for n in 0..20_000 {
+            parts.write(&json!({ "n": n }).to_string()).unwrap();
+        }
+        parts.writer.finish().unwrap();
+        assert!(parts.made > PARTS && parts.files.len() == PARTS);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), PARTS);
+        let mut numbers = Vec::new();
+        for file in &parts.files {
+            assert!(std::fs::metadata(file).unwrap().len() <= 4096);
+            for line in log_file::read_to_string(file).lines() {
+                numbers.push(
+                    serde_json::from_str::<Value>(line).unwrap()["n"]
+                        .as_u64()
+                        .unwrap(),
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(numbers.last(), Some(&19_999));
+        assert!(numbers.windows(2).all(|pair| pair[1] == pair[0] + 1));
     }
 }

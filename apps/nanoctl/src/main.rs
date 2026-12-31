@@ -5,6 +5,9 @@ mod finish;
 mod flow;
 mod helper;
 mod home;
+#[path = "../../../crates/nanoctl-agent/src/log_file.rs"]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod log_file;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod low_delay;
 #[cfg(target_os = "macos")]
@@ -27,6 +30,10 @@ mod update;
 #[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
 #[allow(dead_code)]
 mod update_progress;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../../../crates/nanoctl-agent/src/usage.rs"]
+#[allow(dead_code)]
+mod usage;
 mod viewer;
 
 // Connecting, decoding, sound and input. Linux builds the interface only, for headless checks.
@@ -305,7 +312,8 @@ fn main() {
             ("updating", |s| {
                 sample(s, &[("gaming-rig", "windows", true)]);
                 s.settings.sample(false);
-                s.update.sample(update_progress::Step::Downloading { percent: 65 });
+                s.update
+                    .sample(update_progress::Step::Downloading { percent: 65 });
             }),
             ("update-failed", |s| {
                 sample(s, &[("gaming-rig", "windows", true)]);

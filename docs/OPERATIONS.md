@@ -364,12 +364,17 @@ capture to display, for coding agents to study. It works while nanoctl is alread
 running, without a restart:
 
 1. Run the command on the host and play until the problem happens.
-2. Press Ctrl+C. The command prints the path of one `.jsonl` file.
+2. Press Ctrl+C. The command prints the path of one `.jsonl.gz` file.
+   `gunzip -c` or 7-Zip opens it.
 
 The iPhone app can also start it: open Debug logs and turn on **Log everything**
 while connected. Turning it off saves the file on the host.
 
 So can the Mac and Windows app: open the controls beside the picture, then **Logs**.
+
+You don't need to look for the file on the host. In the Mac and Windows app, **Download last
+recording** in **Logs** puts it in your Downloads folder. In the iPhone app, **Get recording** in
+Debug logs downloads one and opens the share sheet. Both need permission to control the host.
 Older recording formats use the iPhone role for all viewers. Check `platform` for the actual OS.
 
 A connected iPhone, Mac or Windows viewer records too. It sends its events after
@@ -380,13 +385,19 @@ The file starts with `dump.summary` (freezes, timing percentiles, slowest frames
 warnings) and one `dump.second` line per second. The `nanoctl debug` report and
 every event follow. CPU use is a share of the whole computer or phone, as Task Manager shows
 it: `host_cpu_percent` is nanoctl, `computer_cpu_percent` is everything on the host (Windows
-only) and `viewer_cpu_percent` is the iPhone app. The summary has the averages. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
+only) and `viewer_cpu_percent` is the app that
+watches. The summary has the averages. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
 newest five are kept.
 
 The file has no pixels, audio, typed text, clipboard contents or credentials. It
 does have device names, IP addresses and logins, so do not post it publicly.
-Recording uses extra CPU and up to about 1 GB of disk on each side, plus the
-saved files.
+
+`input.gamepad_sent` on the viewer and `input.event` on the host share `gamepad_seq`, the number
+of a controller report. It repeats after 256 reports. Together they show how long input took to
+arrive. The buttons and sticks themselves are not recorded.
+Both sides compress while they record, so an hour takes about 100 MB on the host and 20 MB on the
+other computer. The host keeps up to 1 GB and the Mac and Windows app 512 MB, more than ten hours.
+The iPhone keeps 1 GB uncompressed, about two hours. When one is full, its oldest events go first.
 
 ## Troubleshooting
 

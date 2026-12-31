@@ -96,6 +96,78 @@ final class HostRecording {
     }
 }
 
+/// A finished recording on the host, with both sides in it.
+struct SavedRecording: Decodable, Identifiable, Equatable {
+    let id: UInt64
+    let name: String
+    let bytes: Int64
+
+    var started: Date { Date(timeIntervalSince1970: Double(id) / 1_000) }
+    /// Built here, so the host cannot choose where the file goes.
+    var fileName: String { "nanoctl-dump-\(id).jsonl" + (name.hasSuffix(".gz") ? ".gz" : "") }
+}
+
+struct SavedRecordings: Decodable, Equatable {
+    /// The host is still writing the newest one.
+    let saving: Bool
+    let recordings: [SavedRecording]
+
+    static func list(base: URL, network: URLSession) async throws -> SavedRecordings {
+        try JSONDecoder().decode(SavedRecordings.self, from: try await get("", base: base, network: network))
+    }
+
+    /// Comes in parts, so a dropout costs one part and not the whole file.
+    static func download(_ recording: SavedRecording, base: URL, network: URLSession,
+                         progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: recording.fileName)
+        try Data().write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let file = try FileHandle(forWritingTo: url)
+        do {
+            var received: Int64 = 0
+            while true {
+                let part = try await get("/\(recording.id)/\(received)", base: base, network: network)
+                if part.isEmpty { break }
+                try file.write(contentsOf: part)
+                received += Int64(part.count)
+                await progress(min(1, Double(received) / Double(max(1, recording.bytes))))
+            }
+            try file.close()
+            guard received == recording.bytes else { throw ViewerError("The recording is incomplete.") }
+            return url
+        } catch {
+            try? file.close()
+            remove(url)
+            throw error
+        }
+    }
+
+    static func remove(_ url: URL) {
+        guard url.deletingLastPathComponent().lastPathComponent == folder.lastPathComponent else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static var folder: URL {
+        FileManager.default.temporaryDirectory.appending(path: "NanoctlRecordings", directoryHint: .isDirectory)
+    }
+
+    private static func get(_ path: String, base: URL, network: URLSession) async throws -> Data {
+        let request = URLRequest(url: base.appending(path: "v1/diagnostics/recordings\(path)"), timeoutInterval: 30)
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let (data, response) = try await network.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200 else { throw ViewerError("The host answered HTTP \(status).") }
+                return data
+            } catch let error as URLError where attempt < 5 && error.code != .cancelled {
+                try await Task.sleep(for: .seconds(attempt))
+            }
+        }
+    }
+}
+
 /// Reads log files in pieces that end at a line break and fit one request.
 struct LineChunks {
     private var files: ArraySlice<URL>

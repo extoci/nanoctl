@@ -1985,6 +1985,13 @@ async fn connect_once_with_direct_udp(
                             full_sent = true;
                         }
                     }
+                    if changed {
+                        // The host notes the same number when it arrives. No buttons or sticks.
+                        crate::recorder::note("input.gamepad_sent", || {
+                            serde_json::json!({"gamepad_seq": next_seq, "udp": sparse_sent,
+                                "control": full_sent, "send_us": now.elapsed().as_micros() as u64})
+                        });
+                    }
                     if full_sent {
                         schedule.record_full_sent(now);
                         if sparse_sent && changed {

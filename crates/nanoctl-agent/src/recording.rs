@@ -3,12 +3,12 @@
 //! A terminal holds a small switch file while it wants a recording. The agent
 //! polls it, so recording starts and stops without a restart. A connected
 //! phone can flip the same switch over its control channel. When recording
-//! stops, the host and phone events are merged into one JSONL dump.
+//! stops, the host and phone events are merged into one compressed JSONL dump.
 
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{config::AgentConfig, tailnet::Tailnet};
+use crate::{config::AgentConfig, log_file, tailnet::Tailnet};
 
 const POLL: Duration = Duration::from_millis(500);
 /// The terminal renews its switch file this often. A killed terminal can leave
@@ -34,7 +34,14 @@ const PHONE_IDLE: Duration = Duration::from_secs(15);
 const PHONE_AWAY: Duration = Duration::from_secs(60);
 const DUMPS_KEPT: usize = 5;
 pub const MAX_PHONE_CHUNK: usize = 1024 * 1024;
+/// What one part may hold once unpacked.
+const MAX_PHONE_TEXT: usize = 8 * 1024 * 1024;
+/// On disk, compressed. A phone keeps a plain gigabyte, which ends up far below this.
 const MAX_PHONE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Merging hours of events takes minutes.
+const SAVE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A viewer downloads a saved recording in parts, so a dropout costs one part.
+const DOWNLOAD_PART: u64 = 4 * 1024 * 1024;
 
 /// Recordings are named by their start time in Unix milliseconds.
 pub type RecordingId = u64;
@@ -56,6 +63,23 @@ static PHONE: Mutex<Phone> = Mutex::new(Phone {
     done: None,
 });
 static ATTACHED: AtomicBool = AtomicBool::new(false);
+/// Set from the end of a recording until its file is there.
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+impl Phone {
+    /// Whether the rest of the phone's log can still come.
+    fn is_owed(&self, stopped: Instant) -> bool {
+        let last = self.last_chunk.map_or(stopped, |at| at.max(stopped));
+        if self.done.is_some_and(|at| at >= stopped) || last.elapsed() >= PHONE_IDLE {
+            return false;
+        }
+        // It can disconnect while its log is still on the way.
+        let sending = self
+            .last_chunk
+            .is_some_and(|at| self.done.is_none_or(|done| done < at));
+        self.connected > 0 || sending
+    }
+}
 
 fn phone() -> MutexGuard<'static, Phone> {
     PHONE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -151,7 +175,7 @@ impl Paths {
     }
 
     fn phone_log(&self, id: RecordingId) -> PathBuf {
-        self.work.join(format!("{id}-phone.jsonl"))
+        self.work.join(format!("{id}-phone.jsonl.gz"))
     }
 
     fn hold(&self, id: RecordingId, until_ms: u64) -> std::io::Result<()> {
@@ -197,6 +221,22 @@ impl Paths {
         }
     }
 
+    fn read_dump(&self, id: RecordingId, from: u64) -> Result<Option<Vec<u8>>> {
+        let dumps = self.dumps();
+        let Some(path) = dumps.iter().find(|path| dump_id(path) == Some(id)) else {
+            return Ok(None);
+        };
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut part = Vec::new();
+        file.take(DOWNLOAD_PART).read_to_end(&mut part)?;
+        Ok(Some(part))
+    }
+
+    fn dump(&self, id: RecordingId) -> PathBuf {
+        self.dumps.join(format!("nanoctl-dump-{id}.jsonl.gz"))
+    }
+
     /// Newest first. The names sort by time.
     fn dumps(&self) -> Vec<PathBuf> {
         let mut dumps: Vec<PathBuf> = std::fs::read_dir(&self.dumps)
@@ -204,18 +244,45 @@ impl Paths {
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "jsonl")
-            })
+            .filter(|path| dump_id(path).is_some())
             .collect();
         dumps.sort_unstable_by(|a, b| b.cmp(a));
         dumps
     }
 }
 
+/// Earlier versions did not compress.
+fn dump_id(path: &Path) -> Option<RecordingId> {
+    let name = path.file_name()?.to_str()?.strip_prefix("nanoctl-dump-")?;
+    name.strip_suffix(".gz")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")?
+        .parse()
+        .ok()
+}
+
 pub fn dumps() -> Vec<PathBuf> {
     Paths::real().map(|paths| paths.dumps()).unwrap_or_default()
+}
+
+/// The saved recordings for a viewer that wants a copy, newest first.
+pub fn saved() -> Result<Value> {
+    let paths = Paths::real()?;
+    let recordings: Vec<Value> = paths
+        .dumps()
+        .iter()
+        .filter_map(|path| {
+            let bytes = std::fs::metadata(path).ok()?.len();
+            let name = path.file_name()?.to_str()?;
+            Some(json!({"id": dump_id(path)?, "name": name, "bytes": bytes}))
+        })
+        .collect();
+    Ok(json!({"saving": SAVING.load(Ordering::Acquire), "recordings": recordings}))
+}
+
+/// Part of a saved recording. Empty at its end.
+pub fn read_saved(id: RecordingId, from: u64) -> Result<Option<Vec<u8>>> {
+    Paths::real()?.read_dump(id, from)
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +328,11 @@ pub async fn follow(
                     continue;
                 }
                 let _ = std::fs::write(paths.started(id), b"");
+                {
+                    let mut phone = phone();
+                    phone.last_chunk = None;
+                    phone.done = None;
+                }
                 tracing::info!(target: "nanoctl::status", "Recording everything");
                 crate::flight_recorder::record_json(
                     "system",
@@ -273,9 +345,11 @@ pub async fn follow(
                 last_snapshot = Instant::now();
             }
             Some(id) if wanted != Some(id) => {
+                SAVING.store(true, Ordering::Release);
                 state().send_replace(None);
                 phone().wants = None;
                 finish(&paths, &config, &tailnet, id).await;
+                SAVING.store(false, Ordering::Release);
                 current = None;
             }
             Some(_) => {
@@ -312,17 +386,7 @@ async fn finish(paths: &Paths, config: &AgentConfig, tailnet: &Arc<dyn Tailnet>,
     let ended_ms = epoch_ms();
     // Close the host recording first. Uploading must not disturb what it measured.
     let _ = tokio::task::spawn_blocking(crate::flight_recorder::shutdown).await;
-    loop {
-        {
-            let phone = phone();
-            let last = phone.last_chunk.map_or(stopped, |at| at.max(stopped));
-            if phone.connected == 0
-                || phone.done.is_some_and(|at| at >= stopped)
-                || last.elapsed() >= PHONE_IDLE
-            {
-                break;
-            }
-        }
+    while phone().is_owed(stopped) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let node = tailnet.status().await.unwrap_or_default();
@@ -349,11 +413,20 @@ async fn finish(paths: &Paths, config: &AgentConfig, tailnet: &Arc<dyn Tailnet>,
 async fn dump(paths: &Paths, id: RecordingId, ended_ms: u64, report: String) -> Result<PathBuf> {
     let host = crate::flight_recorder::files();
     let phone = paths.phone_log(id);
-    let output = paths.dumps.join(format!("nanoctl-dump-{id}.jsonl"));
+    let output = paths.dump(id);
     tokio::task::spawn_blocking(move || {
         write_dump(&output, id, ended_ms, &host, &phone, &report).map(|()| output)
     })
     .await?
+}
+
+/// The text of a request. Viewers compress it when this host says it can read that.
+pub fn unpack(body: &[u8]) -> Result<String> {
+    if !body.starts_with(&[0x1f, 0x8b]) {
+        return Ok(std::str::from_utf8(body)?.to_owned());
+    }
+    let text = log_file::unblock(body, MAX_PHONE_TEXT)?.context("this part is too large")?;
+    Ok(String::from_utf8(text)?)
 }
 
 /// Stores part of a phone's log. `offset_ms` turns phone time into host time.
@@ -386,6 +459,7 @@ fn append_phone_in(
         write_with_time(&mut output, time, line.trim())?;
         accepted += 1;
     }
+    let output = log_file::block(&output)?;
     let mut phone = phone();
     let path = paths.phone_log(id);
     let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
@@ -516,7 +590,7 @@ impl Switch {
             if !self.paths.started(self.id).exists() {
                 bail!("the running agent did not record. Restart nanoctl once, then try again");
             }
-            if started.elapsed() > Duration::from_secs(300) {
+            if started.elapsed() > SAVE_LIMIT {
                 bail!("the agent did not save the recording in time");
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -526,56 +600,152 @@ impl Switch {
 
 /// The computer that was watched adds what this one saw to its own recording.
 ///
-/// `file` holds one event per line. Released hosts only accept the phone's role, so the events
+/// `files` hold one event per line, oldest first. Released hosts only accept the phone's role, so the events
 /// carry it too and name their real platform beside it.
-pub async fn send(base: &str, id: RecordingId, file: &Path) -> Result<()> {
+pub async fn send(base: &str, id: RecordingId, files: &[PathBuf]) -> Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()?;
     let url = format!("{base}/v1/diagnostics/client-log");
-    let post = |body: String| {
-        client
-            .post(&url)
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body(body)
-            .send()
+    let post = async |body: Vec<u8>| {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let request = client
+                .post(&url)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(body.clone());
+            match request.send().await {
+                Err(_) if tries < 4 => tokio::time::sleep(Duration::from_secs(tries)).await,
+                answer => return answer,
+            }
+        }
     };
     // The fastest of a few round trips has the smallest clock error.
     let mut best: Option<(u64, i64)> = None;
+    let mut gzip = false;
     for _ in 0..5 {
         let sent = epoch_ms();
-        let answer: Value = post(String::new())
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let answer: Value = post(Vec::new()).await?.error_for_status()?.json().await?;
         let received = epoch_ms();
         let host = answer["epochMs"].as_i64().context("no host clock")?;
+        gzip = answer["gzip"] == true;
         let trip = received.saturating_sub(sent);
         if best.is_none_or(|(fastest, _)| trip < fastest) {
             best = Some((trip, host - (sent + trip / 2) as i64));
         }
     }
     let offset = best.map_or(0, |(_, offset)| offset);
-    let mut lines = BufReader::new(File::open(file)?).lines();
+    let mut files = files.iter();
+    let mut reader = None;
+    let limit = if gzip {
+        MAX_PHONE_TEXT / 2
+    } else {
+        MAX_PHONE_CHUNK / 2
+    };
     loop {
-        let mut chunk = String::new();
-        while chunk.len() < MAX_PHONE_CHUNK / 2 {
-            let Some(line) = lines.next() else { break };
-            chunk.push_str(&line?);
-            chunk.push('\n');
+        let mut chunk = format!(
+            "{}\n",
+            json!({"recording": id, "offset_ms": offset, "done": false})
+        )
+        .into_bytes();
+        let empty = chunk.len();
+        while chunk.len() < limit {
+            let Some(from) = &mut reader else {
+                let Some(file) = files.next() else { break };
+                reader = Some(log_file::open(file)?);
+                continue;
+            };
+            if from.read_until(b'\n', &mut chunk)? == 0 {
+                reader = None;
+            }
         }
-        let done = chunk.is_empty();
-        let header = json!({"recording": id, "offset_ms": offset, "done": done});
-        post(format!("{header}\n{chunk}"))
-            .await?
-            .error_for_status()?;
+        let done = chunk.len() == empty;
+        if done {
+            chunk = json!({"recording": id, "offset_ms": offset, "done": true})
+                .to_string()
+                .into_bytes();
+        }
+        if gzip {
+            chunk = log_file::block(&chunk)?;
+        }
+        post(chunk).await?.error_for_status()?;
         if done {
             return Ok(());
         }
     }
+}
+
+/// Copies the newest recording of another computer into `folder`. Waits while it is being saved.
+/// `None` when that computer has none.
+pub async fn fetch(base: &str, folder: &Path) -> Result<Option<PathBuf>> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let get = async |path: String| {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let part = async {
+                let url = format!("{base}/v1/diagnostics/recordings{path}");
+                let answer = client.get(url).send().await?.error_for_status()?;
+                answer.bytes().await
+            };
+            match part.await {
+                Err(error) if !error.is_status() && tries < 6 => {
+                    tokio::time::sleep(Duration::from_secs(tries)).await;
+                }
+                answer => return answer,
+            }
+        }
+    };
+    let started = Instant::now();
+    let list = loop {
+        let list: Value = serde_json::from_slice(&get(String::new()).await?)?;
+        if list["saving"] != true {
+            break list;
+        }
+        if started.elapsed() > SAVE_LIMIT {
+            bail!("the recording was not saved in time");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let Some(newest) = list["recordings"].get(0) else {
+        return Ok(None);
+    };
+    let id = newest["id"].as_u64().context("a recording has no id")?;
+    let bytes = newest["bytes"]
+        .as_u64()
+        .context("a recording has no size")?;
+    let ending = if newest["name"]
+        .as_str()
+        .is_some_and(|it| it.ends_with(".gz"))
+    {
+        "jsonl.gz"
+    } else {
+        "jsonl"
+    };
+    let path = folder.join(format!("nanoctl-dump-{id}.{ending}"));
+    // Fetching the same one twice ends with one file, and a failed copy leaves none.
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    let mut from = 0;
+    loop {
+        let part = get(format!("/{id}/{from}")).await?;
+        if part.is_empty() {
+            break;
+        }
+        file.write_all(&part)?;
+        from += part.len() as u64;
+    }
+    if from != bytes {
+        bail!("the recording is incomplete");
+    }
+    file.persist(&path)?;
+    Ok(Some(path))
 }
 
 /// Records with the agent that is already running until Ctrl+C.
@@ -606,7 +776,7 @@ pub async fn attach() -> Result<()> {
 /// Reads one side in file order and yields `(host_ms, line)`.
 struct Lines<'a> {
     files: std::slice::Iter<'a, PathBuf>,
-    reader: Option<BufReader<File>>,
+    reader: Option<Box<dyn BufRead + Send>>,
     range: std::ops::RangeInclusive<u64>,
     stamped: bool,
 }
@@ -634,7 +804,7 @@ impl Iterator for Lines<'_> {
     fn next(&mut self) -> Option<Line> {
         loop {
             let Some(reader) = &mut self.reader else {
-                self.reader = File::open(self.files.next()?).ok().map(BufReader::new);
+                self.reader = log_file::open(self.files.next()?).ok();
                 continue;
             };
             let mut bytes = Vec::new();
@@ -691,7 +861,8 @@ fn write_dump(
     let partial = output.with_extension("partial");
     let result = (|| {
         let mut summary = Summary::new(id);
-        let mut writer = BufWriter::new(private_append(&events)?);
+        let mut writer =
+            BufWriter::with_capacity(256 * 1024, log_file::Writer::new(private_append(&events)?));
         loop {
             let host_first = match (host.peek(), phone.peek()) {
                 (Some(host), Some(phone)) => host.host_ms <= phone.host_ms,
@@ -715,8 +886,9 @@ fn write_dump(
             }
         }
         writer.flush()?;
+        writer.get_mut().finish()?;
 
-        let mut writer = BufWriter::new(private_append(&partial)?);
+        let mut writer = BufWriter::new(log_file::Writer::new(private_append(&partial)?));
         let mut header = |value: Value| writeln!(writer, "{value}");
         header(json!({
             "event": "dump.header", "read_me": README, "version": env!("CARGO_PKG_VERSION"),
@@ -729,9 +901,10 @@ fn write_dump(
             header(second)?;
         }
         header(json!({"event": "dump.report", "markdown": report}))?;
-        std::io::copy(&mut File::open(&events)?.take(u64::MAX), &mut writer)?;
         writer.flush()?;
+        writer.get_mut().finish()?;
         drop(writer);
+        std::io::copy(&mut File::open(&events)?, &mut private_append(&partial)?)?;
         std::fs::rename(&partial, output)?;
         Ok(())
     })();
@@ -816,7 +989,8 @@ struct Summary {
     viewer: Coverage,
     start: u64,
     seconds: BTreeMap<u64, Second>,
-    samples: BTreeMap<&'static str, Vec<u64>>,
+    /// Hours of frames, so not in 64 bits.
+    samples: BTreeMap<&'static str, Vec<u32>>,
     counts: BTreeMap<String, u64>,
     sent_at: Vec<u64>,
     shown_at: Vec<u64>,
@@ -856,7 +1030,10 @@ impl Summary {
         let value = value
             .as_u64()
             .or_else(|| value.as_f64().map(|v| v as u64))?;
-        self.samples.entry(name).or_default().push(value);
+        self.samples
+            .entry(name)
+            .or_default()
+            .push(value.try_into().unwrap_or(u32::MAX));
         Some(value)
     }
 
@@ -1099,7 +1276,7 @@ mod tests {
         assert!(append_phone_in(&paths, id, -5_000, true, &phone).unwrap() > 60);
         assert!(append_phone_in(&paths, id, 0, false, "{\"role\":\"host\"}").is_err());
 
-        let output = paths.dumps.join("nanoctl-dump-1.jsonl");
+        let output = paths.dump(1);
         write_dump(
             &output,
             id,
@@ -1109,8 +1286,7 @@ mod tests {
             "# report",
         )
         .unwrap();
-        let lines: Vec<Value> = std::fs::read_to_string(&output)
-            .unwrap()
+        let lines: Vec<Value> = log_file::read_to_string(&output)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -1149,14 +1325,19 @@ mod tests {
     #[test]
     fn cleaning_keeps_the_newest_dumps_and_the_switch() {
         let (logs, paths) = scratch("clean");
-        for id in 1..=8 {
+        for id in 1..=7 {
+            // As saved by an earlier version.
             std::fs::write(paths.dumps.join(format!("nanoctl-dump-{id}.jsonl")), b"").unwrap();
         }
+        std::fs::write(paths.dump(8), b"abc").unwrap();
         paths.hold(9, 100).unwrap();
         std::fs::write(paths.phone_log(8), b"").unwrap();
         paths.clean(8);
         assert_eq!(paths.dumps().len(), DUMPS_KEPT);
-        assert!(paths.dumps()[0].ends_with("nanoctl-dump-8.jsonl"));
+        assert!(paths.dumps()[0].ends_with("nanoctl-dump-8.jsonl.gz"));
+        assert_eq!(paths.read_dump(8, 1).unwrap().unwrap(), b"bc");
+        assert_eq!(paths.read_dump(8, 3).unwrap().unwrap(), b"");
+        assert!(paths.read_dump(1, 0).unwrap().is_none());
         assert!(paths.switch.exists() && !paths.phone_log(8).exists());
         std::fs::remove_dir_all(logs).unwrap();
     }

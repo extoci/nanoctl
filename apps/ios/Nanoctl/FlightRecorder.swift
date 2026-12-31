@@ -815,6 +815,9 @@ struct FlightRecorderControlSection: View {
     @State private var busy = false
     @State private var export: RecorderExport?
     @State private var exportError: String?
+    @State private var saved: SavedRecordings?
+    @State private var download: Task<Void, Never>?
+    @State private var downloaded = 0.0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -862,6 +865,7 @@ struct FlightRecorderControlSection: View {
             .font(.caption.weight(.medium))
             .disabled(busy)
             if busy { ProgressView().controlSize(.small) }
+            hostRecordings
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
@@ -869,9 +873,18 @@ struct FlightRecorderControlSection: View {
             enabled = FlightRecorderSettings.isEnabled
             snapshot = await FlightRecorder.shared.snapshot()
         }
+        // A recording appears once the PC has both halves of it.
+        .task(id: enabled) {
+            while !enabled, !Task.isCancelled {
+                saved = await session.savedRecordings()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+        .onDisappear { download?.cancel() }
         .sheet(item: $export) { item in
             DiagnosticsShareSheet(item: item.url)
                 .onDisappear {
+                    SavedRecordings.remove(item.url)
                     Task { await FlightRecorder.shared.removeExport(item.url) }
                 }
         }
@@ -881,6 +894,55 @@ struct FlightRecorderControlSection: View {
             Button("OK", role: .cancel) { exportError = nil }
         } message: {
             Text(exportError ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private var hostRecordings: some View {
+        if download != nil {
+            HStack(spacing: 12) {
+                ProgressView(value: downloaded).accessibilityLabel("Downloading recording")
+                Button("Cancel") { download?.cancel() }
+            }
+            .font(.caption.weight(.medium))
+        } else if !enabled, let saved, saved.saving || !saved.recordings.isEmpty {
+            HStack(spacing: 12) {
+                Text(saved.saving ? "Saving on the PC…" : "Saved on the PC")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if saved.saving {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Menu {
+                        ForEach(saved.recordings) { recording in
+                            Button {
+                                get(recording)
+                            } label: {
+                                Text(recording.started.formatted(date: .abbreviated, time: .shortened))
+                                Text(ByteCountFormatter.string(fromByteCount: recording.bytes, countStyle: .file))
+                            }
+                        }
+                    } label: {
+                        Label("Get recording", systemImage: "arrow.down.circle")
+                    }
+                    .font(.caption.weight(.medium))
+                }
+            }
+        }
+    }
+
+    private func get(_ recording: SavedRecording) {
+        downloaded = 0
+        download = Task { @MainActor in
+            defer { download = nil }
+            do {
+                let url = try await session.downloadRecording(recording) { downloaded = $0 }
+                export = RecorderExport(url: url)
+            } catch {
+                guard !Task.isCancelled else { return }
+                exportError = "Could not download the recording. Try again."
+            }
         }
     }
 

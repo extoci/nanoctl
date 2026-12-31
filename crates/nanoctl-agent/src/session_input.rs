@@ -514,6 +514,7 @@ async fn admit_input_packet(sender: &InputSender, packet: InputPacket) -> InputA
                 coalesced: false,
                 dropped: true,
                 redacted,
+                gamepad_seq: None,
             });
         }
         return InputAdmission::Oversized;
@@ -592,6 +593,7 @@ async fn admit_input_packet(sender: &InputSender, packet: InputPacket) -> InputA
             coalesced,
             dropped: !accepted,
             redacted,
+            gamepad_seq: None,
         });
     }
     if accepted {
@@ -891,6 +893,9 @@ impl GamepadSender {
                 coalesced,
                 dropped: false,
                 redacted,
+                gamepad_seq: (bytes.first() == Some(&2))
+                    .then(|| bytes.get(1).copied())
+                    .flatten(),
             });
         }
         true
@@ -1178,6 +1183,7 @@ impl SessionInput {
                 coalesced: false,
                 dropped: false,
                 redacted,
+                gamepad_seq: None,
             });
         }
         #[cfg(test)]
@@ -1253,6 +1259,7 @@ impl SessionInput {
                 coalesced: false,
                 dropped: false,
                 redacted,
+                gamepad_seq: None,
             });
         }
         if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
@@ -1345,6 +1352,7 @@ impl SessionInput {
                 coalesced: false,
                 dropped: false,
                 redacted,
+                gamepad_seq: None,
             });
         }
         match motion_kind {

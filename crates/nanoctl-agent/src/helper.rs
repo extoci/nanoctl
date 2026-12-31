@@ -58,8 +58,11 @@ pub enum Action {
     SendRecording {
         base: String,
         id: String,
-        file: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
+    /// Copy the newest recording of another computer into a folder and print its path.
+    FetchRecording { base: String, folder: PathBuf },
     /// Succeeds when the controller driver is installed.
     Driver,
 }
@@ -139,10 +142,17 @@ pub async fn run(action: Action, config_path: &Path) -> Result<()> {
             .await??;
             println!("{}", switch.collect().await?.display());
         }
-        Action::SendRecording { base, id, file } => {
-            let sent = crate::recording::send(&base, id.parse()?, &file).await;
-            let _ = std::fs::remove_file(file);
+        Action::SendRecording { base, id, files } => {
+            let sent = crate::recording::send(&base, id.parse()?, &files).await;
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
             sent?;
+        }
+        Action::FetchRecording { base, folder } => {
+            if let Some(path) = crate::recording::fetch(&base, &folder).await? {
+                println!("{}", path.display());
+            }
         }
         Action::Driver => {
             #[cfg(all(windows, feature = "media"))]

@@ -462,6 +462,18 @@ final class Session {
         return await DebugReport.collect(client: client, base: endpoint?.base, network: network)
     }
 
+    /// The recordings that the last host has, or `nil` when it cannot be asked.
+    func savedRecordings() async -> SavedRecordings? {
+        guard let base = endpoint?.base else { return nil }
+        return try? await SavedRecordings.list(base: base, network: network)
+    }
+
+    func downloadRecording(_ recording: SavedRecording,
+                           progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+        guard let base = endpoint?.base else { throw ViewerError("Connect to the computer first.") }
+        return try await SavedRecordings.download(recording, base: base, network: network, progress: progress)
+    }
+
     func start(_ endpoint: HostEndpoint) {
         self.endpoint = endpoint
         restoreStreamSettings(for: endpoint)

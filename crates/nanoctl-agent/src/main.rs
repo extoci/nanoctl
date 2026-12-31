@@ -197,6 +197,7 @@ mod input_thread;
 mod labs;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;
+mod log_file;
 #[cfg(target_os = "macos")]
 mod macos_app;
 #[cfg(all(feature = "media", target_os = "macos"))]
@@ -1344,7 +1345,13 @@ mod tests {
                 "send-recording",
                 "https://office.example.ts.net:7337",
                 "1",
-                "file",
+                "older-file",
+                "newer-file",
+            ],
+            &[
+                "fetch-recording",
+                "https://office.example.ts.net:7337",
+                "folder",
             ],
             &["driver"],
         ] {
