@@ -322,7 +322,14 @@ private final class CoreHapticEngine: HapticEngineControlling, @unchecked Sendab
     }
 
     func setHandlers(stopped: @escaping @Sendable () -> Void, reset: @escaping @Sendable () -> Void) {
-        engine.stoppedHandler = { _ in stopped() }
+        engine.stoppedHandler = { reason in
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "haptics", event: "haptics.engine_stopped", fields: [
+                    "reason": reason.rawValue,
+                ])
+            }
+            stopped()
+        }
         engine.resetHandler = reset
     }
 
@@ -334,7 +341,7 @@ private final class CoreHapticEngine: HapticEngineControlling, @unchecked Sendab
         let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
             CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
             CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
-        ], relativeTime: 0, duration: 3600)
+        ], relativeTime: 0, duration: TimeInterval(GCHapticDurationInfinite))
         let pattern = try CHHapticPattern(events: [event], parameters: [])
         return CoreHapticPlayer(try engine.makeAdvancedPlayer(with: pattern))
     }
@@ -346,23 +353,45 @@ private final class CoreHapticEngine: HapticEngineControlling, @unchecked Sendab
 
 @MainActor
 final class HapticLane {
-    private let engine: any HapticEngineControlling
+    /// Creating and starting an engine is slow, and rumble can change 100 times a second.
+    static let retryInterval: TimeInterval = 0.25
+
+    private let makeEngine: () -> (any HapticEngineControlling)?
+    private let scheduleCleanup: @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void
+    private let clock: () -> TimeInterval
+    private var engine: (any HapticEngineControlling)?
+    private var retryAt: TimeInterval = 0
     private var player: (any HapticPlayerControlling)?
     private let invalidations = OSAllocatedUnfairLock(initialState: UInt64(0))
     private var handledGeneration: UInt64 = 0
     private var needsStart = true
 
     convenience init?(controller: GCController, locality: GCHapticsLocality) {
-        guard let engine = controller.haptics?.createEngine(withLocality: locality) else { return nil }
-        self.init(engine: CoreHapticEngine(engine))
+        guard controller.haptics != nil else { return nil }
+        self.init(makeEngine: { [weak controller] in
+            controller?.haptics?.createEngine(withLocality: locality).map(CoreHapticEngine.init)
+        })
     }
 
-    init(engine: any HapticEngineControlling,
+    init(makeEngine: @escaping () -> (any HapticEngineControlling)?,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          scheduleCleanup: @escaping @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void = { cleanup in
              Task { @MainActor in cleanup() }
          }) {
-        self.engine = engine
-        let invalidate: @Sendable () -> Void = { [weak self, invalidations] in
+        self.makeEngine = makeEngine
+        self.clock = clock
+        self.scheduleCleanup = scheduleCleanup
+        _ = ensureEngineRunning()
+    }
+
+    deinit {
+        player?.stop()
+        engine?.stop()
+    }
+
+    private func newEngine() -> (any HapticEngineControlling)? {
+        guard let engine = makeEngine() else { return nil }
+        let invalidate: @Sendable () -> Void = { [weak self, invalidations, scheduleCleanup] in
             // Record the callback before returning to Core Haptics. Feedback may
             // arrive on the main actor before the queued cleanup gets to run.
             let generation = invalidations.withLock { generation in
@@ -374,12 +403,17 @@ final class HapticLane {
             }
         }
         engine.setHandlers(stopped: invalidate, reset: invalidate)
-        _ = ensureEngineRunning()
+        return engine
     }
 
-    deinit {
-        player?.stop()
-        engine.stop()
+    /// iOS can refuse to start an engine again after it stopped it, so the next
+    /// start always gets a new one.
+    private func discardEngine() {
+        stop()
+        needsStart = true
+        engine?.setHandlers(stopped: {}, reset: {})
+        engine?.stop()
+        engine = nil
     }
 
     private func handleInvalidation(_ generation: UInt64) {
@@ -390,8 +424,7 @@ final class HapticLane {
                 "generation": generation,
             ])
         }
-        stop()
-        needsStart = true
+        discardEngine()
     }
 
     private func ensureEngineRunning() -> Bool {
@@ -399,7 +432,12 @@ final class HapticLane {
         // delayed cleanup for this generation must leave its replacement alone.
         handleInvalidation(invalidations.withLock { $0 })
         guard needsStart else { return true }
+        guard clock() >= retryAt else { return false }
+        retryAt = clock() + Self.retryInterval
+        discardEngine()
         do {
+            engine = newEngine()
+            guard let engine else { throw CHHapticError(.notSupported) }
             try engine.start()
             needsStart = false
             if FlightRecorder.isEnabled {
@@ -415,8 +453,7 @@ final class HapticLane {
                     "error": error.localizedDescription,
                 ])
             }
-            stop()
-            needsStart = true
+            discardEngine()
             return false
         }
     }
@@ -426,7 +463,7 @@ final class HapticLane {
             stop()
             return
         }
-        guard ensureEngineRunning() else { return }
+        guard ensureEngineRunning(), let engine else { return }
         do {
             if player == nil {
                 let nextPlayer = try engine.makePlayer()
@@ -437,8 +474,12 @@ final class HapticLane {
             }
             try player?.send(intensity: intensity, sharpness: sharpness)
         } catch {
-            stop()
-            needsStart = true
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "haptics", event: "haptics.player_error", fields: [
+                    "error": error.localizedDescription,
+                ])
+            }
+            discardEngine()
         }
     }
 
