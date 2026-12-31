@@ -24,6 +24,10 @@ const LINK_PROBE_GAIN: f64 = 1.01;
 const LINK_EVENT: Duration = Duration::from_secs(3);
 const LINK_ESTIMATE_HOLD: Duration = Duration::from_secs(10);
 const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
+/// How often viewers send a Ping.
+const PING_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a proven rate keeps single slow Pongs from cutting the bitrate.
+const PROVEN_RATE_HOLD: Duration = Duration::from_secs(10);
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +155,9 @@ pub struct RateController {
     last_sample: Option<Instant>,
     rtts: VecDeque<(Instant, Duration)>,
     last_delay: Option<(Instant, DelaySignal)>,
+    last_ping: Option<(Instant, Duration)>,
+    /// A rate that the link must be able to carry, see `note_drain`.
+    proven_kbps: Option<(Instant, f64)>,
     last_congestion_cut: Option<CongestionCut>,
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
@@ -189,6 +196,8 @@ impl RateController {
             last_sample: None,
             rtts: VecDeque::new(),
             last_delay: None,
+            last_ping: None,
+            proven_kbps: None,
             last_congestion_cut: None,
             hold_delay_cut_until: None,
             last_congestion: None,
@@ -407,6 +416,39 @@ impl RateController {
         }
     }
 
+    /// A game that fills the host delays single Pongs by 30 to 200 ms on an
+    /// idle link. That looks like a queue, but a queue can only drain with the
+    /// capacity that video leaves unused. When the RTT falls faster than that
+    /// while video keeps sending, the link is faster than the current rate.
+    fn note_drain(&mut self, at: Instant, rtt: Duration) {
+        // Reports repeat the latest RTT until the next Pong arrives.
+        if self.last_ping.is_some_and(|(_, previous)| previous == rtt) {
+            return;
+        }
+        let Some((since, previous)) = self.last_ping.replace((at, rtt)) else {
+            return;
+        };
+        let drained = previous.saturating_sub(rtt);
+        let target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        // A queue also drains when a calm scene sends less.
+        let Some(sent) = self.send_kbps.filter(|sent| *sent >= target * 0.85) else {
+            return;
+        };
+        if drained < Duration::from_millis(15) {
+            return;
+        }
+        // Time between the two Pings, not their Pongs: Pongs bunch up while a
+        // deep queue drains.
+        let elapsed = (at.saturating_duration_since(since) + drained).max(PING_INTERVAL);
+        let spare = (drained.as_secs_f64() / elapsed.as_secs_f64()).min(0.5);
+        let kbps = sent.min(target) / (1.0 - spare);
+        if self.proven_kbps.is_none_or(|(proven_at, proven)| {
+            kbps >= proven || at.saturating_duration_since(proven_at) > PROVEN_RATE_HOLD
+        }) {
+            self.proven_kbps = Some((at, kbps));
+        }
+    }
+
     fn delay_signal(&mut self, sample: LinkSample) -> DelaySignal {
         let previous = self
             .last_delay
@@ -429,6 +471,7 @@ impl RateController {
                 .then(|| (rtt.as_secs_f64() - previous.as_secs_f64()) / seconds)
         });
         self.rtts.push_back((sample.at, rtt));
+        self.note_drain(sample.at, rtt);
         let filtered = self
             .rtts
             .iter()
@@ -461,6 +504,13 @@ impl RateController {
                 .send_kbps
                 .is_none_or(|sent| sent >= effective_target * 0.85);
         let congested = if sending_at_target {
+            // One slow Pong cuts at once, unless the link has just proven that
+            // it carries this rate. Then the RTT has to stay high.
+            let proven = self.proven_kbps.is_some_and(|(at, kbps)| {
+                effective_target <= kbps
+                    && sample.at.saturating_duration_since(at) <= PROVEN_RATE_HOLD
+            });
+            let rtt = if proven { filtered } else { rtt };
             rtt.saturating_sub(baseline) > queue_limit
         } else {
             let (min, max) = self
@@ -1790,6 +1840,53 @@ mod tests {
                 assert!(!delay.congested);
             }
         }
+    }
+
+    #[test]
+    fn slow_pongs_from_a_busy_host_do_not_hold_the_bitrate_down() {
+        // RTTs in ms, 250 ms apart, from a Mac that streamed a game over an
+        // idle link. No video was lost.
+        const RTTS: [u64; 48] = [
+            31, 12, 29, 10, 20, 38, 19, 32, 8, 32, 6, 9, 5, 10, 35, 36, 41, 7, 10, 20, 73, 41, 36,
+            8, 31, 27, 46, 43, 7, 10, 22, 26, 19, 8, 27, 44, 54, 15, 26, 23, 13, 10, 6, 37, 27, 5,
+            19, 44,
+        ];
+        let now = Instant::now();
+        let mut controller = RateController::new(100_000, 60);
+        let mut cuts = 0;
+        for tick in 0..240 {
+            let at = now + PING_INTERVAL * tick as u32;
+            let before = controller.decision().bitrate_kbps;
+            controller.update_sender(f64::from(before), false, at);
+            let mut input = sample(at, 0.0);
+            input.rtt = Some(Duration::from_millis(RTTS[tick % RTTS.len()]));
+            controller.observe(input);
+            cuts += u32::from(controller.decision().bitrate_kbps < before);
+        }
+        assert!(cuts <= 2, "{cuts} cuts");
+        assert!(controller.decision().bitrate_kbps > 10_000);
+    }
+
+    #[test]
+    fn a_draining_queue_never_proves_more_than_the_link_carries() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        let link = 10_000.0;
+        let mut queue_ms = 0.0_f64;
+        for tick in 0..480 {
+            let at = now + PING_INTERVAL * tick;
+            let sent = f64::from(controller.decision().bitrate_kbps);
+            controller.update_sender(sent, false, at);
+            let mut input = sample(at, 0.0);
+            input.rtt = Some(Duration::from_secs_f64((20.0 + queue_ms) / 1_000.0));
+            controller.observe(input);
+            if let Some((_, proven)) = controller.proven_kbps {
+                assert!(proven <= link * 1.01, "tick {tick}: {proven} kbps");
+            }
+            let applied = f64::from(controller.decision().bitrate_kbps);
+            queue_ms = (queue_ms + (applied - link) / link * 250.0).max(0.0);
+        }
+        assert!(controller.last_congestion_cut.is_some());
     }
 
     fn two_megabit_link(ceiling: u32, baseline_rtt: Duration) -> (f64, u32) {
