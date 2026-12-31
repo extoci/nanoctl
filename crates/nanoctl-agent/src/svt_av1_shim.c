@@ -40,14 +40,6 @@ typedef struct {
     void (*release_out_buffer)(EbBufferHeaderType **);
     EbErrorType (*deinit)(EbComponentType *);
     EbErrorType (*deinit_handle)(EbComponentType *);
-    /* Persistent input picture: the encoder copies it internally on send. */
-    EbBufferHeaderType input;
-    EbSvtIOFormat input_format;
-    uint8_t *input_planes;
-    size_t input_planes_len;
-    /* Reused output copy buffer so Rust receives stable memory. */
-    uint8_t *output;
-    size_t output_capacity;
     int width, height, kbps, fps, preset;
     /* Bitrate retarget queued by nano_svt_av1_set_bitrate: attached to the next
        input as a RATE_CHANGE_EVENT private-data node so the rate control
@@ -68,12 +60,6 @@ static int env_int(const char *name, int fallback) {
     const char *value = getenv(name);
     if (!value || !value[0]) return fallback;
     return atoi(value);
-}
-
-static void free_input(NanoSvtAv1 *context) {
-    free(context->input_planes);
-    context->input_planes = NULL;
-    context->input_planes_len = 0;
 }
 
 /* Every submitted frame has already been consumed in low-delay mode.
@@ -102,8 +88,6 @@ void nano_svt_av1_close(NanoSvtAv1 *context) {
         }
         context->deinit_handle(context->handle);
     }
-    free_input(context);
-    free(context->output);
 #ifndef NANO_SVT_STATIC
     if (context->library) unload(context->library);
 #endif
@@ -155,27 +139,6 @@ static int configure(NanoSvtAv1 *context, int realtime) {
 static int start_encoder(NanoSvtAv1 *context) {
     if (context->set_parameter(context->handle, &context->config) != EB_ErrorNone) return -1;
     if (context->init(context->handle) != EB_ErrorNone) return -1;
-    return 0;
-}
-
-static int allocate_input(NanoSvtAv1 *context) {
-    size_t luma = (size_t)context->width * context->height;
-    size_t chroma = luma / 4;
-    free_input(context);
-    context->input_planes = malloc(luma + 2 * chroma);
-    if (!context->input_planes) return -1;
-    context->input_planes_len = luma + 2 * chroma;
-    memset(&context->input, 0, sizeof(context->input));
-    memset(&context->input_format, 0, sizeof(context->input_format));
-    context->input_format.luma = context->input_planes;
-    context->input_format.cb = context->input_planes + luma;
-    context->input_format.cr = context->input_planes + luma + chroma;
-    context->input_format.y_stride = (uint32_t)context->width;
-    context->input_format.cb_stride = (uint32_t)context->width / 2;
-    context->input_format.cr_stride = (uint32_t)context->width / 2;
-    context->input.size = sizeof(context->input);
-    context->input.p_buffer = (uint8_t *)&context->input_format;
-    context->input.n_alloc_len = sizeof(context->input_format);
     return 0;
 }
 
@@ -257,7 +220,6 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     if (bt709) context->config.matrix_coefficients = EB_CICP_MC_BT_709;
     if (start_encoder(context) != 0) goto fail;
     context->initialized = 1;
-    if (allocate_input(context) != 0) goto fail;
     return context;
 
 fail:
@@ -266,25 +228,28 @@ fail:
 }
 
 
-/* Encodes one I420 frame. Copies planes into the persistent input picture,
-   sends it and blocks for the encoded packet. Returns the temporal-unit byte
-   count in *bytes (memory owned by the shim, valid until the next call),
-   0 when the encoder produced no packet for this input, or a negative error. */
+/* SVT copies the planes during send_picture. Keep the borrowed pointers local
+   and hand the encoded packet to the caller before releasing it back to SVT. */
 int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
-                        const uint8_t *v, int64_t pts, int keyframe, const uint8_t **bytes) {
-    if (!context || !y || !u || !v || !bytes) return -1;
-    size_t luma = (size_t)context->width * context->height;
-    size_t chroma = luma / 4;
-    memcpy(context->input_planes, y, luma);
-    memcpy(context->input_planes + luma, u, chroma);
-    memcpy(context->input_planes + luma + chroma, v, chroma);
-    /* n_filled_len is the total sample byte count, not the IO-format struct size. */
-    context->input.n_filled_len = (uint32_t)context->input_planes_len;
-    context->input.pts = pts;
-    context->input.pic_type = EB_AV1_INTER_PICTURE;
-    if (keyframe) context->input.pic_type = EB_AV1_KEY_PICTURE;
-    context->input.flags = 0;
-    context->input.p_app_private = NULL;
+                        const uint8_t *v, int64_t pts, int keyframe,
+                        void (*write_packet)(void *, const uint8_t *, size_t), void *user) {
+    if (!context || !y || !u || !v || !write_packet || !user) return -1;
+    EbSvtIOFormat planes = {0};
+    planes.luma = (uint8_t *)y;
+    planes.cb = (uint8_t *)u;
+    planes.cr = (uint8_t *)v;
+    planes.y_stride = (uint32_t)context->width;
+    planes.cb_stride = planes.cr_stride = planes.y_stride / 2;
+    EbBufferHeaderType input = {0};
+    input.size = sizeof(input);
+    input.p_buffer = (uint8_t *)&planes;
+    input.n_alloc_len = sizeof(planes);
+    input.n_filled_len = (uint32_t)((size_t)context->width * context->height * 3 / 2);
+    input.pts = pts;
+    input.pic_type = EB_AV1_INTER_PICTURE;
+    if (keyframe) {
+        input.pic_type = EB_AV1_KEY_PICTURE;
+    }
     if (context->pending_kbps > 0) {
         context->rate_info.seq_qp = 0;
         context->rate_info.target_bit_rate = (uint32_t)context->pending_kbps * 1000;
@@ -292,9 +257,9 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
         context->rate_node.data = &context->rate_info;
         context->rate_node.size = sizeof(context->rate_info);
         context->rate_node.next = NULL;
-        context->input.p_app_private = &context->rate_node;
+        input.p_app_private = &context->rate_node;
     }
-    if (context->send_picture(context->handle, &context->input) != EB_ErrorNone) return -2;
+    if (context->send_picture(context->handle, &input) != EB_ErrorNone) return -2;
     /* Only consume the event once SVT has accepted the picture. */
     context->pending_kbps = 0;
 
@@ -307,19 +272,8 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
     }
 
     size_t length = packet->n_filled_len;
-    if (length > context->output_capacity) {
-        size_t capacity = length + length / 2;
-        uint8_t *grown = realloc(context->output, capacity);
-        if (!grown) {
-            context->release_out_buffer(&packet);
-            return -4;
-        }
-        context->output = grown;
-        context->output_capacity = capacity;
-    }
-    memcpy(context->output, packet->p_buffer, length);
+    write_packet(user, packet->p_buffer, length);
     context->release_out_buffer(&packet);
-    *bytes = context->output;
     return (int)length;
 }
 

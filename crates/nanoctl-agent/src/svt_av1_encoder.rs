@@ -27,8 +27,17 @@ unsafe extern "C" {
         v: *const u8,
         pts: i64,
         keyframe: c_int,
-        bytes: *mut *const u8,
+        write_packet: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        user: *mut c_void,
     ) -> c_int;
+}
+
+unsafe extern "C" fn write_packet(user: *mut c_void, bytes: *const u8, len: usize) {
+    // SAFETY: encode lends the Vec exclusively until the synchronous callback returns.
+    // SVT owns the packet and the shim releases it after this copy.
+    unsafe {
+        (*user.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len));
+    }
 }
 
 fn full_hd_or_larger(dimensions: (u32, u32)) -> bool {
@@ -212,14 +221,18 @@ impl Active {
         }
     }
 
-    fn encode(&mut self, yuv: &I420Frame, pts: i64, keyframe: bool) -> Result<Vec<u8>> {
+    fn encode(
+        &mut self,
+        yuv: &I420Frame,
+        pts: i64,
+        keyframe: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
         if yuv.dimensions() != (self.dimensions.0 as usize, self.dimensions.1 as usize) {
             bail!("I420 buffer does not match SVT-AV1 dimensions");
         }
-        let mut bytes = std::ptr::null();
-        // SAFETY: All three planes match this encoder's dimensions and remain alive during
-        // the synchronous call. The shim copies input; output remains valid until its next
-        // call, so it is copied into an owned Vec before returning.
+        // SAFETY: SVT copies the tightly packed planes synchronously. The shim
+        // invokes write_packet before returning and retains no Rust pointers.
         let length = unsafe {
             nano_svt_av1_encode(
                 self.handle.as_ptr(),
@@ -228,15 +241,14 @@ impl Active {
                 yuv.v().as_ptr(),
                 pts,
                 keyframe.into(),
-                &mut bytes,
+                write_packet,
+                std::ptr::from_mut(bytes).cast(),
             )
         };
-        if length <= 0 || bytes.is_null() {
+        if length <= 0 || bytes.len() != length as usize {
             bail!("SVT-AV1 failed to produce an immediate temporal unit: {length}");
         }
-        // SAFETY: The shim returns length bytes in its own reused buffer; copy them before
-        // another encode can invalidate the pointer.
-        Ok(unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec())
+        Ok(())
     }
 }
 
@@ -259,6 +271,7 @@ pub struct SvtAv1Encoder {
     force_idr: bool,
     pts: i64,
     yuv: Option<I420Frame>,
+    recycled: Vec<u8>,
     color_convert_ns: u64,
     #[cfg(target_os = "macos")]
     direct_nv12: bool,
@@ -275,6 +288,7 @@ impl SvtAv1Encoder {
             force_idr: true,
             pts: 0,
             yuv: None,
+            recycled: Vec::new(),
             color_convert_ns: 0,
             #[cfg(target_os = "macos")]
             direct_nv12: std::env::var("NANOCTL_SVT_AV1_DIRECT_NV12").as_deref() == Ok("1"),
@@ -321,7 +335,8 @@ impl SvtAv1Encoder {
 
         let keyframe = std::mem::take(&mut self.force_idr);
         let started = (self.adaptive.enabled && !keyframe).then(Instant::now);
-        let bytes = self.active.encode(yuv, self.pts, keyframe)?;
+        let mut bytes = std::mem::take(&mut self.recycled);
+        self.active.encode(yuv, self.pts, keyframe, &mut bytes)?;
         self.pts += 1;
         if let Some(started) = started
             && let Some(preset) = self.adaptive.observe(started.elapsed().as_nanos() as u64)
@@ -349,6 +364,13 @@ impl SvtAv1Encoder {
 }
 
 impl FrameEncoder for SvtAv1Encoder {
+    fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= 4 * 1024 * 1024 && buf.capacity() > self.recycled.capacity() {
+            buf.clear();
+            self.recycled = buf;
+        }
+    }
+
     fn force_keyframe(&mut self) {
         self.force_idr = true;
     }
