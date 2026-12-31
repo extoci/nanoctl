@@ -70,11 +70,16 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
     fun open(session: Session, pads: Map<Int, Pad>, focusLeave: Boolean) {
         stream = session
         controllers = pads
+        // SurfaceView computes the transparent region at layout time. Keep the
+        // panel in its final bounds and animate only the content inside it.
+        list.animate().cancel()
         visibility = VISIBLE
-        animate().cancel()
-        translationX = ui.dp(344).toFloat()
-        animate().translationX(0f).setDuration(320).setInterpolator(PathInterpolator(.32f,.72f,0f,1f)).start()
+        scrollTo(0, 0)
         menu(if (focusLeave) "Disconnect" else "Resume")
+        list.translationX = ui.dp(20).toFloat()
+        list.alpha = 0.8f
+        list.animate().translationX(0f).alpha(1f).setDuration(220)
+            .setInterpolator(PathInterpolator(.32f, .72f, 0f, 1f)).start()
     }
 
     fun refresh(pads: Map<Int, Pad>) {
@@ -85,9 +90,10 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
     val showing get() = stream != null
     fun close(immediate: Boolean = false) {
         stream = null
-        animate().cancel()
+        list.animate().cancel()
         if (immediate) visibility = GONE
-        else animate().translationX(ui.dp(344).toFloat()).setDuration(220).withEndAction { visibility = GONE }.start()
+        else list.animate().translationX(ui.dp(20).toFloat()).alpha(0f).setDuration(120)
+            .withEndAction { visibility = GONE }.start()
     }
 
     fun back() {
