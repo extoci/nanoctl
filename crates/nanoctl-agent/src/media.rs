@@ -47,6 +47,10 @@ pub(crate) mod trace;
 mod macos_capture;
 
 #[cfg(target_os = "windows")]
+#[path = "composed_flip.rs"]
+mod composed_flip;
+
+#[cfg(target_os = "windows")]
 #[path = "dxgi_readback.rs"]
 mod dxgi_readback;
 

@@ -573,6 +573,21 @@ pub(super) fn create_readback_texture(
     Ok(staging)
 }
 
+/// When Windows presented a frame and the time now, both on its performance counter.
+fn present_clock(presented: i64) -> (i64, i64) {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    let (mut now, mut per_second) = (0, 1);
+    // SAFETY: both pointers are valid. These calls cannot fail since Windows XP.
+    unsafe {
+        QueryPerformanceFrequency(&mut per_second);
+        QueryPerformanceCounter(&mut now);
+    }
+    let us = |ticks: i64| (i128::from(ticks) * 1_000_000 / i128::from(per_second.max(1))) as i64;
+    (us(presented), us(now))
+}
+
 impl Duplication {
     fn new(h_monitor: HMONITOR, gpu_requested: bool) -> Result<Self> {
         let permit = OutputPermit::acquire(h_monitor)?;
@@ -676,6 +691,20 @@ impl Duplication {
                 .stats
                 .desktop_updates
                 .fetch_add(u64::from(info.AccumulatedFrames), Ordering::Relaxed);
+            if crate::flight_recorder::enabled() {
+                let (presented_us, now_us) = present_clock(info.LastPresentTime);
+                // Frames that Windows shows but never reports here are missing from the stream.
+                crate::flight_recorder::record_json(
+                    "video",
+                    "video.desktop_update",
+                    serde_json::json!({
+                        "presented_us": presented_us,
+                        "age_us": now_us - presented_us,
+                        "updates": info.AccumulatedFrames,
+                        "protected": info.ProtectedContentMaskedOut.as_bool(),
+                    }),
+                );
+            }
             let dirty_count = self.collect_frame_rects()?;
             if dirty_count == 0 {
                 return Ok(None);
@@ -1315,6 +1344,13 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     let h_monitor = HMONITOR(h_monitor_raw as *mut _);
     let gpu_requested = dup.gpu_requested;
     let mut dup = Some(dup);
+    let _composed = crate::labs::active()
+        .contains(crate::labs::GENERATED_FRAMES)
+        .then(|| {
+            super::composed_flip::ComposedFlip::on(h_monitor)
+                .inspect_err(|error| tracing::warn!(%error, "cannot keep the game on the desktop"))
+                .ok()
+        });
     // A process/system suspend can invalidate the desktop-duplication session
     // without returning ACCESS_LOST: after resume AcquireNextFrame only times
     // out. The same silent death happens after some desktop composition events
