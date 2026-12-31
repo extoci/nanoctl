@@ -13,7 +13,7 @@ use winapi::um::synchapi::CreateEventW;
 
 use crate::gamepad::ExtendedPadState;
 use crate::gamepad_wire::{BatteryState, FeedbackMessage};
-use crate::vigem_ds4_encoding::{encode_accel, encode_battery, encode_gyro};
+use crate::vigem_ds4_encoding::{TouchTracking, encode_accel, encode_battery, encode_gyro};
 
 const IOCTL_PLUGIN_TARGET: u32 = 0x2AA004;
 const IOCTL_UNPLUG_TARGET: u32 = 0x2AA008;
@@ -241,34 +241,6 @@ fn output_feedback(slot: u8, report: &Ds4OutputReport) -> [FeedbackMessage; 2] {
             blue: report.blue,
         },
     ]
-}
-
-#[derive(Default)]
-struct TouchTracking {
-    next: u8,
-    ids: [u8; 2],
-    down: [bool; 2],
-}
-
-impl TouchTracking {
-    fn update(&mut self, down: [bool; 2]) -> [u8; 2] {
-        let previous = self.down;
-        self.down = down;
-        for finger in 0..2 {
-            if down[finger] && !previous[finger] {
-                loop {
-                    let id = self.next;
-                    self.next = self.next.wrapping_add(1) & 0x7f;
-                    let other = 1 - finger;
-                    if !down[other] || self.ids[other] != id {
-                        self.ids[finger] = id;
-                        break;
-                    }
-                }
-            }
-        }
-        self.ids
-    }
 }
 
 pub(crate) struct Ds4ExTarget {

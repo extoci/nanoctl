@@ -131,6 +131,21 @@ Tailscale uses a relay, unless you turn off [Direct](#direct-connection).
 Run `nanoctl labs disable web-viewer` and `nanoctl labs apply` to remove
 the page and disable browser connections.
 
+### DualSense (Windows, experimental)
+
+With this Lab, games on the host see a real DualSense instead of a DualShock 4,
+so they use adaptive triggers and haptics. A viewer shows the haptics as rumble.
+
+1. Install [USBip 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)
+   on the host. It restarts USB devices while it installs, then the PC. Make a
+   restore point first: this is a third-party kernel driver.
+2. Run `nanoctl labs enable dualsense` and `nanoctl labs apply`, or turn the Lab
+   on in the app.
+3. Turn off Steam Input for the game, or Steam can hide the controller.
+
+The driver only connects to nanoctl on the same PC. If it is missing or fails,
+games get the DualShock 4 as before, and `agent.log` says why.
+
 ### GPU capture on Windows
 
 Hardware encoders, including NVIDIA NVENC, read captured frames directly on

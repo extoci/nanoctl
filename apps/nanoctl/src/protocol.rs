@@ -346,6 +346,7 @@ pub enum UdpPacketKind {
     GamepadFeedback = 0x23,
     VideoRepair = 0x24,
     RttReport = 0x25,
+    GamepadHaptics = 0x26,
     VideoProgress = 0x27,
 }
 
@@ -365,6 +366,7 @@ impl UdpPacketKind {
             0x23 => Some(Self::GamepadFeedback),
             0x24 => Some(Self::VideoRepair),
             0x25 => Some(Self::RttReport),
+            0x26 => Some(Self::GamepadHaptics),
             0x27 => Some(Self::VideoProgress),
             _ => None,
         }
@@ -608,7 +610,7 @@ impl UdpGamepadFeedbackSequenceValidator {
         }
     }
 
-    fn is_newer(sequence: u32, last: u32) -> bool {
+    pub fn is_newer(sequence: u32, last: u32) -> bool {
         sequence != last && sequence.wrapping_sub(last) < 0x8000_0000
     }
 }
@@ -973,6 +975,7 @@ mod tests {
             UdpPacketKind::GamepadFeedback,
             UdpPacketKind::VideoRepair,
             UdpPacketKind::RttReport,
+            UdpPacketKind::GamepadHaptics,
         ] {
             let encoded = encode_udp_packet(kind, 0x05, token, b"payload");
             let (header, payload) = decode_udp_packet(&encoded).expect("valid packet");

@@ -9,7 +9,15 @@ use crate::gamepad_wire::{
     BatteryState, CAPABILITY_ACCEL, CAPABILITY_BATTERY, CAPABILITY_GYRO, CAPABILITY_TOUCHPAD,
     ControllerKind, EmulationMode, FeedbackMessage, InputMessage,
 };
+#[cfg(feature = "media")]
+use crate::gamepad_wire::{CAPABILITY_HD_HAPTICS, GamepadHapticsFrame};
 
+#[cfg(all(feature = "media", any(windows, test)))]
+#[path = "gamepad_dualsense.rs"]
+mod dualsense;
+#[cfg(all(feature = "media", windows))]
+#[path = "gamepad_dualsense_windows.rs"]
+mod dualsense_windows;
 #[cfg(feature = "media")]
 #[path = "gamepad_refusals.rs"]
 mod refusals;
@@ -292,6 +300,9 @@ trait GamepadBackend: Send {
         false
     }
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        Vec::new()
+    }
+    fn poll_haptics(&mut self) -> Vec<GamepadHapticsFrame> {
         Vec::new()
     }
 }
@@ -727,6 +738,20 @@ impl Gamepads {
         Ok(())
     }
 
+    /// Haptics from the game, for viewers that can play them.
+    fn take_haptics(&mut self) -> Vec<GamepadHapticsFrame> {
+        let mut frames = Vec::new();
+        for (pad, extended) in self.pads.iter_mut().zip(&self.extended) {
+            if let Some(pad) = pad {
+                let taken = pad.target.poll_haptics();
+                if extended.capabilities() & CAPABILITY_HD_HAPTICS != 0 {
+                    frames.extend(taken);
+                }
+            }
+        }
+        frames
+    }
+
     pub fn take_feedback(&mut self) -> Vec<FeedbackMessage> {
         let mut feedback = std::mem::take(&mut self.pending_feedback);
         for pad in self.pads.iter_mut().flatten() {
@@ -1036,6 +1061,13 @@ impl SharedGamepads {
         state.gamepads.take_feedback()
     }
 
+    pub(crate) fn try_haptics(&self) -> Vec<GamepadHapticsFrame> {
+        match self.state.try_lock() {
+            Ok(mut state) if !state.revoked => state.gamepads.take_haptics(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn take_activity(&self) -> PadActivity {
         self.state
             .lock()
@@ -1125,6 +1157,9 @@ fn apply(
 
 #[cfg(feature = "media")]
 pub fn dualsense_available() -> bool {
+    #[cfg(windows)]
+    return dualsense_windows::available();
+    #[cfg(not(windows))]
     false
 }
 
@@ -1186,6 +1221,12 @@ fn attach(
     {
         use anyhow::Context;
 
+        if _kind == PadKind::DualSense && dualsense_available() {
+            return Ok(Box::new(dualsense_windows::DualSense::plug(
+                _slot,
+                _feedback_ready,
+            )?));
+        }
         let client = vigem_client::Client::connect().context("ViGEmBus connect")?;
         match _kind {
             PadKind::Xbox360 => {
