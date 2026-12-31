@@ -23,5 +23,5 @@ jobs:
         working-directory: apps/android
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # The runner image includes JDK 17, the Android SDK.
-      - run: JAVA_HOME="$JAVA_HOME_17_X64" ./gradlew --console=plain testReleaseUnitTest assembleRelease
+      # The runner image includes JDK 17 and the Android SDK.
+      - run: JAVA_HOME="$JAVA_HOME_17_X64" ./gradlew --console=plain testReleaseUnitTest lintRelease assembleRelease
