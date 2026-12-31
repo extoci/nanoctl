@@ -134,7 +134,9 @@ the page and disable browser connections.
 ### DualSense (Windows, experimental)
 
 With this Lab, games on the host see a real DualSense instead of a DualShock 4,
-so they use adaptive triggers and haptics. A viewer shows the haptics as rumble.
+so they use adaptive triggers and haptics. A DualSense connected to the Mac or
+Windows app over Bluetooth plays the real haptics. Every other controller, and a
+DualSense on a cable or an iPhone, plays them as rumble.
 
 1. Install [USBip 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)
    on the host. It restarts USB devices while it installs, then the PC. Make a

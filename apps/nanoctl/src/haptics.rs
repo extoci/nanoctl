@@ -1,18 +1,20 @@
-//! Plays a game's DualSense haptics as rumble.
+//! Turns the host's DualSense haptics into feedback for the controller.
 //!
 //! The host sends the sound that drives the controller's two actuators. A
-//! controller on Bluetooth has no sound output to play it on, so its strength
-//! sets the rumble instead, which works on every connection.
+//! DualSense on Bluetooth plays it unchanged (`haptics_player`). Every other
+//! controller gets its strength as rumble.
 
 use std::time::{Duration, Instant};
 
 use crate::protocol::{GamepadFeedback, UdpGamepadFeedbackSequenceValidator};
 
 const HEADER_LEN: usize = 8;
+/// The controller plays its haptics at this rate, and so does the host's sound.
+pub const RATE_HZ: u16 = 3_000;
 /// Each update is one write to the controller. Frames arrive every 10 ms.
-const UPDATE_INTERVAL: Duration = Duration::from_millis(20);
+const RUMBLE_INTERVAL: Duration = Duration::from_millis(20);
 /// Rumble stops by itself after this if the next frame is quiet or lost.
-const HOLD_MS: u16 = 60;
+pub const RUMBLE_HOLD_MS: u16 = 60;
 
 #[derive(Default)]
 pub struct Haptics {
@@ -29,7 +31,7 @@ struct Slot {
 
 impl Haptics {
     /// Takes one frame: slot, sequence, sample rate, flags, stereo samples.
-    pub fn rumble(&mut self, payload: &[u8], now: Instant) -> Option<GamepadFeedback> {
+    pub fn accept(&mut self, payload: &[u8], now: Instant) -> Option<GamepadFeedback> {
         let (header, samples) = payload.split_at_checked(HEADER_LEN)?;
         let slot = self.slots.get_mut(usize::from(header[0]))?;
         // Flags mark 16-bit or speaker sound. Hosts send neither.
@@ -56,20 +58,24 @@ impl Haptics {
             let level = (energy / (samples.len() / 2) as f32 * 2.).sqrt().min(1.);
             *strength = strength.max(level);
         }
-        if slot
+        let rumble = slot
             .sent
-            .is_some_and(|sent| now.duration_since(sent) < UPDATE_INTERVAL)
-        {
-            return None;
-        }
-        slot.sent = Some(now);
-        let [left, right] =
-            std::mem::take(&mut slot.strength).map(|level| (level * f32::from(u16::MAX)) as u16);
-        Some(GamepadFeedback::Rumble {
+            .is_none_or(|sent| now.duration_since(sent) >= RUMBLE_INTERVAL)
+            .then(|| {
+                slot.sent = Some(now);
+                let [left, right] = std::mem::take(&mut slot.strength)
+                    .map(|level| (level * f32::from(u16::MAX)) as u16);
+                (left, right)
+            });
+        let playable = u16::from_le_bytes([header[5], header[6]]) == RATE_HZ;
+        Some(GamepadFeedback::Haptics {
             slot: header[0],
-            low_frequency: left,
-            high_frequency: right,
-            duration_ms: HOLD_MS,
+            samples: if playable {
+                samples.to_vec()
+            } else {
+                Vec::new()
+            },
+            rumble,
         })
     }
 }
@@ -81,7 +87,7 @@ mod tests {
     fn frame(sequence: u32, left: i8, right: i8) -> Vec<u8> {
         let mut frame = vec![1];
         frame.extend_from_slice(&sequence.to_le_bytes());
-        frame.extend_from_slice(&3000_u16.to_le_bytes());
+        frame.extend_from_slice(&RATE_HZ.to_le_bytes());
         frame.push(0);
         for index in 0..30 {
             let sign = if index % 2 == 0 { 1 } else { -1 };
@@ -96,24 +102,30 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut haptics = Haptics::default();
         let strength = |feedback| match feedback {
-            Some(GamepadFeedback::Rumble {
+            Some(GamepadFeedback::Haptics {
                 slot: 1,
-                low_frequency,
-                high_frequency,
-                ..
-            }) => (low_frequency, high_frequency),
-            other => panic!("expected rumble, got {other:?}"),
+                samples,
+                rumble,
+            }) => {
+                assert_eq!(samples.len(), 60);
+                rumble
+            }
+            other => panic!("expected haptics, got {other:?}"),
         };
 
-        assert_eq!(strength(haptics.rumble(&frame(5, 10, 0), at(0))).1, 0);
+        assert_eq!(
+            strength(haptics.accept(&frame(5, 10, 0), at(0))).unwrap().1,
+            0
+        );
         // The hit lands between two updates and goes out with the next one.
-        assert!(haptics.rumble(&frame(6, 0, 127), at(10)).is_none());
-        let (left, right) = strength(haptics.rumble(&frame(7, 0, 1), at(20)));
+        assert!(strength(haptics.accept(&frame(6, 0, 127), at(10))).is_none());
+        let (left, right) = strength(haptics.accept(&frame(7, 0, 1), at(20))).unwrap();
         assert_eq!(left, 0);
         assert!(right > 60_000, "{right}");
         // A late copy changes nothing, and the hit is not repeated.
-        assert!(haptics.rumble(&frame(6, 127, 127), at(40)).is_none());
-        assert!(strength(haptics.rumble(&frame(8, 0, 1), at(50))).1 < 2_000);
-        assert!(haptics.rumble(&[1, 2, 3], at(60)).is_none());
+        assert!(haptics.accept(&frame(6, 127, 127), at(40)).is_none());
+        let (_, right) = strength(haptics.accept(&frame(8, 0, 1), at(50))).unwrap();
+        assert!(right < 2_000);
+        assert!(haptics.accept(&[1, 2, 3], at(60)).is_none());
     }
 }
