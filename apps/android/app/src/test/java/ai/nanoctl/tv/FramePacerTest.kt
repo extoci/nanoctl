@@ -11,18 +11,22 @@ class FramePacerTest {
     /** Models Android's queue: at each refresh it shows the newest frame that is due. Returns the uneven share. */
     private fun uneven(paced: Boolean, jitterMs: Double, phaseMs: Double, displayNs: Long = period): Double {
         val random = Random(7)
-        val pacer = FramePacer()
         val arrivals = (0 until 3_600).map {
             (it * 1e9 / 60 + (phaseMs + random.nextDouble() * jitterMs) * 1e6).toLong() + 20 * displayNs
         }.sorted()
-        class Frame(val readyNs: Long, val showNs: Long)
+        data class Frame(val readyNs: Long, val showNs: Long)
         val frames = ArrayList<Frame>()
+        val pacer = FramePacer { index, target ->
+            if (target != null) frames += Frame(arrivals[index], target)
+        }
         var vsync = 0L
-        for (now in arrivals) {
+        for ((index, now) in arrivals.withIndex()) {
             while (vsync <= now) { pacer.onVsync(vsync); vsync += displayNs }
-            val target = if (paced) pacer.target(now) ?: continue else now
+            if (paced) pacer.offer(index, now, index.toLong()) else frames += Frame(now, now)
+        }
+        repeat(2) { pacer.onVsync(vsync); vsync += displayNs }
+        for ((now, target) in frames) {
             assertTrue("waits ${(target - now) / 1e6} ms", target - now <= displayNs * 9 / 4 + 2_000_000)
-            frames += Frame(now, target)
         }
         val shown = ArrayList<Long>()
         var next = 0
@@ -49,15 +53,54 @@ class FramePacerTest {
     }
 
     @Test fun followsANewDisplayRate() {
-        val pacer = FramePacer()
+        val targets = mutableListOf<Long?>()
+        val pacer = FramePacer { _, target -> targets.add(target) }
         var now = 0L
         repeat(20) { pacer.onVsync(now); now += period }
         repeat(20) { pacer.onVsync(now); now += 20_000_000 }
         val last = now - 20_000_000
-        assertEquals(last + 25_000_000, pacer.target(last + 1_000_000))
-        assertEquals(last + 45_000_000, pacer.target(last + 1_100_000))
-        assertEquals(null, pacer.target(last + 1_200_000))
+        pacer.offer(1, last + 1_000_000, 1)
+        pacer.offer(2, last + 1_100_000, 2)
+        pacer.onVsync(now)
+        assertEquals(listOf(last + 25_000_000, last + 45_000_000), targets)
     }
 
-    @Test fun showsFramesAtOnceBeforeTheFirstRefresh() = assertEquals(5L, FramePacer().target(5))
+    @Test fun showsFramesAtOnceBeforeTheFirstRefresh() {
+        val targets = mutableListOf<Long?>()
+        FramePacer { _, target -> targets.add(target) }.offer(1, 5, 1)
+        assertEquals(listOf(5L), targets)
+    }
+
+    @Test fun delayedBurstKeepsTheNewestPictureForTheSecondRefresh() {
+        val shown = mutableListOf<Int>()
+        val dropped = mutableListOf<Int>()
+        val pacer = FramePacer { index, target ->
+            if (target == null) dropped.add(index) else shown.add(index)
+        }
+        pacer.onVsync(period)
+        pacer.onVsync(2 * period)
+        for (frame in 1..4) pacer.offer(frame, 2 * period + frame * 1_000_000L, frame.toLong())
+        pacer.onVsync(3 * period)
+        assertEquals(listOf(1, 4), shown)
+        assertEquals(listOf(2, 3), dropped)
+    }
+
+    @Test fun lateOutputCannotReplaceANewerPictureOrReplayAfterRefresh() {
+        val shown = mutableListOf<Int>()
+        val dropped = mutableListOf<Int>()
+        val pacer = FramePacer { index, target ->
+            if (target == null) dropped.add(index) else shown.add(index)
+        }
+        pacer.onVsync(period)
+        pacer.onVsync(2 * period)
+        pacer.offer(7, 2 * period + 1, 100)
+        pacer.offer(3, 2 * period + 2, 103)
+        pacer.offer(5, 2 * period + 3, 101)
+        pacer.onVsync(3 * period)
+        pacer.onVsync(4 * period)
+        pacer.offer(1, 4 * period + 1, 102)
+        pacer.offer(7, 4 * period + 2, 104)
+        assertEquals(listOf(7, 3, 7), shown)
+        assertEquals(listOf(5, 1), dropped)
+    }
 }

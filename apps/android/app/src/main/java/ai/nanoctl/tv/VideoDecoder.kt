@@ -20,12 +20,16 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
     private val waiting = ArrayDeque<Pending>()
     private val inputs = ArrayDeque<Int>()
     private val started = HashMap<Long, Long>()
+    private var lastRenderedUs = Long.MIN_VALUE
+    private var rendered = 0
+    private var reversed = 0
+    private var lastInputUs = Long.MIN_VALUE
     private var stopped = false
     private var decodeNs = 0L
     private var maxNs = 0L
     private var frames = 0
     private var skipped = 0
-    private val pacer = FramePacer()
+    private val pacer = FramePacer(::releaseFrame)
     private val onVsync = object : Choreographer.FrameCallback {
         override fun doFrame(timeNs: Long) {
             if (stopped) return
@@ -38,7 +42,8 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
     val name: String
     private val decoder: MediaCodec
 
-    class Times(val frames: Int, val skipped: Int, val averageMs: Double, val maxMs: Double)
+    class Times(val frames: Int, val skipped: Int, val averageMs: Double, val maxMs: Double,
+                val staleTotal: Int, val renderedTotal: Int, val reversedTotal: Int)
 
     init {
         val mime = mime(codec)
@@ -76,13 +81,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
                 }
                 started.keys.removeAll { it < info.presentationTimeUs }
                 frames++
-                val target = pacer.target(now)
-                if (target != null) {
-                    codec.releaseOutputBuffer(index, target)
-                } else {
-                    skipped++
-                    codec.releaseOutputBuffer(index, false)
-                }
+                pacer.offer(index, now, info.presentationTimeUs)
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
@@ -99,12 +98,29 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
         }, handler)
         try {
             decoder.configure(format, surface, null, 0)
+            // These callbacks can arrive in batches. Compare picture timestamps, not callback times.
+            decoder.setOnFrameRenderedListener({ _, ptsUs, _ ->
+                if (!stopped && ptsUs != Long.MAX_VALUE) {
+                    if (ptsUs < lastRenderedUs) reversed++
+                    lastRenderedUs = ptsUs
+                    rendered++
+                }
+            }, handler)
             decoder.start()
             handler.post { Choreographer.getInstance().postFrameCallback(onVsync) }
         } catch (error: Exception) {
             decoder.release()
             thread.quitSafely()
             throw error
+        }
+    }
+
+    private fun releaseFrame(index: Int, target: Long?) {
+        if (target != null) {
+            decoder.releaseOutputBuffer(index, target)
+        } else {
+            skipped++
+            decoder.releaseOutputBuffer(index, false)
         }
     }
 
@@ -134,7 +150,9 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
                 return
             }
             frame.parts.forEach { buffer.put(it.data, it.offset, it.length) }
-            val time = frame.arrivedNs / 1000
+            // Frames released together after packet repair can share a microsecond.
+            val time = maxOf(frame.arrivedNs / 1000, lastInputUs + 1)
+            lastInputUs = time
             started[time] = frame.arrivedNs
             decoder.queueInputBuffer(index, 0, length, time, if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         }
@@ -142,7 +160,8 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
 
     fun takeTimes(onTimes: (Times) -> Unit) {
         handler.post {
-            onTimes(Times(frames, skipped, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6))
+            onTimes(Times(frames, skipped, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6,
+                pacer.staleOutputs, rendered, reversed))
             decodeNs = 0
             maxNs = 0
             frames = 0
