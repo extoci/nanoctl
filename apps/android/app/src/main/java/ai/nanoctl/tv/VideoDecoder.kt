@@ -8,11 +8,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
 
 /** Hardware decoding straight to the screen. */
-class VideoDecoder(codec: String, surface: Surface, private val onPicture: () -> Unit, private val onError: (String) -> Unit) {
+class VideoDecoder private constructor(
+    codec: String, info: MediaCodecInfo, lowLatency: Boolean, surface: Surface,
+    private val onPicture: () -> Unit, private val onError: (String) -> Unit,
+) {
+    val packets = VideoPackets()
     private class Pending(val parts: List<Slice>, val isKey: Boolean, val arrivedNs: Long)
 
     private val thread = HandlerThread("nanoctl-decoder", Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -47,7 +52,6 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
 
     init {
         val mime = mime(codec)
-        val info = decoderFor(mime) ?: error("This device cannot decode $codec")
         name = info.name
         val capabilities = info.getCapabilitiesForType(mime)
         val format = MediaFormat.createVideoFormat(mime, 1920, 1080)
@@ -58,12 +62,21 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
         }
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
-        if (Build.VERSION.SDK_INT >= 30 &&
-            capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (lowLatency) {
+            // Some TV firmware accepts the standard hint without advertising the feature.
+            if (Build.VERSION.SDK_INT >= 30 && (codec == "av1" || info.supportsLowLatency(mime))) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            if (name.contains("amlogic", true)) format.setInteger("vendor.low-latency.enable", 1)
+            if (codec == "av1" && !info.supportsLowLatency(mime)) {
+                if (name.contains("amlogic", true) || name.contains("mtk", true)) {
+                    format.setInteger("vdec-lowlatency", 1)
+                }
+                if (name.contains("qti", true) || name.contains("qcom", true)) {
+                    format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                }
+            }
         }
-        // Amlogic chips hold back frames unless told otherwise.
-        if (name.contains("amlogic", true)) format.setInteger("vendor.low-latency.enable", 1)
         decoder = MediaCodec.createByCodecName(name)
         try {
             thread.start()
@@ -166,6 +179,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
                 return
             }
             frame.parts.forEach { buffer.put(it.data, it.offset, it.length) }
+            packets.recycle(frame.parts)
             // Frames released together after packet repair can share a microsecond.
             val time = maxOf(frame.arrivedNs / 1000, lastInputUs + 1)
             lastInputUs = time
@@ -203,13 +217,34 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
             else -> MediaFormat.MIMETYPE_VIDEO_AVC
         }
 
-        private fun decoderFor(mime: String): MediaCodecInfo? =
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+        private fun MediaCodecInfo.supportsLowLatency(mime: String) =
+            Build.VERSION.SDK_INT >= 30 && getCapabilitiesForType(mime)
+                .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+
+        private fun hardware(mime: String) =
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
                 !info.isEncoder && info.isHardwareAccelerated && !info.name.endsWith(".secure") &&
                     info.supportedTypes.any { it.equals(mime, true) }
             }
 
+        fun open(codec: String, surface: Surface, onPicture: () -> Unit, onError: (String) -> Unit): VideoDecoder {
+            val mime = mime(codec)
+            val candidates = hardware(mime)
+            val default = candidates.firstOrNull() ?: error("This device cannot decode $codec")
+            if (codec != "av1") {
+                return VideoDecoder(codec, default, true, surface, onPicture, onError)
+            }
+            // A dedicated low-latency component can follow the system default in the list.
+            val preferred = candidates.firstOrNull { it.supportsLowLatency(mime) } ?: default
+            return try {
+                VideoDecoder(codec, preferred, true, surface, onPicture, onError)
+            } catch (error: Exception) {
+                Log.w("nanoctl", "Cannot start low-latency AV1 on ${preferred.name}, retrying ${default.name}", error)
+                VideoDecoder(codec, default, false, surface, onPicture, onError)
+            }
+        }
+
         /** Amlogic's AV1 decoder holds each frame until the next one arrives, so HEVC comes first. */
-        fun supported(): List<String> = listOf("hevc", "av1", "h264").filter { decoderFor(mime(it)) != null }
+        fun supported(): List<String> = listOf("hevc", "av1", "h264").filter { hardware(mime(it)).isNotEmpty() }
     }
 }

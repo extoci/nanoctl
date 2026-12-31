@@ -224,7 +224,7 @@ class Session(
                 udp.receiveBufferSize = 4 * 1024 * 1024
                 udp.connect(address)
                 socket = udp
-                decoder = VideoDecoder(codec, surface, {
+                decoder = VideoDecoder.open(codec, surface, {
                     shown = true
                     post { listener.onStreaming() }
                 }) {
@@ -269,10 +269,11 @@ class Session(
         var statsAt = started
         var maintainAt = 0L
         var bytes = 0L
-        var data = ByteArray(PACKET)
+        var data = decoder.packets.acquire()
+        val packet = DatagramPacket(data, data.size)
         udp.soTimeout = 4
         while (!ended) {
-            val packet = DatagramPacket(data, data.size)
+            packet.length = data.size
             val got = try { udp.receive(packet); true } catch (_: SocketTimeoutException) { false }
             val now = now()
             if (got) {
@@ -315,7 +316,8 @@ class Session(
                         progress.receipt(data, length)?.let { send(Wire.VIDEO_PROGRESS, it) }
                         frames.receive(data, Wire.HEADER, body, now)
                         // The frame keeps this array until it is decoded.
-                        data = ByteArray(PACKET)
+                        data = decoder.packets.acquire()
+                        packet.data = data
                     }
                     Wire.FEEDBACK, Wire.HAPTICS -> {
                         feedback.receive(data, length)?.let { effect -> post { listener.onRumble(effect) } }
@@ -455,7 +457,6 @@ class Session(
 
     companion object {
         private const val TAG = "nanoctl"
-        private const val PACKET = 1_500
         private val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS).pingInterval(10, TimeUnit.SECONDS).build()
 

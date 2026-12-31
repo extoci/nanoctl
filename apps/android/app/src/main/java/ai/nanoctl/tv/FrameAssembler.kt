@@ -2,6 +2,25 @@ package ai.nanoctl.tv
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
+
+/** Only the decoder returns buffers, after copying a complete frame into MediaCodec. */
+class VideoPackets {
+    private val free = ArrayBlockingQueue<ByteArray>(256)
+
+    fun acquire() = free.poll() ?: ByteArray(PACKET)
+
+    fun recycle(parts: List<Slice>) {
+        for (part in parts) {
+            // Reconstructed FEC rows have a different size.
+            if (part.data.size == PACKET && !free.offer(part.data)) break
+        }
+    }
+
+    private companion object {
+        const val PACKET = 1_500
+    }
+}
 
 /** A piece of a received datagram. */
 class Slice(val data: ByteArray, val offset: Int, val length: Int)
@@ -104,7 +123,7 @@ class FrameAssembler(
             frame.received++
             frame.recover()
         }
-        deliver()
+        if (frame.isComplete) deliver()
         maintain(now)
     }
 

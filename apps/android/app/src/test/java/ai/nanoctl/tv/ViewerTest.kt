@@ -9,7 +9,10 @@ class ViewerTest {
         val frames = FrameAssembler({ parts, _ -> picture = parts }, { _, _ -> }, {})
         val first = Wire.buffer(25).putInt(0x12345678).put(3).putShort(0).putShort(3)
             .put(ByteArray(16) { it.toByte() }).array()
-        frames.receive(first, 0, first.size, 1)
+        val pool = VideoPackets()
+        val buffer = pool.acquire()
+        first.copyInto(buffer)
+        frames.receive(buffer, 0, first.size, 1)
         for (hex in listOf("78563412110100030002f200d39a054ce57ef08a067cf288f389077d",
             "78563412110000030002b500f17da12d3eda542ea2d8562c572da3d9")) {
             val packet = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -18,6 +21,9 @@ class ViewerTest {
         val result = picture!!.map { it.data.copyOfRange(it.offset, it.offset + it.length) }
         assertArrayEquals(ByteArray(16) { (255 - it).toByte() }, result[1])
         assertArrayEquals(byteArrayOf(-86, 85, 0, -1, 66), result[2])
+        pool.recycle(picture!!)
+        assertSame(buffer, pool.acquire())
+        assertEquals(buffer.size, pool.acquire().size)
     }
 
     @Test fun customPortsSurviveDiscoveryAndReconnect() {
