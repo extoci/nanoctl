@@ -353,6 +353,8 @@ pub struct DualSenseOutput {
     pub mute_led: MuteLedMode,
     pub left_trigger: TriggerEffect,
     pub right_trigger: TriggerEffect,
+    /// The actuators belong to haptic sound whenever they do not rumble.
+    pub audio_haptics: bool,
 }
 
 impl Default for DualSenseOutput {
@@ -366,6 +368,7 @@ impl Default for DualSenseOutput {
             mute_led: MuteLedMode::Off,
             left_trigger: TriggerEffect::Off,
             right_trigger: TriggerEffect::Off,
+            audio_haptics: false,
         }
     }
 }
@@ -798,6 +801,12 @@ pub fn encode_dualsense_output_into(
     out[o] = 0x01 | 0x02 | 0x04 | 0x08;
     // valid_flag1: mute LED + lightbar RGB + player LEDs
     out[o + 1] = 0x01 | 0x04 | 0x10;
+    if output.audio_haptics && output.rumble_left == 0 && output.rumble_right == 0 {
+        // Haptic sound stays silent while the rumble flags are set. Also ask
+        // for full motor power and no power saving, whose bytes stay 0.
+        out[o] = 0x04 | 0x08;
+        out[o + 1] |= 0x02 | 0x40;
+    }
     out[o + 2] = output.rumble_right;
     out[o + 3] = output.rumble_left;
     out[o + 8] = output.mute_led.wire_value();
@@ -1448,6 +1457,7 @@ mod tests {
                 amplitude: 6,
                 frequency: 40,
             },
+            ..Default::default()
         };
 
         let usb = encode_dualsense_output(Transport::Usb, &output, 0, false);
@@ -1475,6 +1485,20 @@ mod tests {
         assert_eq!(&bt[47..50], &[0x12, 0x34, 0x56]);
         let expected_crc = crc32_bt_output(&bt[..74]);
         assert_eq!(&bt[74..78], &expected_crc.to_le_bytes());
+    }
+
+    #[test]
+    fn haptic_sound_gets_the_actuators_only_while_nothing_rumbles() {
+        let mut output = DualSenseOutput {
+            audio_haptics: true,
+            ..Default::default()
+        };
+        let bt = encode_dualsense_output(Transport::Bluetooth, &output, 0, false);
+        assert_eq!((bt[3], bt[4]), (0x0c, 0x57));
+        assert_eq!((bt[12], bt[39]), (0, 0));
+        output.rumble_left = 1;
+        let bt = encode_dualsense_output(Transport::Bluetooth, &output, 0, false);
+        assert_eq!((bt[3], bt[4]), (0x0f, 0x15));
     }
 
     #[test]

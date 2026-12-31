@@ -12,6 +12,7 @@ use crate::dualsense::{
     encode_ds4_output_into, encode_dualsense_output_into, parse_serial_from_system_info_report,
     parse_sony_calibration,
 };
+use crate::haptics_player;
 use crate::protocol::GamepadFeedback;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Gamepad, Gilrs};
@@ -227,6 +228,9 @@ struct OpenSonyHid {
     sequence: u8,
     bt_fade_cleared: bool,
     pulses: OutputPulses,
+    haptics: HapticsOutput,
+    /// The current rumble stands in for haptics the controller cannot play yet.
+    rumble_from_haptics: bool,
     /// Set when `state.output` still has to be written to the controller.
     output_pending: bool,
     /// Newest undecoded input report. `latest_len` is 0 when there is none.
@@ -236,6 +240,14 @@ struct OpenSonyHid {
     window_start: Instant,
     rainbow_phase: f32,
     last_rainbow_write: Instant,
+}
+
+enum HapticsOutput {
+    /// No game sent haptics yet, so the second handle is not open.
+    Unused,
+    Wanted,
+    Ready(haptics_player::Player),
+    Unsupported,
 }
 
 #[derive(Default)]
@@ -360,6 +372,44 @@ impl OpenSonyHid {
         }
     }
 
+    /// Plays haptic sound on the actuators. Returns false when the controller
+    /// needs rumble instead.
+    fn play_haptics(&mut self, samples: &[u8]) -> bool {
+        if !self.model.is_dualsense()
+            || self.transport != Transport::Bluetooth
+            || samples.is_empty()
+        {
+            return false;
+        }
+        let HapticsOutput::Ready(player) = &self.haptics else {
+            if matches!(self.haptics, HapticsOutput::Unused) {
+                self.haptics = HapticsOutput::Wanted;
+            }
+            return false;
+        };
+        let output = &mut self.state.output;
+        if std::mem::take(&mut self.rumble_from_haptics) {
+            (output.rumble_left, output.rumble_right) = (0, 0);
+            self.pulses.rumble_until = None;
+            self.output_pending = true;
+        }
+        // As on a cable, rumble that the game asked for silences the sound.
+        if output.rumble_left != 0 || output.rumble_right != 0 {
+            return true;
+        }
+        if !player.push(samples) {
+            self.haptics = HapticsOutput::Unsupported;
+            output.audio_haptics = false;
+            self.output_pending = true;
+            return false;
+        }
+        if !output.audio_haptics {
+            output.audio_haptics = true;
+            self.output_pending = true;
+        }
+        true
+    }
+
     fn write_output(&mut self) {
         self.output_pending = false;
         let mut report = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
@@ -398,6 +448,7 @@ impl OpenSonyHid {
         self.state.output.rumble_right = 0;
         self.state.output.left_trigger = TriggerEffect::Off;
         self.state.output.right_trigger = TriggerEffect::Off;
+        self.state.output.audio_haptics = false;
         self.pulses = OutputPulses::default();
         self.write_output();
     }
@@ -542,7 +593,9 @@ fn apply_host_feedback(output: &mut DualSenseOutput, feedback: &GamepadFeedback)
                 output.left_trigger = TriggerEffect::Raw(left);
             }
         }
-        GamepadFeedback::SensorRate { .. } | GamepadFeedback::Unknown { .. } => return false,
+        GamepadFeedback::SensorRate { .. }
+        | GamepadFeedback::Haptics { .. }
+        | GamepadFeedback::Unknown { .. } => return false,
     }
     true
 }
@@ -553,15 +606,22 @@ struct HidScan {
     present_ids: Option<Vec<String>>,
     /// Controllers that were not open yet when the scan was requested.
     opened: Vec<OpenSonyHid>,
+    /// Second handles for the controllers that asked for haptics.
+    haptics: Vec<(String, HidDevice)>,
     available: bool,
     error: Option<String>,
+}
+
+struct ScanRequest {
+    open_ids: Vec<String>,
+    haptics_ids: Vec<String>,
 }
 
 /// Enumerates and opens controllers on its own thread. Enumeration queries every
 /// HID device on the system, so running it between input polls would pause all
 /// connected controllers on each scan.
 struct HidDiscovery {
-    requests: Option<mpsc::Sender<Vec<String>>>,
+    requests: Option<mpsc::Sender<ScanRequest>>,
     scans: mpsc::Receiver<HidScan>,
     in_flight: bool,
     worker: Option<JoinHandle<()>>,
@@ -570,14 +630,14 @@ struct HidDiscovery {
 impl HidDiscovery {
     /// `hub` is unparked after each scan so an idle hub picks it up at once.
     fn start(hub: thread::Thread) -> Self {
-        let (requests, request_rx) = mpsc::channel::<Vec<String>>();
+        let (requests, request_rx) = mpsc::channel::<ScanRequest>();
         let (scan_tx, scans) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("nanoctl-hid-discovery".into())
             .spawn(move || {
                 let mut api = None;
-                while let Ok(open_ids) = request_rx.recv() {
-                    if scan_tx.send(scan_hid_devices(&mut api, &open_ids)).is_err() {
+                while let Ok(request) = request_rx.recv() {
+                    if scan_tx.send(scan_hid_devices(&mut api, &request)).is_err() {
                         return;
                     }
                     hub.unpark();
@@ -592,11 +652,11 @@ impl HidDiscovery {
         }
     }
 
-    fn request(&mut self, open_ids: Vec<String>) {
+    fn request(&mut self, request: ScanRequest) {
         self.in_flight = self
             .requests
             .as_ref()
-            .is_some_and(|requests| requests.send(open_ids).is_ok());
+            .is_some_and(|requests| requests.send(request).is_ok());
     }
 
     fn finish(&mut self, scan: Option<HidScan>) -> Option<HidScan> {
@@ -630,7 +690,7 @@ impl Drop for HidDiscovery {
     }
 }
 
-fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
+fn scan_hid_devices(api: &mut Option<HidApi>, request: &ScanRequest) -> HidScan {
     if let Some(api) = api.as_mut() {
         let refreshed = {
             let _discovery = hid_discovery_lock();
@@ -640,6 +700,7 @@ fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
             return HidScan {
                 present_ids: None,
                 opened: Vec::new(),
+                haptics: Vec::new(),
                 available: true,
                 error: Some(err.to_string()),
             };
@@ -652,12 +713,14 @@ fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
         return HidScan {
             present_ids: None,
             opened: Vec::new(),
+            haptics: Vec::new(),
             available: false,
             error: Some("HID API unavailable".to_string()),
         };
     };
     let mut present_ids = Vec::new();
     let mut opened: Vec<OpenSonyHid> = Vec::new();
+    let mut haptics = Vec::new();
     for info in api.device_list() {
         if info.vendor_id() != SONY_VID {
             continue;
@@ -666,9 +729,11 @@ fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
             continue;
         };
         let id = format!("hid:{}", info.path().to_string_lossy());
-        let known = open_ids.contains(&id) || opened.iter().any(|dev| dev.state.id == id);
+        let wants_haptics =
+            request.haptics_ids.contains(&id) && !haptics.iter().any(|(opened, _)| *opened == id);
+        let known = request.open_ids.contains(&id) || opened.iter().any(|dev| dev.state.id == id);
         present_ids.push(id.clone());
-        if known {
+        if known && !wants_haptics {
             continue;
         }
         let device = {
@@ -676,13 +741,20 @@ fn scan_hid_devices(api: &mut Option<HidApi>, open_ids: &[String]) -> HidScan {
             let _discovery = hid_discovery_lock();
             info.open_device(api)
         };
-        if let Ok(device) = device {
+        if wants_haptics {
+            crate::recorder::note("haptics.player", || match &device {
+                Ok(_) => serde_json::json!({ "opened": true }),
+                Err(error) => serde_json::json!({ "failed": error.to_string() }),
+            });
+            haptics.extend(device.ok().map(|device| (id, device)));
+        } else if let Ok(device) = device {
             opened.push(prepare_sony_device(id, model, info, device));
         }
     }
     HidScan {
         present_ids: Some(present_ids),
         opened,
+        haptics,
         available: true,
         error: None,
     }
@@ -776,6 +848,8 @@ fn prepare_sony_device(
         sequence: 0,
         bt_fade_cleared: false,
         pulses: OutputPulses::default(),
+        haptics: HapticsOutput::Unused,
+        rumble_from_haptics: false,
         output_pending: false,
         latest: [0; MAX_INPUT_REPORT_LEN],
         latest_len: 0,
@@ -814,7 +888,14 @@ fn run_worker(
         // 1. Look for new Sony HID devices every two seconds, off this thread.
         if !discovery.in_flight && last_scan.is_none_or(|at| at.elapsed() >= HID_SCAN_INTERVAL) {
             last_scan = Some(Instant::now());
-            discovery.request(sony_devices.keys().cloned().collect());
+            discovery.request(ScanRequest {
+                open_ids: sony_devices.keys().cloned().collect(),
+                haptics_ids: sony_devices
+                    .iter()
+                    .filter(|(_, dev)| matches!(dev.haptics, HapticsOutput::Wanted))
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            });
         }
         // Wait for the first scan only. Publishing before it would announce a
         // PlayStation controller as a generic pad until its HID device opens.
@@ -831,6 +912,12 @@ fn run_worker(
             if let Some(present_ids) = scan.present_ids {
                 for dev in scan.opened {
                     sony_devices.insert(dev.state.id.clone(), dev);
+                }
+                for (id, device) in scan.haptics {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.haptics = haptics_player::Player::start(device)
+                            .map_or(HapticsOutput::Unsupported, HapticsOutput::Ready);
+                    }
                 }
                 sony_devices.retain(|id, _| present_ids.contains(id));
             }
@@ -987,11 +1074,39 @@ fn run_worker(
         while let Ok(cmd) = cmd_rx.try_recv() {
             output_dirty = true;
             match cmd {
-                ControllerCommand::HostFeedback { id, feedback } => {
+                ControllerCommand::HostFeedback { id, mut feedback } => {
+                    let mut from_haptics = false;
+                    if let GamepadFeedback::Haptics {
+                        slot,
+                        samples,
+                        rumble,
+                    } = &feedback
+                    {
+                        if let Some(dev) = sony_devices.get_mut(&id) {
+                            let asked = matches!(dev.haptics, HapticsOutput::Wanted);
+                            if dev.play_haptics(samples) {
+                                continue;
+                            }
+                            if !asked && matches!(dev.haptics, HapticsOutput::Wanted) {
+                                last_scan = None;
+                            }
+                        }
+                        let Some((low_frequency, high_frequency)) = *rumble else {
+                            continue;
+                        };
+                        feedback = GamepadFeedback::Rumble {
+                            slot: *slot,
+                            low_frequency,
+                            high_frequency,
+                            duration_ms: crate::haptics::RUMBLE_HOLD_MS,
+                        };
+                        from_haptics = true;
+                    }
                     if let Some(dev) = sony_devices.get_mut(&id) {
                         if apply_host_feedback(&mut dev.state.output, &feedback) {
                             match &feedback {
                                 GamepadFeedback::Rumble { duration_ms, .. } => {
+                                    dev.rumble_from_haptics = from_haptics;
                                     dev.pulses.rumble_until =
                                         Some(Instant::now() + feedback_duration(*duration_ms));
                                 }
@@ -1392,16 +1507,7 @@ pub(crate) fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mu
     dst.battery_percent = battery_percent;
     dst.charging = charging;
     dst.poll_hz = 125;
-    dst.output = DualSenseOutput {
-        rumble_left: 0,
-        rumble_right: 0,
-        lightbar_rgb: [0x00, 0x66, 0xff],
-        lightbar_brightness: LightbarBrightness::High,
-        player_leds: 0x04,
-        mute_led: MuteLedMode::Off,
-        left_trigger: TriggerEffect::Off,
-        right_trigger: TriggerEffect::Off,
-    };
+    dst.output = DualSenseOutput::default();
     dst.rainbow = false;
     dst.last_error = None;
 }
@@ -1453,16 +1559,7 @@ pub(crate) fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> Control
         battery_percent,
         charging,
         poll_hz: 125,
-        output: DualSenseOutput {
-            rumble_left: 0,
-            rumble_right: 0,
-            lightbar_rgb: [0x00, 0x66, 0xff],
-            lightbar_brightness: LightbarBrightness::High,
-            player_leds: 0x04,
-            mute_led: MuteLedMode::Off,
-            left_trigger: TriggerEffect::Off,
-            right_trigger: TriggerEffect::Off,
-        },
+        output: DualSenseOutput::default(),
         rainbow: false,
         last_error: None,
     }

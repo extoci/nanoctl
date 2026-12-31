@@ -59,6 +59,7 @@ native! {
     #[cfg(windows)]
     game_mouse;
     gamepad;
+    haptics_player;
     #[allow(non_snake_case)]
     pointer_lock;
     relative_mouse_relay;

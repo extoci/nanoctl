@@ -204,6 +204,7 @@ impl SessionGamepads {
             | GamepadFeedback::Led { slot, .. }
             | GamepadFeedback::SensorRate { slot, .. }
             | GamepadFeedback::AdaptiveTriggers { slot, .. }
+            | GamepadFeedback::Haptics { slot, .. }
             | GamepadFeedback::Unknown { slot, .. } => *slot,
         };
         if let Some(Some(id)) = self.slots.get(usize::from(slot)) {

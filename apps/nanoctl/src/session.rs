@@ -2155,8 +2155,8 @@ async fn connect_once_with_direct_udp(
                                 }
                             }
                             UdpPacketKind::GamepadHaptics => {
-                                if let Some(rumble) = haptics.rumble(payload, Instant::now()) {
-                                    let _ = feedback_tx.try_send(rumble);
+                                if let Some(frame) = haptics.accept(payload, Instant::now()) {
+                                    let _ = feedback_tx.try_send(frame);
                                 }
                             }
                             _ => {}

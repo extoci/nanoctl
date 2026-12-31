@@ -514,6 +514,13 @@ pub enum GamepadFeedback {
         slot: u8,
         payload: Vec<u8>,
     },
+    /// Sound for the two actuators, and its strength for controllers that can
+    /// only rumble. `rumble` is missing when an update would come too soon.
+    Haptics {
+        slot: u8,
+        samples: Vec<u8>,
+        rumble: Option<(u16, u16)>,
+    },
     Unknown {
         tag: u8,
         slot: u8,
