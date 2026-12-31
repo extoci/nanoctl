@@ -16,6 +16,16 @@
       "versions": [
         {
           "version": "3.1.0",
+          "buildVersion": "4183",
+          "marketingVersion": "3.1.0-alpha.8",
+          "date": "2026-12-31",
+          "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0-alpha.8",
+          "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0-alpha.8/nanoctl-ios.ipa",
+          "size": 723911,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "3.1.0",
           "buildVersion": "4172",
           "marketingVersion": "3.1.0-alpha.7",
           "date": "2026-12-30",
