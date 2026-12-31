@@ -257,6 +257,12 @@ fn plug_in(slot: usize, port: &str, bus_id: &str, plug: &Mutex<Plug>) {
         "-b",
         bus_id,
         "--once",
+        // USBip 0.9.8.1's default mode can blue-screen Windows: it completes a
+        // transfer while its buffer is still locked (usbip-win2 issue 209).
+        // This mode copies instead. Versions before 0.9.8.0 reject the option,
+        // so they fall back to the DualShock 4.
+        "--receive-mode",
+        "low-latency",
         "--terse",
     ]);
     let took = started.elapsed().as_millis() as u64;

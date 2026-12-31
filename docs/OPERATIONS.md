@@ -139,6 +139,8 @@ so they use adaptive triggers and haptics. A viewer shows the haptics as rumble.
 1. Install [USBip 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1)
    on the host. It restarts USB devices while it installs, then the PC. Make a
    restore point first: this is a third-party kernel driver.
+   Do not install it on a PC that starts Windows from a USB drive, which can stop
+   starting (usbip-win2 issue 201). Versions before 0.9.8.0 do not work.
 2. Run `nanoctl labs enable dualsense` and `nanoctl labs apply`, or turn the Lab
    on in the app.
 3. Turn off Steam Input for the game, or Steam can hide the controller.
