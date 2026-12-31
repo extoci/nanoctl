@@ -486,6 +486,7 @@ impl ServerState {
             .expect("platform capability task failed");
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
+        capabilities["savedRecordings"] = json!(true);
         capabilities["route"] = json!(cfg!(feature = "udp"));
         capabilities["directConnection"] =
             json!(cfg!(feature = "udp") && self.config.features.direct_connection);
@@ -652,6 +653,8 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
                 crate::recording::MAX_PHONE_CHUNK,
             )),
         )
+        .route("/v1/diagnostics/recordings", get(recordings))
+        .route("/v1/diagnostics/recordings/{id}/{from}", get(recording))
         .route("/v1/hosts", get(hosts))
         .route("/v1/connect", get(connect))
         .with_state(state)
@@ -872,15 +875,16 @@ async fn client_log(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(tls): Extension<bool>,
     headers: HeaderMap,
-    body: String,
+    body: axum::body::Bytes,
 ) -> Response {
     match state.authenticate(peer, &headers, false, tls).await {
         Ok((_, true)) => {
             if body.is_empty() {
-                return axum::Json(json!({"epochMs": crate::recording::epoch_ms()}))
+                return axum::Json(json!({"epochMs": crate::recording::epoch_ms(), "gzip": true}))
                     .into_response();
             }
             let stored = tokio::task::spawn_blocking(move || {
+                let body = crate::recording::unpack(&body)?;
                 let (part, lines) = body.split_once('\n').unwrap_or((&body, ""));
                 let part: ClientLog = serde_json::from_str(part)?;
                 crate::recording::append_phone(part.recording, part.offset_ms, part.done, lines)
@@ -899,6 +903,64 @@ async fn client_log(
             identity.login
         )),
         Err(error) => forbidden(error),
+    }
+}
+
+/// Recordings that a viewer can copy. They hold what the debug report holds, and more.
+async fn recordings(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(refused) = may_copy_recordings(&state, peer, &headers, tls).await {
+        return refused;
+    }
+    match tokio::task::spawn_blocking(crate::recording::saved).await {
+        Ok(Ok(list)) => axum::Json(list).into_response(),
+        Ok(Err(error)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}\n")).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}\n")).into_response(),
+    }
+}
+
+/// One part of a recording, starting at byte `from`. An empty answer is its end.
+async fn recording(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    axum::extract::Path((id, from)): axum::extract::Path<(u64, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(refused) = may_copy_recordings(&state, peer, &headers, tls).await {
+        return refused;
+    }
+    match tokio::task::spawn_blocking(move || crate::recording::read_saved(id, from)).await {
+        Ok(Ok(Some(bytes))) => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+        }
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "no such recording\n").into_response(),
+        Ok(Err(error)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}\n")).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}\n")).into_response(),
+    }
+}
+
+async fn may_copy_recordings(
+    state: &ServerState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    tls: bool,
+) -> Result<(), Response> {
+    match state.authenticate(peer, headers, false, tls).await {
+        Ok((_, true)) => Ok(()),
+        Ok((identity, false)) => Err(forbidden(anyhow::anyhow!(
+            "identity={}: recordings require control permission",
+            identity.login
+        ))),
+        Err(error) => Err(forbidden(error)),
     }
 }
 
@@ -2965,6 +3027,27 @@ mod tests {
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {status}")) && response.contains(reply),
                 "{response}"
+            );
+        }
+        // Another login must not be able to copy recordings.
+        for (path, login, status) in [
+            ("", "owner@example.com", "200"),
+            ("/1/0", "owner@example.com", "404"),
+            ("", "stranger@example.com", "403"),
+            ("/1/0", "stranger@example.com", "403"),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /v1/diagnostics/recordings{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+                 Tailscale-User-Login: {login}\r\nConnection: close\r\n\r\n",
+                addr.port(),
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{path}: {response}"
             );
         }
         let port = ready["port"].as_u64().unwrap() as u16;

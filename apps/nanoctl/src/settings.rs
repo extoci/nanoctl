@@ -245,7 +245,7 @@ fn log_everything(s: &mut State, tx: &mut Tx) {
     tx.wake_after(Duration::ZERO);
 }
 
-fn show_file(path: &std::path::Path) {
+pub fn show_file(path: &std::path::Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -254,7 +254,12 @@ fn show_file(path: &std::path::Path) {
             .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = path;
 }
 

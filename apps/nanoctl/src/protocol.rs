@@ -117,6 +117,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub liveRecording: Option<bool>,
     #[serde(default)]
+    pub savedRecordings: Option<bool>,
+    #[serde(default)]
     pub displays: Vec<DisplayInfo>,
 }
 #[derive(Clone, Debug, Deserialize)]

@@ -114,8 +114,11 @@ pub struct Viewer {
     /// Whether the pointer was last seen over the controls. The cursor changes on the way.
     over: Option<bool>,
     records: bool,
+    /// Whether it hands out what it recorded.
+    shares: bool,
     log: (Log, f32),
     report: Option<Job<Option<String>>>,
+    fetch: Option<Job<Option<String>>>,
     /// A button that just did its work, and when.
     did: Option<(&'static str, f32)>,
     /// Still has to go full screen on its own.
@@ -412,8 +415,10 @@ impl Viewer {
             part: None,
             over: None,
             records: false,
+            shares: false,
             log: (Log::Off, now),
             report: None,
+            fetch: None,
             did: None,
             window: Cell::default(),
             resize: Resize::default(),
@@ -613,8 +618,10 @@ impl Viewer {
                     displays,
                     sound,
                     records,
+                    shares,
                 } => {
                     self.records = records;
+                    self.shares = shares;
                     self.target.os = os;
                     self.displays = displays;
                     self.has_sound = sound;
@@ -714,6 +721,19 @@ impl Viewer {
             self.copied = Some(format!("{}\n\n# Host\n\n{theirs}", self.ours()));
             self.did = Some(("report", now));
         }
+        if let Some(path) = self.fetch.as_ref().and_then(Job::poll) {
+            self.fetch = None;
+            changed = true;
+            let what = match path.as_deref().map(str::trim) {
+                None => "fetch-failed",
+                Some("") => "fetch-none",
+                Some(path) => {
+                    crate::settings::show_file(path.as_ref());
+                    "fetch"
+                }
+            };
+            self.did = Some((what, now));
+        }
         if let Some((_, until)) = &mut self.encoder_notice
             && *until > 0.
             && now >= *until
@@ -781,6 +801,7 @@ impl Viewer {
     pub fn wait(&self, now: f32) -> Option<f32> {
         let paste = self.input.paste.as_ref().map(|(at, _)| (at - now).max(0.));
         let watching = self.report.is_some()
+            || self.fetch.is_some()
             || self.did.is_some()
             || matches!(self.log.0, Log::Starting | Log::Saving);
         let until = self
@@ -1830,12 +1851,41 @@ fn logs(v: &Viewer) -> El {
             Log::Starting => "Starting…".into(),
             Log::On => "Recording both computers. Turn it off to save.".into(),
             Log::Saving => "Saving…".into(),
+            Log::Saved if v.shares => format!("Saved on {name}."),
             Log::Saved => format!("Saved on {name}, in nanoctl’s logs/dumps folder."),
             Log::Failed => "That didn’t work. Try once more.".into(),
         };
         body = body.child(hint(copy));
     } else {
         body = body.child(hint(format!("Update nanoctl on {name} to log everything.")));
+    }
+    if v.shares && matches!(v.log.0, Log::Off | Log::Saved | Log::Failed) {
+        body = body.child(el().h(6.)).child(action(
+            "fetch",
+            if v.fetch.is_some() {
+                "Downloading…"
+            } else if did(v, "fetch") {
+                "In your Downloads"
+            } else if did(v, "fetch-none") {
+                "Nothing recorded yet"
+            } else if did(v, "fetch-failed") {
+                "Couldn’t download it"
+            } else {
+                "Download last recording"
+            },
+            |s, tx| {
+                let Some(v) = &mut s.viewer else { return };
+                if v.fetch.is_none() {
+                    let base = v.stream.as_ref().and_then(Stream::base);
+                    v.fetch = Some(Job::run(move || {
+                        let folders = directories::UserDirs::new()?;
+                        let folder = folders.download_dir()?.to_str()?;
+                        helper::ask(&["fetch-recording", &base?, folder], &[])
+                    }));
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+            },
+        ));
     }
     body.child(el().h(6.)).child(action(
         "report",

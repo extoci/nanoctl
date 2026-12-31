@@ -33,6 +33,8 @@ pub enum Update {
         sound: bool,
         /// Whether it can log everything while connected.
         records: bool,
+        /// Whether it hands out what it recorded.
+        shares: bool,
     },
     /// Where the other computer can play its sound, as id and name, and the one it uses.
     Outputs(Vec<(String, String)>, Option<String>),
@@ -341,17 +343,12 @@ impl Drop for Stream {
 
 /// Send this computer's half of a finished recording.
 fn upload(base: &str, recording: recorder::Recording) -> bool {
-    recording.finish().is_some_and(|(id, file)| {
-        helper::ask(
-            &[
-                "send-recording",
-                base,
-                &id.to_string(),
-                &file.to_string_lossy(),
-            ],
-            &[],
-        )
-        .is_some()
+    recording.finish().is_some_and(|(id, files)| {
+        let id = id.to_string();
+        let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
+        let mut args = vec!["send-recording", base, &id];
+        args.extend(files.iter().map(|file| &**file));
+        helper::ask(&args, &[]).is_some()
     })
 }
 
@@ -662,6 +659,7 @@ async fn run(
                     "codecs": host.capabilities.codecs});
                 out.send(Update::Host {
                     records,
+                    shares: host.capabilities.savedRecordings == Some(true),
                     displays: host
                         .display_list()
                         .iter()
@@ -750,6 +748,7 @@ async fn run(
                     out.send(Update::Timing(line));
                 }
                 let dimensions = size.load(Ordering::Relaxed);
+                let usage = crate::usage::sample();
                 let sample = timeline.as_ref().map(|session| {
                     session.sample(
                         "viewer.video",
@@ -767,11 +766,18 @@ async fn run(
                             ),
                             ("width", Some(dimensions >> 32)),
                             ("height", Some(dimensions & 0xffff_ffff)),
+                            ("cpu_ms", usage.cpu_ms),
+                            ("computer_cpu_ms", usage.computer_cpu_ms),
+                            ("cpu_cores", crate::usage::cores()),
+                            ("memory_mb", usage.memory_mb),
                         ],
                     )
                 });
+                if let Some(sample) = sample {
+                    recorder::note("session.sample", || json!({ "sample": sample }));
+                }
                 recorder::note("stream.stats", || {
-                    json!({"sample": sample, "width": dimensions >> 32, "height": dimensions as u32,
+                    json!({"width": dimensions >> 32, "height": dimensions as u32,
                         "route": route, "fps": stats.fps, "kbps": stats.bitrate_kbps, "here_ms": here, "first_draw_ms": first_ms, "frame_gap_p95_us": gap_us,
                         "loss_percent": stats.packet_loss_percent, "codec": stats.codec})
                 });
@@ -898,6 +904,7 @@ async fn run(
         ],
         sound: true,
         records: true,
+        shares: true,
     });
     out.send(Update::Outputs(
         vec![

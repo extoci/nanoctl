@@ -1,4 +1,5 @@
 //! What this process and the whole computer cost, for session samples.
+//! Shared by the host and the native desktop viewer.
 //! Times are totals. Two samples give the use between them.
 
 #[cfg_attr(not(any(windows, target_os = "macos")), derive(Default))]
@@ -72,10 +73,21 @@ pub fn sample() -> Usage {
     // SAFETY: `usage` is valid for writes during the call.
     let read = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0;
     let ms = |time: libc::timeval| time.tv_sec as u64 * 1_000 + time.tv_usec as u64 / 1_000;
+    // SAFETY: as above.
+    let mut memory = unsafe { std::mem::zeroed::<libc::rusage_info_v4>() };
+    // SAFETY: the flavor matches the struct, which is valid for writes during the call.
+    let measured = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            (&raw mut memory).cast(),
+        )
+    } == 0;
     Usage {
         cpu_ms: read.then(|| ms(usage.ru_utime) + ms(usage.ru_stime)),
         computer_cpu_ms: None,
-        memory_mb: None,
+        // What Activity Monitor shows.
+        memory_mb: measured.then_some(memory.ri_phys_footprint >> 20),
     }
 }
 

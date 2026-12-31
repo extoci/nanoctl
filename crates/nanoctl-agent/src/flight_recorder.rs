@@ -12,13 +12,13 @@
 //! - If disk I/O falls behind and the channel fills, records are dropped rather than
 //!   blocking capture/encode/transport/input threads, and a `telemetry.dropped` record
 //!   logs the drop count once space returns.
-//! - Output rotates across bounded segments (default 1024 MiB total across 8 x 128 MiB
-//!   segments). Every segment begins with a self-describing `flight.header` record.
+//! - Output is compressed and rotates across bounded segments (default 1024 MiB total across
+//!   8 x 128 MiB segments, more than ten hours of streaming). Every segment begins with a self-describing `flight.header` record.
 
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{BufWriter, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::log_file::Writer;
 use directories::ProjectDirs;
 use tracing::{Event, Level, Metadata, Subscriber, subscriber::Interest};
 use tracing_subscriber::{
@@ -42,7 +43,6 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_MB: u64 = 1024;
 pub const DEFAULT_MAX_SEGMENTS: usize = 8;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 16_384;
-const WRITER_BUF_BYTES: usize = 256 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const FLUSH_EVERY_RECORDS: usize = 1024;
 
@@ -127,7 +127,11 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
                 return None;
             }
             let (stamp, generation) = name.split_once(".jsonl")?;
-            let generation = generation.trim_start_matches('.').parse().unwrap_or(0);
+            let generation = generation
+                .trim_start_matches(".gz")
+                .trim_start_matches('.')
+                .parse()
+                .unwrap_or(0);
             Some((
                 stamp.to_owned(),
                 std::cmp::Reverse(generation),
@@ -288,6 +292,8 @@ pub struct InputEventMeta {
     pub coalesced: bool,
     pub dropped: bool,
     pub redacted: bool,
+    /// The number of a controller report. The viewer notes when it sent the same one.
+    pub gamepad_seq: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -805,7 +811,7 @@ impl FlightRecorderInstance {
         let anchor = Arc::new(ClockAnchor::now());
         static FILE_ID: AtomicU64 = AtomicU64::new(0);
         let file_name = format!(
-            "flight-host-{}-{}-{}.jsonl",
+            "flight-host-{}-{}-{}.jsonl.gz",
             anchor.epoch_us,
             std::process::id(),
             FILE_ID.fetch_add(1, Ordering::Relaxed)
@@ -1301,6 +1307,9 @@ fn serialize_record_json(
             map.serialize_entry("coalesced", &m.coalesced)?;
             map.serialize_entry("dropped", &m.dropped)?;
             map.serialize_entry("redacted", &m.redacted)?;
+            if let Some(sequence) = m.gamepad_seq {
+                map.serialize_entry("gamepad_seq", &sequence)?;
+            }
         }
         EventPayload::GamepadFeedback(m) => {
             map.serialize_entry("slot", &m.slot)?;
@@ -1344,9 +1353,9 @@ struct RotatingJsonlWriter {
     segment_bytes: u64,
     max_segments: usize,
     max_total_bytes: u64,
-    writer: BufWriter<File>,
-    current_bytes: u64,
-    directory_bytes: u64,
+    writer: Writer,
+    /// Everything in the folder except the file being written.
+    other_bytes: u64,
     failed: bool,
     segment_index: u64,
     header_template: serde_json::Value,
@@ -1396,9 +1405,8 @@ impl RotatingJsonlWriter {
             segment_bytes,
             max_segments,
             max_total_bytes: config.max_total_bytes,
-            writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
-            current_bytes: 0,
-            directory_bytes: 0,
+            writer: Writer::new(file),
+            other_bytes: 0,
             failed: false,
             segment_index: 0,
             header_template,
@@ -1424,10 +1432,7 @@ impl RotatingJsonlWriter {
         let mut line = serde_json::to_vec(&header).unwrap_or_default();
         line.push(b'\n');
         self.reserve_bytes(line.len() as u64)?;
-        self.writer.write_all(&line)?;
-        self.current_bytes += line.len() as u64;
-        self.directory_bytes += line.len() as u64;
-        Ok(())
+        self.writer.write_all(&line)
     }
 
     fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
@@ -1445,23 +1450,27 @@ impl RotatingJsonlWriter {
     }
 
     fn append_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if self.current_bytes > 0
-            && self.current_bytes.saturating_add(line.len() as u64) > self.segment_bytes
-        {
+        if !self.fits(line.len() as u64, self.segment_bytes)? {
             self.rotate()?;
         }
         self.reserve_bytes(line.len() as u64)?;
-        self.writer.write_all(line)?;
-        self.current_bytes += line.len() as u64;
-        self.directory_bytes += line.len() as u64;
-        Ok(())
+        self.writer.write_all(line)
     }
 
     fn reserve_bytes(&mut self, additional: u64) -> std::io::Result<()> {
-        if self.directory_bytes.saturating_add(additional) > self.max_total_bytes {
+        let limit = self.max_total_bytes.saturating_sub(self.other_bytes);
+        if !self.fits(additional, limit)? {
             self.enforce_total_budget(additional)?;
         }
         Ok(())
+    }
+
+    /// Bytes that wait for compression count in full, so compress them before giving up.
+    fn fits(&mut self, additional: u64, limit: u64) -> std::io::Result<bool> {
+        if self.writer.size() + additional > limit {
+            self.writer.flush()?;
+        }
+        Ok(self.writer.size() + additional <= limit)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1485,9 +1494,9 @@ impl RotatingJsonlWriter {
         self.flush()?;
         let keep_rotated = self.max_segments.saturating_sub(1);
         if keep_rotated == 0 {
-            let file = truncate_private_file(&self.path)?;
-            self.writer = BufWriter::with_capacity(WRITER_BUF_BYTES, file);
-            self.current_bytes = 0;
+            // Close it first, or its ending lands in the emptied file.
+            self.writer.finish()?;
+            self.writer = Writer::new(truncate_private_file(&self.path)?);
             self.segment_index += 1;
             self.enforce_total_budget(0)?;
             self.write_header()?;
@@ -1508,9 +1517,7 @@ impl RotatingJsonlWriter {
         if self.path.exists() {
             std::fs::rename(&self.path, self.rotated_path(1))?;
         }
-        let file = open_private_file(&self.path)?;
-        self.writer = BufWriter::with_capacity(WRITER_BUF_BYTES, file);
-        self.current_bytes = 0;
+        self.writer = Writer::new(open_private_file(&self.path)?);
         self.segment_index += 1;
         self.enforce_total_budget(0)?;
         self.write_header()?;
@@ -1518,7 +1525,7 @@ impl RotatingJsonlWriter {
     }
 
     fn enforce_total_budget(&mut self, additional: u64) -> std::io::Result<()> {
-        let mut total = self.current_bytes;
+        let mut total = 0_u64;
         let mut candidates = Vec::new();
         for entry in std::fs::read_dir(self.path.parent().unwrap())? {
             let entry = entry?;
@@ -1533,6 +1540,7 @@ impl RotatingJsonlWriter {
                 candidates.push((meta.modified()?, entry.path(), meta.len()));
             }
         }
+        let additional = additional.saturating_add(self.writer.size());
         candidates.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         for (_, path, bytes) in candidates {
             if total.saturating_add(additional) <= self.max_total_bytes {
@@ -1541,7 +1549,7 @@ impl RotatingJsonlWriter {
             std::fs::remove_file(path)?;
             total = total.saturating_sub(bytes);
         }
-        self.directory_bytes = total;
+        self.other_bytes = total;
         if total.saturating_add(additional) > self.max_total_bytes {
             return Err(std::io::Error::other(
                 "flight recorder disk budget exhausted",
@@ -1568,6 +1576,8 @@ fn is_recorder_file(name: &str) -> bool {
     let Some((stamp, suffix)) = rest.split_once(".jsonl") else {
         return false;
     };
+    // Earlier versions did not compress.
+    let suffix = suffix.strip_prefix(".gz").unwrap_or(suffix);
     !stamp.is_empty()
         && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
         && (suffix.is_empty()
@@ -1731,7 +1741,7 @@ mod tests {
                 assert!(newer.exists(), "retain newer files while space permits");
             }
             for _ in 0..6 {
-                writer.write_line(&[b'x'; 2000]).unwrap();
+                writer.write_line(&noise(2000)).unwrap();
             }
             writer.flush().unwrap();
             let total: u64 = std::fs::read_dir(dir.path())
@@ -1754,17 +1764,23 @@ mod tests {
         let anchor = Arc::new(ClockAnchor::now());
         let path = dir.path().join("flight-host-3000.jsonl");
         let mut writer = RotatingJsonlWriter::open(path.clone(), &config, &anchor).unwrap();
-        writer.write_line(&[b'x'; 3000]).unwrap();
+        writer.write_line(&noise(3000)).unwrap();
         writer.flush().unwrap();
-        let before = writer.current_bytes;
+        let before = std::fs::metadata(&path).unwrap().len();
         // A directory at a segment destination makes rotation fail on every supported OS.
         std::fs::create_dir(writer.rotated_path(1)).unwrap();
         for _ in 0..10 {
-            assert!(writer.write_line(&[b'x'; 3000]).is_err());
-            assert_eq!(writer.current_bytes, before);
+            assert!(writer.write_line(&noise(3000)).is_err());
         }
         assert_eq!(std::fs::metadata(path).unwrap().len(), before);
         assert!(before <= config.max_total_bytes);
+    }
+
+    /// Bytes that do not compress.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).unwrap();
+        bytes
     }
 
     fn test_config(
@@ -1796,7 +1812,7 @@ mod tests {
         recorder.record_json("session", "test.host", None, serde_json::json!({}));
         recorder.flush();
 
-        let text = std::fs::read_to_string(recorder.active_path()).unwrap();
+        let text = crate::log_file::read_to_string(recorder.active_path());
         let records: Vec<serde_json::Value> = text
             .lines()
             .skip(1)
@@ -1861,7 +1877,7 @@ mod tests {
         });
         recorder.flush();
 
-        let text = std::fs::read_to_string(recorder.active_path()).unwrap();
+        let text = crate::log_file::read_to_string(recorder.active_path());
         let lines: Vec<serde_json::Value> = text
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -1923,7 +1939,7 @@ mod tests {
         recorder.flush();
 
         // Even if the writer kept up on a fast SSD, total written + dropped must equal 20,000.
-        let text = std::fs::read_to_string(recorder.active_path()).unwrap();
+        let text = crate::log_file::read_to_string(recorder.active_path());
         let mut pacing_written = 0_u64;
         let mut drop_events_total = 0_u64;
         for line in text.lines() {
@@ -1951,7 +1967,7 @@ mod tests {
         let recorder =
             FlightRecorderInstance::start(test_config(dir.path(), max_total, 4, 4096)).unwrap();
 
-        for i in 0..400_u32 {
+        for i in 0..2_000_u32 {
             recorder.record_video_frame(VideoFrameMeta {
                 frame_id: i,
                 capture_mono_us: u64::from(i) * 8333,
@@ -1988,8 +2004,8 @@ mod tests {
             };
             if p.exists() {
                 files_found += 1;
-                let content = std::fs::read_to_string(&p).unwrap();
-                total_bytes += content.len() as u64;
+                let content = crate::log_file::read_to_string(&p);
+                total_bytes += std::fs::metadata(&p).unwrap().len();
                 let first: serde_json::Value =
                     serde_json::from_str(content.lines().next().unwrap()).unwrap();
                 assert_eq!(first["event"], "flight.header");
@@ -2003,7 +2019,7 @@ mod tests {
             "must not exceed max_segments"
         );
         assert!(
-            total_bytes <= max_total + 4096,
+            total_bytes <= max_total,
             "total bytes {total_bytes} exceeded cap {max_total}"
         );
     }
@@ -2027,6 +2043,7 @@ mod tests {
             coalesced: false,
             dropped: false,
             redacted,
+            gamepad_seq: None,
         });
 
         let secret_text = b"\x06hunter2-secret-keystroke";
@@ -2043,10 +2060,11 @@ mod tests {
             coalesced: false,
             dropped: false,
             redacted: redacted2,
+            gamepad_seq: None,
         });
         recorder.flush();
 
-        let raw = std::fs::read_to_string(recorder.active_path()).unwrap();
+        let raw = crate::log_file::read_to_string(recorder.active_path());
         assert!(!raw.contains("SUPER_SECRET_PASSWORD_123"));
         assert!(!raw.contains("hunter2"));
         assert!(raw.contains("\"json.clipboard\""));
