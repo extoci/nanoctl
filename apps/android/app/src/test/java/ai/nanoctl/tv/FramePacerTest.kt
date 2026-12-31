@@ -52,6 +52,29 @@ class FramePacerTest {
         assertTrue("the old way was $before", before > 0.08)
     }
 
+    /** A 60 fps stream slowly slides past a 59.94 Hz screen, so two frames regularly share a refresh. */
+    @Test fun oneUnevenPairDoesNotDelayTheRestOfTheStream() {
+        for (jitterMs in listOf(0.0, 2.0, 5.0)) {
+            val random = Random(11)
+            val waits = ArrayList<Long>()
+            var skipped = 0
+            var now = 0L
+            val pacer = FramePacer { _, target -> if (target == null) skipped++ else waits += target - now }
+            var vsync = 0L
+            val frames = 60 * 120
+            for (frame in 0 until frames) {
+                now = (frame * 1e9 / 60 + random.nextDouble() * jitterMs * 1e6).toLong() + 20 * period
+                while (vsync <= now) { pacer.onVsync(vsync); vsync += period }
+                pacer.offer(frame, now, frame.toLong())
+            }
+            // Half a refresh plus the safety margin is the least possible. Staying behind costs 24 ms or more.
+            val average = pacer.takeWaitMs()
+            assertTrue("jitter $jitterMs waits $average ms", average < 17)
+            // The screen shows 7,193 refreshes for these 7,200 frames, so about 7 have to go.
+            assertTrue("jitter $jitterMs skips $skipped", skipped <= 20)
+        }
+    }
+
     @Test fun followsANewDisplayRate() {
         val targets = mutableListOf<Long?>()
         val pacer = FramePacer { _, target -> targets.add(target) }

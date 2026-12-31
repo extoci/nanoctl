@@ -6,10 +6,12 @@ import android.content.Intent
 import android.graphics.Color
 import android.hardware.input.InputManager
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -58,6 +60,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
         gamepads.refresh()
         home.controllers(gamepads.snapshot().size)
         onNewIntent(intent)
+    }
+
+    /** Android otherwise saves up stick movement and delivers it once per screen refresh. */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (Build.VERSION.SDK_INT >= 30) video.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK)
     }
 
     /** `am start … --es host <name>` connects without typing on a remote. */

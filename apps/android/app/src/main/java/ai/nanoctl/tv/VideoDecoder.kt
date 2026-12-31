@@ -43,7 +43,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
     private val decoder: MediaCodec
 
     class Times(val frames: Int, val skipped: Int, val averageMs: Double, val maxMs: Double,
-                val staleTotal: Int, val renderedTotal: Int, val reversedTotal: Int)
+                val waitMs: Double, val staleTotal: Int, val renderedTotal: Int, val reversedTotal: Int)
 
     init {
         val mime = mime(codec)
@@ -177,7 +177,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
     fun takeTimes(onTimes: (Times) -> Unit) {
         handler.post {
             onTimes(Times(frames, skipped, if (frames == 0) 0.0 else decodeNs / 1e6 / frames, maxNs / 1e6,
-                pacer.staleOutputs, rendered, reversed))
+                pacer.takeWaitMs(), pacer.staleOutputs, rendered, reversed))
             decodeNs = 0
             maxNs = 0
             frames = 0
@@ -209,6 +209,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onPicture: () ->
                     info.supportedTypes.any { it.equals(mime, true) }
             }
 
-        fun supported(): List<String> = listOf("av1", "hevc", "h264").filter { decoderFor(mime(it)) != null }
+        /** Amlogic's AV1 decoder holds each frame until the next one arrives, so HEVC comes first. */
+        fun supported(): List<String> = listOf("hevc", "av1", "h264").filter { decoderFor(mime(it)) != null }
     }
 }

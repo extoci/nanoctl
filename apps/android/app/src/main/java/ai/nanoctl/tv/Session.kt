@@ -43,7 +43,11 @@ class Session(
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "nanoctl-send") }
+    private val sender = Executors.newSingleThreadScheduledExecutor { Thread({
+        // Controller reports leave from here, and must not wait behind other apps.
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        it.run()
+    }, "nanoctl-send") }
     private var webSocket: WebSocket? = null
     @Volatile private var receiver: Thread? = null
     private var token = 0L
@@ -57,6 +61,7 @@ class Session(
     private var padSequence = 0
     private val named = HashMap<Int, Pair<Int, Boolean>>()
     private var lastFullAt = 0L
+    private var lastPadsNs = 0L
     private var padRetry: ScheduledFuture<*>? = null
     @Volatile private var binaryInput = false
     private var namesPads = false
@@ -360,6 +365,7 @@ class Session(
                     val text = "%s · %s · %.0f fps · %.1f Mbps\n%.0f ms network · %.0f ms decode (max %.0f) · %s · lost %d"
                         .format(codec, decoder.size, times.frames / seconds, mbps, rttMs, times.averageMs, times.maxMs, route, lost)
                     Log.i(TAG, "${text.replace('\n', ' ')} · skipped ${times.skipped} · $sound" +
+                        " · %.1f ms to refresh".format(times.waitMs) +
                         " · totals stale=${times.staleTotal} rendered=${times.renderedTotal} reversed=${times.reversedTotal}")
                     post { listener.onStats(text) }
                 }
@@ -378,8 +384,12 @@ class Session(
         if (sender.isShutdown) return
         sender.execute {
             val plugged = next.keys != pads.keys || next.any { (slot, pad) -> pad.kind != pads[slot]?.kind || pad.rumble != pads[slot]?.rumble }
+            val pressed = next.any { (slot, pad) -> !pad.samePresses(pads[slot]) }
             pads = next
             if (!connected || ended) return@execute
+            // Some controllers report 800 times a second. The waiting repeat carries the newest stick position.
+            if (!plugged && !pressed && padRetry?.isDone == false && System.nanoTime() - lastPadsNs < 3_000_000) return@execute
+            lastPadsNs = System.nanoTime()
             if (plugged) sendFull() else sendSparse()
             padRetry?.cancel(false)
             // One lost packet must not swallow a button press.

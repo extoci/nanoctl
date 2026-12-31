@@ -119,6 +119,9 @@ data class Pad(
         private fun mask(pads: Map<Int, Pad>) = pads.keys.fold(0) { mask, slot -> mask or (1 shl slot) }.toByte()
     }
 
+    fun samePresses(other: Pad?): Boolean = other != null && buttons == other.buttons &&
+        playStationFlags() == other.playStationFlags()
+
     private fun playStationFlags(): Int =
         if (kind == XBOX) 0
         else 1 or (if (leftTriggerClick) 2 else 0) or (if (rightTriggerClick) 4 else 0) or (if (touchpadClick) 8 else 0)
