@@ -2032,6 +2032,7 @@ async fn connect_once_with_direct_udp(
         video.update_rtt_ms(Some(sample.as_secs_f64() * 1000.0), now);
     }
     let mut feedback_validator = UdpGamepadFeedbackSequenceValidator::default();
+    let mut haptics = crate::haptics::Haptics::default();
     let mut last_received = Instant::now();
     let mut last_fed = 0usize;
     let mut last_stats = Instant::now();
@@ -2151,6 +2152,11 @@ async fn connect_once_with_direct_udp(
                             UdpPacketKind::GamepadFeedback => {
                                 if let Some(feedback) = feedback_validator.accept(payload) {
                                     let _ = feedback_tx.try_send(feedback);
+                                }
+                            }
+                            UdpPacketKind::GamepadHaptics => {
+                                if let Some(rumble) = haptics.rumble(payload, Instant::now()) {
+                                    let _ = feedback_tx.try_send(rumble);
                                 }
                             }
                             _ => {}

@@ -27,6 +27,37 @@ pub(crate) fn encode_battery(state: BatteryState, percent: u8) -> (u8, u8) {
     }
 }
 
+/// Gives each finger that lands on the touchpad a new number.
+#[cfg(feature = "media")]
+#[derive(Default)]
+pub(crate) struct TouchTracking {
+    next: u8,
+    ids: [u8; 2],
+    down: [bool; 2],
+}
+
+#[cfg(feature = "media")]
+impl TouchTracking {
+    pub(crate) fn update(&mut self, down: [bool; 2]) -> [u8; 2] {
+        let previous = self.down;
+        self.down = down;
+        for finger in 0..2 {
+            if down[finger] && !previous[finger] {
+                loop {
+                    let id = self.next;
+                    self.next = self.next.wrapping_add(1) & 0x7f;
+                    let other = 1 - finger;
+                    if !down[other] || self.ids[other] != id {
+                        self.ids[finger] = id;
+                        break;
+                    }
+                }
+            }
+        }
+        self.ids
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

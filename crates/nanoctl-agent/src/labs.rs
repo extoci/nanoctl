@@ -35,6 +35,9 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const DUALSENSE: &str = "dualsense";
+
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
@@ -66,6 +69,14 @@ static ELEMENTS: &[Element] = &[
         title: "Stream frames made by frame generation",
         description: "Keep an invisible one-pixel window above the game, so Windows shows every frame to the capture.",
         tradeoff: "While someone watches, the monitor on this computer can lag one more frame and lose G-Sync. Exclusive full screen is not affected.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DUALSENSE,
+        title: "Experimental: advanced DualSense support",
+        description: "Games see a real DualSense, with adaptive triggers and haptics. First install USBip 0.9.8.1 from github.com/vadimgrn/usbip-win2 on this PC and restart it. Without it, games keep seeing a DualShock 4.",
+        tradeoff: "USBip is a third-party driver, and older versions have crashed Windows. Sound that a game plays through the controller's own speaker is lost.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

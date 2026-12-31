@@ -3,6 +3,8 @@
 mod art;
 mod finish;
 mod flow;
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod haptics;
 mod helper;
 mod home;
 #[path = "../../../crates/nanoctl-agent/src/log_file.rs"]

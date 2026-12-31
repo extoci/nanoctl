@@ -2720,6 +2720,31 @@ impl UdpVideoSink {
         Ok(true)
     }
 
+    /// Haptics are sound: a lost or late frame is skipped, never repeated.
+    #[cfg(feature = "media")]
+    pub async fn send_gamepad_haptics(
+        &self,
+        frame: &crate::gamepad_wire::GamepadHapticsFrame,
+    ) -> std::io::Result<()> {
+        let Some(peer) = self.current_peer().filter(|_| self.is_connected()) else {
+            return Ok(());
+        };
+        let mut packet = checkout_pooled_packet(&self.packet_pool);
+        let bytes = packet.bytes.as_mut().unwrap();
+        begin_packet(
+            PacketKind::GamepadHaptics,
+            0,
+            self.token,
+            crate::gamepad_wire::GAMEPAD_HAPTICS_HEADER_LEN + frame.samples.len(),
+            bytes,
+        );
+        crate::gamepad_wire::encode_haptics_frame_into(frame, bytes)
+            .map_err(std::io::Error::other)?;
+        send_datagram_fast(&self.socket, packet.as_slice(), peer)
+            .await
+            .map(drop)
+    }
+
     pub async fn send_gamepad_feedback(&self, feedback: &FeedbackMessage) -> std::io::Result<bool> {
         let Some(lane) = transient_feedback_lane(feedback) else {
             return Ok(false);
@@ -3212,6 +3237,9 @@ impl UdpHostSession {
                             }
                             Err(error) => panic!("input controller lock poisoned: {error}"),
                         }
+                    }
+                    for frame in shared_gamepads.try_haptics() {
+                        let _ = feedback_sink.send_gamepad_haptics(&frame).await;
                     }
                     let feedbacks = shared_gamepads
                         .try_feedback(maintenance.then_some(Duration::from_millis(750)));
