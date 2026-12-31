@@ -1092,6 +1092,44 @@ mod tests {
     }
 
     #[test]
+    fn motion_and_touch_reach_the_game_and_its_lights_come_back() {
+        let device = Device::start(0, None).unwrap();
+        let mut driver = Driver::attach(&device);
+        device.update_extended(&ExtendedPadState {
+            touches: [None, Some((u16::MAX, u16::MAX))],
+            gyro: Some((0, 90_f32.to_radians(), 0.0, 0.0)),
+            accel: Some((0, 0.0, 1.0, 0.0)),
+            battery: Some((BatteryState::Charging, 80)),
+            ..Default::default()
+        });
+        let input = driver.input(1);
+        assert_eq!(i16::from_le_bytes([input[16], input[17]]), 90 * 16);
+        assert_eq!(i16::from_le_bytes([input[24], input[25]]), 8192);
+        assert_eq!(input[33] & 0x80, 0x80);
+        // The far corner of a 1920 by 1080 touchpad.
+        assert_eq!(input[37] & 0x80, 0);
+        assert_eq!(input[38..41], [0x7f, 0x77, 0x43]);
+        assert_eq!(input[53], 0x18);
+
+        let mut report = [0; 48];
+        report[0] = 0x02;
+        report[2] = 0x04;
+        report[45..].copy_from_slice(&[1, 2, 3]);
+        driver.submit(2, EP_HID_OUT, false, report.len());
+        driver.0.write_all(&report).unwrap();
+        assert_eq!(driver.reply()[1], 2);
+        assert_eq!(
+            device.take_feedback(),
+            [FeedbackMessage::Led {
+                slot: 0,
+                red: 1,
+                green: 2,
+                blue: 3
+            }]
+        );
+    }
+
+    #[test]
     fn a_change_answers_a_waiting_read_without_other_traffic() {
         let device = Device::start(0, None).unwrap();
         let mut driver = Driver::attach(&device);
