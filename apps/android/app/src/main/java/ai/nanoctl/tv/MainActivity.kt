@@ -9,7 +9,6 @@ import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -19,29 +18,39 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
-import android.view.inputmethod.EditorInfo
-import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
-import kotlin.math.roundToInt
+
 
 class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, InputManager.InputDeviceListener {
     private val main = Handler(Looper.getMainLooper())
     private val preferences by lazy { getSharedPreferences("nanoctl", Context.MODE_PRIVATE) }
     private lateinit var video: SurfaceView
-    private lateinit var form: LinearLayout
-    private lateinit var address: EditText
-    private lateinit var connect: Button
-    private lateinit var status: TextView
+    private lateinit var home: Home
+    private lateinit var panel: StreamPanel
+    private var closing: Thread? = null
+    private var streaming = false
+    private var resuming = false
+    private var foreground = false
+    private var waitingToOpen = false
+    private val panelChord: Runnable = Runnable {
+        if (streaming && !panel.showing && Gamepads.menuHeld(gamepads.snapshot().values)) showPanel(false)
+    }
     private lateinit var stats: TextView
     private lateinit var wifi: WifiManager.WifiLock
-    private val gamepads = Gamepads { session?.setPads(it) }
+    private val gamepads: Gamepads = Gamepads {
+        if (!streaming) home.controllers(it.size)
+        if (panel.showing) panel.refresh(it.values.any { pad -> pad.rumble })
+        session?.setPads(it)
+        if (Gamepads.menuHeld(it.values)) {
+            if (!main.hasCallbacks(panelChord)) main.postDelayed(panelChord, 600)
+        } else main.removeCallbacks(panelChord)
+    }
     private var session: Session? = null
     private var host: String? = null
     private var hasSurface = false
     private var attempts = 0
+    private val failedCodecs = mutableSetOf<String>()
     private val reconnect = Runnable { open() }
 
     override fun onCreate(state: Bundle?) {
@@ -53,7 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
             .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "nanoctl")
         getSystemService(InputManager::class.java).registerInputDeviceListener(this, main)
         gamepads.refresh()
-        address.setText(preferences.getString(HOST, ""))
+        home.controllers(gamepads.snapshot().size)
         onNewIntent(intent)
     }
 
@@ -62,8 +71,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
         super.onNewIntent(intent)
         val wanted = intent.getStringExtra(HOST) ?: return
         disconnect()
-        address.setText(wanted)
-        begin()
+        begin(wanted, intent.getStringExtra("codec"))
     }
 
     /** A TV can offer several rates. Keep its resolution and take the smoothest. */
@@ -81,129 +89,196 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
         val density = resources.displayMetrics.density
         fun dp(value: Int) = (value * density).toInt()
         video = SurfaceView(this).apply { holder.addCallback(this@MainActivity) }
-        status = TextView(this).apply {
-            textSize = 18f
-            setTextColor(Color.LTGRAY)
-            gravity = Gravity.CENTER
-        }
+        home = Home(this, preferences) { begin(it) }
+        panel = StreamPanel(this, preferences, ::disconnect, ::restart, ::showStats, gamepads::reset)
         stats = TextView(this).apply {
-            textSize = 12f
+            textSize = 14f
+            typeface = TvStyle(context).mono
             setTextColor(Color.WHITE)
             setBackgroundColor(0x99000000.toInt())
             setPadding(dp(10), dp(6), dp(10), dp(6))
             visibility = View.GONE
         }
-        address = EditText(this).apply {
-            hint = "PC name, for example gaming-pc.tailnet.ts.net"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_GO
-            setSingleLine()
-            setOnEditorActionListener { _, _, _ -> begin(); true }
-        }
-        connect = Button(this).apply {
-            text = "Connect"
-            setOnClickListener { begin() }
-        }
-        val title = TextView(this).apply {
-            text = "nanoctl"
-            textSize = 40f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-        }
-        form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            gravity = Gravity.CENTER
-            val row = LinearLayout.LayoutParams(dp(440), WRAP_CONTENT).apply { bottomMargin = dp(16) }
-            listOf(title, address, connect, status).forEach { addView(it, row) }
-        }
         setContentView(FrameLayout(this).apply {
             addView(video, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(form, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(home, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(stats, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START)
-                .apply { setMargins(dp(24), dp(16), 0, 0) })
+                .apply { setMargins(dp(48), dp(28), 0, 0) })
+            addView(panel, FrameLayout.LayoutParams(dp(344), MATCH_PARENT, Gravity.END))
         })
     }
 
-    private fun begin() {
-        val name = address.text.toString().trim().removePrefix("https://").substringBefore('/').substringBefore(':')
-        if (name.isEmpty()) return
+    private fun begin(value: String, codec: String? = null) {
+        val name = endpoint(value, home.lastHost) ?: return home.idle("Enter the PC’s Tailscale name.")
+        failedCodecs.clear()
+        panel.configure(name, codec)
+        if (panel.codecs.isEmpty()) return home.idle("This TV has no compatible hardware decoder.")
         host = name
         attempts = 0
-        preferences.edit().putString(HOST, name).apply()
+        resuming = false
+        home.progress(name, "Connecting to ${name.substringBefore('.')}…")
         open()
     }
 
     private fun open() {
         val name = host ?: return
         if (!hasSurface || session != null) return
-        status.text = "Connecting to $name"
+        if (closing != null) {
+            waitingToOpen = true
+            return
+        }
+        val candidates = panel.codecs.filterNot { it in failedCodecs }
+        if (candidates.isEmpty()) {
+            host = null
+            return home.idle("The TV could not start the video decoder. Try another codec.")
+        }
         wifi.acquire()
-        @Suppress("DEPRECATION") val rate = windowManager.defaultDisplay.refreshRate.roundToInt()
-        val only = intent.getStringExtra("codec")
-        session = Session(name, video.holder.surface, only?.let(::listOf) ?: VideoDecoder.supported(), rate, this).apply {
+        session = Session(name, video.holder.surface, candidates, panel.picture, panel.sound, this).apply {
             setPads(gamepads.snapshot())
             start()
         }
     }
 
+    private fun restart() {
+        failedCodecs.clear()
+        close()
+        host?.let { home.progress(it, "Changing codec…", true) }
+        open()
+    }
+
     private fun disconnect() {
-        main.removeCallbacks(reconnect)
         host = null
         close()
-        status.text = ""
-        connect.requestFocus()
+        home.controllers(gamepads.snapshot().size)
+        home.idle()
     }
 
     private fun close() {
-        session?.stop()
+        main.removeCallbacks(reconnect)
+        main.removeCallbacks(panelChord)
+        waitingToOpen = false
+        streaming = false
+        panel.close(true)
+        val receiver = session?.stop()
         session = null
+        if (receiver != null) {
+            closing = receiver
+            Thread({
+                receiver.join()
+                main.post {
+                    if (closing === receiver) {
+                        closing = null
+                        if (waitingToOpen) {
+                            waitingToOpen = false
+                            open()
+                        }
+                    }
+                }
+            }, "nanoctl-close").start()
+        }
         if (wifi.isHeld) wifi.release()
-        form.visibility = View.VISIBLE
+        gamepads.reset()
         stats.visibility = View.GONE
     }
 
-    override fun onStatus(text: String) { status.text = text }
+    private fun showStats(visible: Boolean) {
+        stats.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    private fun showPanel(focusLeave: Boolean) {
+        val current = session ?: return
+        gamepads.reset()
+        current.setPads(gamepads.snapshot())
+        panel.open(current, gamepads.snapshot().values.any { it.rumble }, focusLeave)
+    }
+
+    override fun onStartingVideo() { host?.let(home::startingVideo) }
+
+    override fun onOptions() = panel.refresh(gamepads.snapshot().values.any { it.rumble })
+
+    override fun onRumble(effect: Rumble) {
+        if (foreground && streaming && !panel.showing && panel.vibration) gamepads.rumble(effect)
+    }
 
     override fun onStreaming() {
         attempts = 0
-        form.visibility = View.GONE
-        if (preferences.getBoolean(STATS, true)) stats.visibility = View.VISIBLE
+        streaming = true
+        resuming = true
+        host?.let(home::remember)
+        home.reveal()
+        stats.text = ""
+        showStats(panel.showStats)
+        if (!preferences.getBoolean("panelHint", false) && gamepads.snapshot().isNotEmpty()) {
+            android.widget.Toast.makeText(this, "Hold Start + Select + L1 + R1 for stream controls",
+                android.widget.Toast.LENGTH_LONG).show()
+            preferences.edit().putBoolean("panelHint", true).apply()
+        }
     }
 
     override fun onStats(text: String) { stats.text = text }
 
     override fun onEnded(reason: String, retry: Boolean) {
+        val failed = session?.failedDecoder
         close()
-        status.text = reason
+        if (retry && failed != null && failedCodecs.add(failed)) {
+            panel.retryWithout(failed)
+            open()
+            return
+        }
         if (!retry || attempts >= 5) {
             host = null
+            home.idle(reason)
             return
         }
         attempts++
+        host?.let { home.progress(it, "$reason  Retrying in ${attempts}s…", resuming) }
         main.postDelayed(reconnect, 1_000L * attempts)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val streaming = session != null && form.visibility == View.GONE
-        if (!streaming) return super.dispatchKeyEvent(event)
-        if (gamepads.onKey(event)) return true
-        val pressed = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
-        when (event.keyCode) {
-            KeyEvent.KEYCODE_BACK -> if (pressed) disconnect()
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> if (pressed) {
-                val show = stats.visibility != View.VISIBLE
-                stats.visibility = if (show) View.VISIBLE else View.GONE
-                preferences.edit().putBoolean(STATS, show).apply()
+        val back = event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_BUTTON_B
+        val released = event.action == KeyEvent.ACTION_UP
+        if (panel.showing) {
+            if (back) {
+                if (released) panel.back()
+                return true
             }
+            return super.dispatchKeyEvent(event)
+        }
+        if (!streaming) {
+            if (host != null) {
+                if (back && released) disconnect()
+                return true
+            }
+            if (home.inPrompt && back) {
+                if (released) home.idle()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (gamepads.onKey(event)) return true
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU ->
+                if (released) showPanel(back)
             else -> return super.dispatchKeyEvent(event)
         }
         return true
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-        (session != null && form.visibility == View.GONE && gamepads.onMotion(event)) ||
-            super.dispatchGenericMotionEvent(event)
+        (streaming && !panel.showing && gamepads.onMotion(event)) || super.dispatchGenericMotionEvent(event)
+
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+    }
+
+    override fun onPause() {
+        foreground = false
+        gamepads.reset()
+        session?.setPads(gamepads.snapshot())
+        super.onPause()
+    }
 
     override fun onInputDeviceAdded(id: Int) = gamepads.refresh()
     override fun onInputDeviceRemoved(id: Int) = gamepads.refresh()
@@ -218,8 +293,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         hasSurface = false
-        main.removeCallbacks(reconnect)
         close()
+        // Android requires that no decoder still writes to a destroyed Surface.
+        closing?.join()
+        host?.let { home.progress(it, "Waiting for video…", resuming) }
     }
 
     override fun onDestroy() {
@@ -230,6 +307,5 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Session.Listener, Input
 
     private companion object {
         const val HOST = "host"
-        const val STATS = "stats"
     }
 }

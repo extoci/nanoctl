@@ -29,12 +29,15 @@ class Session(
     private val host: String,
     private val surface: Surface,
     private val codecs: List<String>,
-    private val maxFps: Int,
+    private val picture: Picture,
+    @Volatile private var soundEnabled: Boolean,
     private val listener: Listener,
 ) {
     interface Listener {
-        fun onStatus(text: String)
+        fun onOptions()
+        fun onStartingVideo()
         fun onStats(text: String)
+        fun onRumble(effect: Rumble)
         fun onStreaming()
         fun onEnded(reason: String, retry: Boolean)
     }
@@ -42,7 +45,7 @@ class Session(
     private val main = Handler(Looper.getMainLooper())
     private val sender = Executors.newSingleThreadScheduledExecutor { Thread(it, "nanoctl-send") }
     private var webSocket: WebSocket? = null
-    private var receiver: Thread? = null
+    @Volatile private var receiver: Thread? = null
     private var token = 0L
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var connected = false
@@ -52,16 +55,69 @@ class Session(
     @Volatile private var decoderFault = false
     private var pads: Map<Int, Pad> = emptyMap()
     private var padSequence = 0
-    private val named = HashMap<Int, Int>()
+    private val named = HashMap<Int, Pair<Int, Boolean>>()
     private var lastFullAt = 0L
     private var padRetry: ScheduledFuture<*>? = null
-    private var binaryInput = false
+    @Volatile private var binaryInput = false
     private var namesPads = false
     private var asksRoute = false
 
+    var displays = emptyMap<String, String>()
+        private set
+    var outputs = emptyMap<String, String>()
+        private set
+    var recording: Boolean? = null
+        private set
+    var availableCodecs = emptyList<String>()
+        private set
+    var currentCodec = ""
+        private set
+    @Volatile var failedDecoder: String? = null
+        private set
+    @Volatile private var shown = false
+    private val startupTimeout = Runnable { if (!shown) end("The PC did not start video in time.", true) }
+
+    fun quality(value: Picture) {
+        val json = JSONObject().put("type", "quality").put("maxFps", value.fps)
+            .put("maxWidth", value.width).put("maxHeight", value.height)
+        value.kbps?.let { json.put("maxBitrateKbps", it) }
+        sendReliable(json.toString().toByteArray())
+    }
+
+    fun audio(enabled: Boolean) {
+        soundEnabled = enabled
+        sendReliable(byteArrayOf(9, if (enabled) 1 else 0))
+    }
+
+    fun display(id: String) {
+        val bytes = id.toByteArray()
+        if (bytes.size in 1..255) sendReliable(byteArrayOf(10, bytes.size.toByte()) + bytes)
+    }
+
+    fun output(id: String?) {
+        webSocket?.send(JSONObject().put("type", "select-audio-output").put("outputId", id ?: JSONObject.NULL).toString())
+    }
+
+    fun record(enabled: Boolean) {
+        webSocket?.send(JSONObject().put("type", "recording").put("enabled", enabled).toString())
+    }
+
+    private fun options(items: JSONArray?) = buildMap {
+        if (items == null) return@buildMap
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            if (id.isNotBlank()) put(id, item.optString("name", id))
+        }
+    }
+
     fun start() {
-        val url = "https://$host:$PORT"
-        val request = Request.Builder().url("$url/v1/connect?maxFps=$maxFps&maxBitrateKbps=$MAX_KBPS")
+        main.postDelayed(startupTimeout, 20_000)
+        val maxFps = picture.fps
+        val limit = picture.kbps?.let { "&maxBitrateKbps=$it" }.orEmpty()
+        val url = origin(host)
+        val offer = "udp=1&codecs=${codecs.joinToString(",")}&audio=1"
+        val request = Request.Builder().url("$url/v1/connect?$offer&maxFps=$maxFps$limit")
             .header("Origin", url).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -78,6 +134,7 @@ class Session(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (t is javax.net.ssl.SSLException) return end("Check HTTPS and the full Tailscale name on the PC.", false)
                 if (response?.code == 403) return end("The PC did not allow this device", false)
                 end("Cannot reach $host. Is Tailscale on?", true)
             }
@@ -87,24 +144,43 @@ class Session(
     private fun receive(webSocket: WebSocket, message: JSONObject) {
         when (message.getString("type")) {
             "hello" -> {
-                val capabilities = message.getJSONObject("host").getJSONObject("capabilities")
-                binaryInput = capabilities.optBoolean("binaryWebSocketInput")
-                namesPads = capabilities.optBoolean("gamepadExtended")
-                asksRoute = capabilities.optBoolean("route")
-                val offered = codecs.filter { codec ->
+                val info = message.getJSONObject("host")
+                val capabilities = info.getJSONObject("capabilities")
+                val common = VideoDecoder.supported().filter { codec ->
                     val list = capabilities.optJSONArray("codecs") ?: return@filter codec == "h264"
                     (0 until list.length()).any { list.getString(it) == codec }
                 }
+                val screens = options(info.optJSONArray("displays") ?: capabilities.optJSONArray("displays"))
+                val audioOutputs = options(capabilities.optJSONArray("audioOutputs"))
+                post {
+                    availableCodecs = common
+                    displays = screens
+                    outputs = audioOutputs
+                    listener.onOptions()
+                }
+                if (capabilities.optBoolean("liveRecording")) webSocket.send("""{"type":"recording"}""")
+                binaryInput = capabilities.optBoolean("binaryWebSocketInput")
+                namesPads = capabilities.optBoolean("gamepadExtended")
+                asksRoute = capabilities.optBoolean("route")
+                post { listener.onStartingVideo() }
+                message.optJSONObject("udp")?.let {
+                    ready(it)
+                    return
+                }
+                val offered = codecs.filter { it in common }
+                if (offered.isEmpty()) return end("The PC and TV have no compatible video codec.", false)
                 webSocket.send(JSONObject().put("type", "udp-start")
-                    .put("codecs", JSONArray(offered)).put("audio", true).toString())
-                post { listener.onStatus("Starting video") }
+                    .put("codecs", JSONArray(offered)).put("audio", true)
+                    .put("maxFps", picture.fps).put("maxBitrateKbps", picture.kbps).toString())
             }
-            "udp-ready" -> {
-                if (receiver != null || ended) return
-                token = java.lang.Long.parseUnsignedLong(message.getString("token"), 16)
-                val address = InetSocketAddress(InetAddress.getByName(message.getString("address")), message.getInt("port"))
-                val codec = message.getString("codec")
-                receiver = Thread({ stream(address, codec) }, "nanoctl-receive").apply { start() }
+            "udp-ready" -> ready(message)
+            "recording" -> post {
+                recording = message.optBoolean("enabled")
+                listener.onOptions()
+            }
+            "audio-outputs" -> post {
+                outputs = options(message.optJSONArray("outputs"))
+                listener.onOptions()
             }
             "route" -> route = when (message.optString("route")) {
                 "local" -> "tailnet, local network"
@@ -115,8 +191,22 @@ class Session(
             "end" -> {
                 val reason = message.optString("reason")
                 // Another device took over. Taking it back would start a fight.
-                end(if (reason == "replaced") "Another device is using this PC" else "The PC ended the session ($reason)", false)
+                end(if (reason == "replaced") "${message.optString("by").ifBlank { "Another device" }} took over. Select the PC to reconnect." else "The PC ended the session ($reason)", false)
             }
+        }
+    }
+
+    private fun ready(message: JSONObject) {
+        if (ended || receiver != null) return
+        val codec = message.getString("codec")
+        if (codec !in codecs) return end("The PC chose an unsupported codec.", false)
+        post { currentCodec = codec }
+        token = java.lang.Long.parseUnsignedLong(message.getString("token"), 16)
+        val address = InetSocketAddress(InetAddress.getByName(message.getString("address")), message.getInt("port"))
+        if (ended) return
+        synchronized(this) {
+            if (ended) return
+            receiver = Thread({ stream(address, codec) }, "nanoctl-receive").apply { start() }
         }
     }
 
@@ -129,15 +219,22 @@ class Session(
                 udp.receiveBufferSize = 4 * 1024 * 1024
                 udp.connect(address)
                 socket = udp
-                decoder = VideoDecoder(codec, surface) {
+                decoder = VideoDecoder(codec, surface, {
+                    shown = true
+                    post { listener.onStreaming() }
+                }) {
                     Log.w(TAG, "decoder: $it")
-                    decoderFault = true
+                    if (shown) decoderFault = true else {
+                        failedDecoder = codec
+                        end("The TV could not decode ${codec.uppercase()}.", true)
+                    }
                 }
                 audio = AudioPlayer()
-                receiveLoop(udp, codec, decoder!!, audio!!)
+                receiveLoop(udp, codec, decoder!!, audio)
             }
         } catch (error: Exception) {
             if (!ended) {
+                if (socket != null && decoder == null) failedDecoder = codec
                 Log.w(TAG, "stream", error)
                 end("The stream stopped: ${error.message}", true)
             }
@@ -148,15 +245,14 @@ class Session(
         }
     }
 
-    private fun receiveLoop(udp: DatagramSocket, codec: String, decoder: VideoDecoder, audio: AudioPlayer) {
-        var shown = false
+    private fun receiveLoop(udp: DatagramSocket, codec: String, decoder: VideoDecoder, audio: AudioPlayer?) {
+        val feedback = ControllerFeedback()
+        val progress = VideoProgress()
+        var receivedFrame = false
         val frames = FrameAssembler(
             onFrame = { parts, isKey ->
+                receivedFrame = true
                 decoder.decode(parts, isKey)
-                if (!shown) {
-                    shown = true
-                    post { listener.onStreaming() }
-                }
             },
             requestRepair = { sequence, missing -> send(Wire.VIDEO_REPAIR, Wire.repair(sequence, missing)) },
             requestKeyframe = { send(Wire.KEYFRAME_REQUEST) },
@@ -183,10 +279,12 @@ class Session(
                         if (!connected) {
                             connected = true
                             Log.i(TAG, "connected: $codec on ${decoder.name}")
+                            quality(picture)
                             // The PC sends no sound until it is asked to.
-                            sendReliable(byteArrayOf(9, 1))
-                            sender.scheduleAtFixedRate(::keepPads, 50, 50, TimeUnit.MILLISECONDS)
-                            if (asksRoute) sender.scheduleAtFixedRate({
+                            audio(soundEnabled)
+                            sender.execute { if (pads.isNotEmpty()) sendFull() }
+                            sender.scheduleWithFixedDelay(::keepPads, 50, 50, TimeUnit.MILLISECONDS)
+                            if (asksRoute) sender.scheduleWithFixedDelay({
                                 webSocket?.send("""{"type":"route"}""")
                             }, 3, 30, TimeUnit.SECONDS)
                         }
@@ -198,24 +296,38 @@ class Session(
                             val sample = (System.nanoTime() - sent) / 1e6
                             rttMs = if (rttMs == 0.0) sample else rttMs * 0.8 + sample * 0.2
                             frames.rttMs = rttMs
+                            send(Wire.RTT_REPORT, Wire.buffer(2).putShort(sample.toInt().coerceIn(0, 65535).toShort()).array())
                         }
+                    }
+                    Wire.VIDEO_FEC -> {
+                        heard = now
+                        bytes += length
+                        frames.parity(data, Wire.HEADER, body, now)
                     }
                     Wire.VIDEO -> {
                         heard = now
                         bytes += length
+                        progress.receipt(data, length)?.let { send(Wire.VIDEO_PROGRESS, it) }
                         frames.receive(data, Wire.HEADER, body, now)
                         // The frame keeps this array until it is decoded.
                         data = ByteArray(PACKET)
                     }
+                    Wire.FEEDBACK, Wire.HAPTICS -> {
+                        feedback.receive(data, length)?.let { effect -> post { listener.onRumble(effect) } }
+                    }
                     Wire.AUDIO -> {
                         heard = now
                         bytes += length
-                        if (body > 8) {
+                        if (soundEnabled && body > 8) {
                             val sequence = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getInt(Wire.HEADER)
-                            audio.receive(sequence, data.copyOfRange(Wire.HEADER + 8, length))
+                            audio?.receive(sequence, data.copyOfRange(Wire.HEADER + 8, length))
                         }
                     }
                 }
+            }
+            if (!shown && now - started > 12_000) {
+                if (receivedFrame) failedDecoder = codec
+                return end("No video from the PC", true)
             }
             if (!connected && now - helloAt >= 50) {
                 helloAt = now
@@ -243,7 +355,7 @@ class Session(
                 val mbps = bytes * 8 / seconds / 1e6
                 bytes = 0
                 statsAt = now
-                val sound = audio.takeStats()
+                val sound = audio?.takeStats() ?: "muted"
                 decoder.takeTimes { times ->
                     val text = "%s · %s · %.0f fps · %.1f Mbps\n%.0f ms network · %.0f ms decode (max %.0f) · %s · lost %d"
                         .format(codec, decoder.size, times.frames / seconds, mbps, rttMs, times.averageMs, times.maxMs, route, lost)
@@ -265,13 +377,15 @@ class Session(
     fun setPads(next: Map<Int, Pad>) {
         if (sender.isShutdown) return
         sender.execute {
-            val plugged = next.keys != pads.keys
+            val plugged = next.keys != pads.keys || next.any { (slot, pad) -> pad.kind != pads[slot]?.kind || pad.rumble != pads[slot]?.rumble }
             pads = next
-            if (!connected) return@execute
+            if (!connected || ended) return@execute
             if (plugged) sendFull() else sendSparse()
             padRetry?.cancel(false)
             // One lost packet must not swallow a button press.
-            padRetry = sender.schedule({ sendSparse() }, 5, TimeUnit.MILLISECONDS)
+            synchronized(this) {
+                if (!ended) padRetry = sender.schedule({ sendSparse() }, 5, TimeUnit.MILLISECONDS)
+            }
         }
     }
 
@@ -281,9 +395,10 @@ class Session(
 
     private fun sendFull() {
         lastFullAt = now()
-        if (namesPads) pads.filter { (slot, pad) -> named[slot] != pad.kind }.forEach { (slot, pad) ->
-            named[slot] = pad.kind
-            sendReliable(Pad.arrival(slot, pad.kind))
+        named.keys.retainAll(pads.keys)
+        if (namesPads) pads.forEach { (slot, pad) ->
+            val identity = pad.kind to pad.rumble
+            if (named.put(slot, identity) != identity) sendReliable(Pad.arrival(slot, pad.kind, identity.second))
         }
         sendReliable(Pad.full(padSequence++, pads))
     }
@@ -303,7 +418,7 @@ class Session(
         if (now() - lastFullAt >= 2_000) sendFull() else sendSparse()
     }
 
-    private fun end(reason: String, retry: Boolean) {
+    @Synchronized private fun end(reason: String, retry: Boolean) {
         if (ended) return
         ended = true
         Log.i(TAG, "ended: $reason")
@@ -316,21 +431,21 @@ class Session(
         main.post { if (!released) block() }
     }
 
-    /** Main thread. The surface is free when this returns. */
-    fun stop() {
+    /** Detach callbacks immediately. The next session waits off the UI thread for the receiver. */
+    @Synchronized fun stop(): Thread? {
+        main.removeCallbacks(startupTimeout)
         released = true
         ended = true
         webSocket?.send("""{"type":"end"}""")
         webSocket?.close(1000, null)
-        receiver?.join(4_000)
-        sender.shutdownNow()
+        socket?.close()
+        sender.shutdown()
+        return receiver
     }
 
     companion object {
         private const val TAG = "nanoctl"
-        const val PORT = 7337
         private const val PACKET = 1_500
-        private const val MAX_KBPS = 30_000
         private val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS).pingInterval(10, TimeUnit.SECONDS).build()
 

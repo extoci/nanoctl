@@ -12,11 +12,11 @@ import android.view.Choreographer
 import android.view.Surface
 
 /** Hardware decoding straight to the screen. */
-class VideoDecoder(codec: String, surface: Surface, private val onError: (String) -> Unit) {
+class VideoDecoder(codec: String, surface: Surface, private val onPicture: () -> Unit, private val onError: (String) -> Unit) {
     private class Pending(val parts: List<Slice>, val isKey: Boolean, val arrivedNs: Long)
 
-    private val thread = HandlerThread("nanoctl-decoder", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
-    private val handler = Handler(thread.looper)
+    private val thread = HandlerThread("nanoctl-decoder", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+    private val handler: Handler
     private val waiting = ArrayDeque<Pending>()
     private val inputs = ArrayDeque<Int>()
     private val started = HashMap<Long, Long>()
@@ -49,7 +49,6 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
         val mime = mime(codec)
         val info = decoderFor(mime) ?: error("This device cannot decode $codec")
         name = info.name
-        decoder = MediaCodec.createByCodecName(name)
         val capabilities = info.getCapabilitiesForType(mime)
         val format = MediaFormat.createVideoFormat(mime, 1920, 1080)
         // The PC changes the picture size to fit the connection.
@@ -65,38 +64,41 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
         }
         // Amlogic chips hold back frames unless told otherwise.
         if (name.contains("amlogic", true)) format.setInteger("vendor.low-latency.enable", 1)
-        decoder.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                if (stopped) return
-                inputs.add(index)
-                feed()
-            }
-
-            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                if (stopped) return
-                val now = System.nanoTime()
-                started.remove(info.presentationTimeUs)?.let {
-                    decodeNs += now - it
-                    maxNs = maxOf(maxNs, now - it)
-                }
-                started.keys.removeAll { it < info.presentationTimeUs }
-                frames++
-                pacer.offer(index, now, info.presentationTimeUs)
-            }
-
-            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                fun edge(low: String, high: String, whole: String) =
-                    if (format.containsKey(high)) format.getInteger(high) - format.getInteger(low) + 1
-                    else format.getInteger(whole)
-                size = "${edge("crop-left", "crop-right", MediaFormat.KEY_WIDTH)}×" +
-                    "${edge("crop-top", "crop-bottom", MediaFormat.KEY_HEIGHT)}"
-            }
-
-            override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
-                if (!stopped) onError(error.diagnosticInfo)
-            }
-        }, handler)
+        decoder = MediaCodec.createByCodecName(name)
         try {
+            thread.start()
+            handler = Handler(thread.looper)
+            decoder.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    if (stopped) return
+                    inputs.add(index)
+                    feed()
+                }
+
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    if (stopped) return
+                    val now = System.nanoTime()
+                    started.remove(info.presentationTimeUs)?.let {
+                        decodeNs += now - it
+                        maxNs = maxOf(maxNs, now - it)
+                    }
+                    started.keys.removeAll { it < info.presentationTimeUs }
+                    frames++
+                    pacer.offer(index, now, info.presentationTimeUs)
+                }
+
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    fun edge(low: String, high: String, whole: String) =
+                        if (format.containsKey(high)) format.getInteger(high) - format.getInteger(low) + 1
+                        else format.getInteger(whole)
+                    size = "${edge("crop-left", "crop-right", MediaFormat.KEY_WIDTH)}×" +
+                        "${edge("crop-top", "crop-bottom", MediaFormat.KEY_HEIGHT)}"
+                }
+
+                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                    if (!stopped) onError(error.diagnosticInfo)
+                }
+            }, handler)
             decoder.configure(format, surface, null, 0)
             // These callbacks can arrive in batches. Compare picture timestamps, not callback times.
             decoder.setOnFrameRenderedListener({ _, ptsUs, _ ->
@@ -104,20 +106,34 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
                     if (ptsUs < lastRenderedUs) reversed++
                     lastRenderedUs = ptsUs
                     rendered++
+                    reveal()
                 }
             }, handler)
             decoder.start()
             handler.post { Choreographer.getInstance().postFrameCallback(onVsync) }
         } catch (error: Exception) {
-            decoder.release()
-            thread.quitSafely()
+            try { decoder.release() } finally { thread.quitSafely() }
             throw error
         }
+    }
+
+    private var revealed = false
+    private var awaitingRender = false
+
+    private fun reveal() {
+        if (revealed || stopped) return
+        revealed = true
+        onPicture()
     }
 
     private fun releaseFrame(index: Int, target: Long?) {
         if (target != null) {
             decoder.releaseOutputBuffer(index, target)
+            if (!awaitingRender) {
+                awaitingRender = true
+                // Some Android TV decoders batch or omit rendered callbacks.
+                handler.postDelayed(::reveal, 250)
+            }
         } else {
             skipped++
             decoder.releaseOutputBuffer(index, false)
@@ -175,8 +191,7 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
             stopped = true
             Choreographer.getInstance().removeFrameCallback(onVsync)
             runCatching { decoder.stop() }
-            decoder.release()
-            thread.quitSafely()
+            try { decoder.release() } finally { thread.quitSafely() }
         }
         thread.join(2_000)
     }
@@ -194,6 +209,6 @@ class VideoDecoder(codec: String, surface: Surface, private val onError: (String
                     info.supportedTypes.any { it.equals(mime, true) }
             }
 
-        fun supported(): List<String> = listOf("hevc", "av1", "h264").filter { decoderFor(mime(it)) != null }
+        fun supported(): List<String> = listOf("av1", "hevc", "h264").filter { decoderFor(mime(it)) != null }
     }
 }
