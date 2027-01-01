@@ -35,6 +35,17 @@ class ViewerTest {
         }
     }
 
+    @Test fun aNewerReleaseIsOnlyOfferedWhenThisTvCanUseIt() {
+        fun release(tag: String, preview: Boolean, file: String = "nanoctl-android-tv-early-prealpha.apk") =
+            """{"tag_name":"$tag","draft":false,"prerelease":$preview,"assets":[{"name":"$file"}]}"""
+        val list = listOf(release("v3.1.0-alpha.9", true), release("v3.1.0-alpha.12", true),
+            release("v3.0.1", false), release("v3.2.0", false, "nanoctl-ios.ipa")).joinToString(",", "[", "]")
+        assertEquals("3.1.0-alpha.12", Releases.newest(list, "3.1.0-alpha.11"))
+        assertEquals("3.0.1", Releases.newest(list, "3.0.0"))
+        assertNull(Releases.newest(list, "3.1.0-alpha.12"))
+        assertNull(Releases.newest(list, "3.1.0"))
+    }
+
     @Test fun lateRumbleCannotRestartAStoppedPad() {
         val feedback = ControllerFeedback()
         fun receive(seq: Int, strength: Int): Rumble? {

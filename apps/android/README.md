@@ -36,18 +36,37 @@ The viewer uses hardware decoding, packet repair and forward error correction.
 It does not yet support HDR, mouse or keyboard control, controller motion,
 touchpad gestures or the direct-connection Lab.
 
-## Build and install
+## Install
 
-Use JDK 17, Android SDK platform 35 and Build Tools 35.0.0.
+This is an early preview. Expect rough edges.
+
+1. Download `nanoctl-android-tv-early-prealpha.apk` from the
+   [newest release](https://github.com/extoci/nanoctl/releases).
+2. Turn on **Developer options > Network debugging** on the TV.
+3. Install it from a computer:
+
+```sh
+adb connect <tv-address>:5555
+adb install -r nanoctl-android-tv-early-prealpha.apk
+```
+
+The TV doesn't update the app by itself. The home screen says when a newer
+version is out. Install that one the same way to keep your saved computers.
+
+## Build
+
+Use JDK 17 or later, Android SDK platform 35 and Build Tools 35.0.0.
 
 ```sh
 cd apps/android
 ./gradlew testReleaseUnitTest lintRelease assembleRelease
-adb connect <tv-box-address>:5555
 adb install -r app/build/outputs/apk/release/app-release.apk
 adb shell am start -n ai.nanoctl.tv/.MainActivity --es host <pc>.<tailnet>.ts.net
 ```
 
 The last command skips typing with a remote. Add `--es codec av1`,
 `--es codec hevc` or `--es codec h264` to force a codec for this session.
-Preview builds use the local debug key. Use the same key for in-place updates.
+
+Android only updates an app in place when the key is the same. Local builds use
+your debug key. Releases use the one in the `ANDROID_SIGNING_KEYSTORE` secret.
+Set `NANOCTL_ANDROID_KEYSTORE` to the path of another debug keystore to use that.

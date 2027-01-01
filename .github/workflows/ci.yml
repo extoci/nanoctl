@@ -430,6 +430,37 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  release-android-candidate:
+    needs: [checks, release-needed]
+    if: needs.release-needed.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The runner image includes JDK 17 and the Android SDK.
+      - name: Build the Android TV app
+        env:
+          ANDROID_SIGNING_KEYSTORE: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_SIGNING_KEYSTORE" ]; then
+            export NANOCTL_ANDROID_KEYSTORE="$RUNNER_TEMP/android.keystore"
+            base64 -d <<<"$ANDROID_SIGNING_KEYSTORE" >"$NANOCTL_ANDROID_KEYSTORE"
+          else
+            echo "::warning::No ANDROID_SIGNING_KEYSTORE secret. This APK cannot update an installed one."
+          fi
+          JAVA_HOME="$JAVA_HOME_17_X64" ./gradlew --console=plain assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk nanoctl-android-tv-early-prealpha.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanoctl-release-android
+          path: apps/android/nanoctl-android-tv-early-prealpha.apk
+          if-no-files-found: error
+          retention-days: 30
+
   app-windows:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}

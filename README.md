@@ -35,7 +35,8 @@ the file for your device under **Assets**.
 | macOS 14+ (Apple Silicon) | `nanoctl-macos-arm64.dmg` | Open the disk image and drag nanoctl to Applications.                                        |
 | iPhone (iOS 17+)          | `nanoctl-ios.ipa`         | [Sign and sideload the app, or build it with Xcode](apps/ios/README.md#install-and-connect). |
 
-An [Android TV preview](apps/android/README.md) is available for Android 10 and later.
+The release also has an early preview for Android TV, `nanoctl-android-tv-early-prealpha.apk`.
+It needs Android 10 or later. See [how to install it](apps/android/README.md#install).
 
 <details>
 <summary>Opening nanoctl on a Mac for the first time</summary>

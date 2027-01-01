@@ -76,6 +76,7 @@ jobs:
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
             nanoctl-ios.ipa
+            nanoctl-android-tv-early-prealpha.apk
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {
@@ -93,6 +94,7 @@ jobs:
           unzip -Z1 dist/nanoctl-macos-arm64.zip | grep -Fx 'nanoctl.app/Contents/_CodeSignature/CodeResources'
           unzip -p dist/nanoctl-macos-arm64.zip 'nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
           unzip -l dist/nanoctl-ios.ipa | grep -F 'Payload/Nanoctl.app/Info.plist' >/dev/null
+          unzip -l dist/nanoctl-android-tv-early-prealpha.apk | grep -F 'classes.dex' >/dev/null
 
   publish:
     needs: candidate
@@ -127,6 +129,7 @@ jobs:
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
             nanoctl-ios.ipa
+            nanoctl-android-tv-early-prealpha.apk
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {

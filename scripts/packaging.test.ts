@@ -825,6 +825,7 @@ describe("release packaging", () => {
         "nanoctl-macos-arm64.dmg",
         "nanoctl-windows-x64.exe",
         "nanoctl-ios.ipa",
+        "nanoctl-android-tv-early-prealpha.apk",
       ];
       const archive = await fixture.run(
         `python3 - <<'PY'
@@ -839,6 +840,8 @@ with zipfile.ZipFile("dist/nanoctl-macos-arm64.zip", "w") as archive:
         archive.writestr(f"nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
 with zipfile.ZipFile("dist/nanoctl-ios.ipa", "w") as ipa:
     ipa.writestr("Payload/Nanoctl.app/Info.plist", "<string>1.0.0</string>")
+with zipfile.ZipFile("dist/nanoctl-android-tv-early-prealpha.apk", "w") as apk:
+    apk.writestr("classes.dex", "code")
 PY`,
         { SIGNATURE_ENTRY: signed ? "1" : "0" },
       );
@@ -849,8 +852,8 @@ PY`,
         const checksum = new Bun.CryptoHasher("sha256")
           .update(await Bun.file(path).arrayBuffer())
           .digest("hex");
-        // Nothing on a phone reads one.
-        if (asset.endsWith(".ipa")) continue;
+        // Nothing on a phone or TV reads one.
+        if (/\.(ipa|apk)$/.test(asset)) continue;
         await writeFile(`${path}.sha256`, `${checksum}  ${asset}\n`);
       }
       const result = await fixture.run(
@@ -878,6 +881,7 @@ PY`,
         "nanoctl-windows-x64.exe",
         "nanoctl-windows-x64.exe.sha256",
         "nanoctl-ios.ipa",
+        "nanoctl-android-tv-early-prealpha.apk",
       ]) {
         await writeFile(join(dist, asset), "asset");
       }
