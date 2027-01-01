@@ -1739,6 +1739,18 @@ async fn session(
                     }
                     continue;
                 }
+                #[cfg(all(feature = "udp", feature = "media"))]
+                if message["type"] == "frame-shift" {
+                    if let Some(udp) = &udp_session
+                        && let Some(micros) = message["micros"].as_i64()
+                    {
+                        // Only the newest request matters. The pacer bounds it.
+                        udp.video_stream()
+                            .frame_shift_us
+                            .store(micros, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 // The viewer cannot see how Tailscale reaches this host.
                 #[cfg(feature = "udp")]
                 if message["type"] == "route" {

@@ -47,6 +47,9 @@ pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DUALSENSE: &str = "dualsense";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const DISPLAY_SYNC: &str = "display-sync";
+
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
@@ -70,6 +73,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DISPLAY_SYNC,
+        title: "Time frames to the viewer’s screen",
+        description: "Send each frame so it arrives shortly before the viewer’s screen refreshes. This can reduce stutter and delay. Needs the Mac app on this version or later.",
+        tradeoff: "Uneven networks leave less to gain. The timing adjusts for a few seconds after a stream starts.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

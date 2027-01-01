@@ -4,7 +4,7 @@
 mod segmentation;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -3097,6 +3097,7 @@ impl UdpHostSession {
             udp_sink: udp_sink.clone(),
             needs_keyframe: AtomicBool::new(true),
             roam_keyframe_requests: AtomicU64::new(0),
+            frame_shift_us: AtomicI64::new(0),
             recovery_wake: crate::media::RecoveryWake::default(),
         });
         #[cfg(feature = "media")]
@@ -7024,6 +7025,8 @@ pub(crate) struct VideoStream {
     /// Authenticated endpoint roams require one decoder-recovery IDR even if
     /// ordinary keyframe requests are still inside their congestion cooldown.
     pub roam_keyframe_requests: AtomicU64,
+    /// How much later, in microseconds, the viewer wants frames. Taken by the encoder loop.
+    pub frame_shift_us: AtomicI64,
     pub recovery_wake: crate::media::RecoveryWake,
 }
 
