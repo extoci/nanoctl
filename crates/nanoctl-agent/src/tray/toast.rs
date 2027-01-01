@@ -12,6 +12,9 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+/// When the card is fully open.
+const OPEN: f32 = 0.91;
+
 pub(super) struct Toast {
     card: Card,
     os: String,
@@ -19,6 +22,8 @@ pub(super) struct Toast {
     deadline: f32,
     leaving: Option<f32>,
     ended: bool,
+    /// Changes the card that is already up instead of rising as a new one.
+    swaps: bool,
     hover: bool,
     pressed: bool,
     tint: f32,
@@ -30,6 +35,15 @@ pub(super) struct Toast {
 }
 
 impl Toast {
+    pub fn ended(v: &Viewer, shown: Option<&Self>) -> Self {
+        let mut toast = Self::new(v, true);
+        toast.swaps = shown.is_some_and(|t| t.leaving.is_none() && (t.reduced || t.last >= OPEN));
+        if toast.swaps {
+            toast.deadline = 2.2;
+        }
+        toast
+    }
+
     pub fn new(v: &Viewer, ended: bool) -> Self {
         let mut motion = 1i32;
         unsafe {
@@ -39,9 +53,10 @@ impl Toast {
             card: Card::new(&v.name, v.control, ended),
             os: v.os.clone(),
             start: Instant::now(),
-            deadline: if ended { 2.2 } else { 4.57 },
+            deadline: if ended { 3.1 } else { 4.57 },
             leaving: None,
             ended,
+            swaps: false,
             hover: false,
             pressed: false,
             tint: 0.,
@@ -51,6 +66,10 @@ impl Toast {
             old_width: Card::new(&v.name, v.control, false).width,
             reduced: motion == 0,
         }
+    }
+
+    pub fn swaps(&self) -> bool {
+        self.swaps
     }
 
     pub fn moving(&self) -> bool {
@@ -90,10 +109,10 @@ impl Toast {
         if out.is_some_and(|s| self.reduced || s >= 0.52) {
             return false;
         }
-        if !self.ended && !self.reduced && t < 0.2 {
+        if !self.swaps && !self.reduced && t < 0.2 {
             return true;
         }
-        let enter = if self.reduced || self.ended { 1. } else { t };
+        let enter = if self.reduced || self.swaps { 1. } else { t };
         let css = |v| ease(v, [0.25, 0.1, 0.25, 1.]);
         let icon = |v| ease(v, [0.3, 1.5, 0.5, 1.]);
         let (open, opacity, logo, glow, text, shift, offset) = if let Some(s) = out {
@@ -118,7 +137,7 @@ impl Toast {
             )
         };
         let mut width = 60. + (self.card.width - 60.) * open;
-        if self.ended && !self.reduced && t < 0.34 {
+        if self.swaps && !self.reduced && t < 0.34 {
             width = self.old_width
                 + (self.card.width - self.old_width) * ease(t / 0.34, [0.3, 1.12, 0.35, 1.]);
         }
@@ -162,7 +181,7 @@ impl Toast {
             } else if self.hover == was_hovered {
                 self.tint += (target - self.tint).clamp(-dt / 0.15, dt / 0.15);
             }
-            self.still = enter >= 0.91 && (!self.ended || t >= 0.34);
+            self.still = enter >= OPEN && (!self.swaps || t >= 0.34);
             let frame = Frame {
                 width,
                 opacity,

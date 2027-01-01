@@ -303,7 +303,10 @@ unsafe fn run(ready: mpsc::SyncSender<isize>) {
                                 current = Some(v);
                             }
                             Event::Ended(id) if id == latest => {
-                                toast = current.as_ref().map(|v| Toast::new(v, true));
+                                toast = current.as_ref().map(|v| Toast::ended(v, toast.as_ref()));
+                                if !toast.as_ref().is_some_and(Toast::swaps) {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                }
                                 current = None;
                             }
                             _ => continue,
