@@ -72,6 +72,7 @@ static TEST_ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAlloc
 
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod adaptive;
+mod address_events;
 #[cfg(feature = "media")]
 mod audio;
 #[cfg(feature = "media")]

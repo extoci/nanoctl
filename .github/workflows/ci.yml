@@ -234,6 +234,9 @@ jobs:
       - name: Test (udp)
         if: matrix.part == 'all' || matrix.part == 'udp-native'
         run: cargo test --features udp --manifest-path crates/nanoctl-agent/Cargo.toml
+      - name: Verify Tailscale address events
+        if: matrix.part == 'all' || matrix.part == 'udp-native'
+        run: cargo test --features udp --manifest-path crates/nanoctl-agent/Cargo.toml reports_a_tailscale_address -- --ignored --nocapture
       - name: Test (media)
         if: matrix.part == 'all' || matrix.part == 'media'
         run: cargo test --features media --manifest-path crates/nanoctl-agent/Cargo.toml
