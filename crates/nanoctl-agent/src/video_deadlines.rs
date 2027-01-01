@@ -56,3 +56,28 @@ impl Deadlines {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_wake_and_worker_exit_leave_the_runtime_deadline_in_charge() {
+        let (requests, queue) = mpsc::sync_channel(1);
+        let (wake, completed) = watch::channel(Instant::now());
+        let timer = Deadlines { requests, completed };
+        let deadline = Instant::now() + Duration::from_millis(2);
+        let stale = async {
+            tokio::task::yield_now().await;
+            wake.send(deadline - Duration::from_micros(1)).unwrap();
+            drop(wake);
+        };
+        let (precise, ()) = tokio::join!(timer.sleep(deadline), stale);
+        assert!(!precise);
+        assert!(Instant::now() >= deadline);
+        drop(queue);
+        let next = Instant::now() + Duration::from_millis(1);
+        assert!(!timer.sleep(next).await);
+        assert!(Instant::now() >= next);
+    }
+}
