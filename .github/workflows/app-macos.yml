@@ -40,7 +40,7 @@ jobs:
         run: |
           set -o pipefail
           cd apps/nanoctl
-          cargo test --locked -- --nocapture session::tests videotoolbox_preserves_frame_timing \
+          cargo test --locked -- --nocapture session::tests direct::tests videotoolbox_preserves_frame_timing \
             svt_av1_encoder_output_decodes redraws_and_late_completions \
             2>&1 | tee session-tests.log
           grep -q 'gf256_simd_backend_execution: tested=neon4' session-tests.log

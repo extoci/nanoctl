@@ -16,13 +16,13 @@ and the other end only accepts ports it has contacted.
 
 ## Decision
 
-The host and the iPhone app look for their own path when Tailscale uses a relay.
-They keep the session on Tailscale until that path works and is faster.
+The host and its viewers (iPhone, Mac and Windows) look for their own path when
+Tailscale uses a relay. They keep the session on Tailscale until that path works and is faster.
 
 - The authenticated WebSocket carries addresses and one-time keys.
 - Each device asks a public STUN server for its address. Cloudflare is first.
   Google is asked when Cloudflare does not answer, or on a second attempt.
-- The host sends to the phone's reported ports, then nearby ones, closest first.
+- The host sends to the viewer's reported ports, then nearby ones, closest first.
   It sends at most 600 ports per address, twice, at one packet per millisecond.
   It does not search when its own network changes ports.
 - The tunnel encrypts with AES-256-GCM and rejects repeated packets.
@@ -37,4 +37,5 @@ They keep the session on Tailscale until that path works and is faster.
 - Tailscale ACLs for `udp:*` do not apply to this path. Access still requires
   an authorized WebSocket session, and ends with it.
 - Networks that pick random ports still use the relay. IPv6 is not tried yet.
-- The Mac and Windows app does not use this path.
+- The Mac and Windows app compiles the host's packet code (`direct_wire.rs`). The
+  iPhone app has its own copy, checked against the same bytes.

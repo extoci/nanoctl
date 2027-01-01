@@ -178,6 +178,8 @@ mod config;
 mod diagnostics;
 #[cfg(feature = "udp")]
 mod direct;
+#[cfg(feature = "udp")]
+mod direct_wire;
 #[cfg(any(feature = "media", test))]
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod display;

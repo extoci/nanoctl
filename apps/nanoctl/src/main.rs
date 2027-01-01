@@ -1,6 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod art;
+#[cfg(any(target_os = "macos", windows, test))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+mod direct;
+#[cfg(any(target_os = "macos", windows, test))]
+#[path = "../../../crates/nanoctl-agent/src/direct_wire.rs"]
+mod direct_wire;
 mod finish;
 mod flow;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]

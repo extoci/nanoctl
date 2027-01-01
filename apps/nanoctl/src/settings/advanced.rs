@@ -241,7 +241,7 @@ pub(super) fn body(wide: f32, s: &State) -> El {
         |s, _| edit(s, |v| v.host.system_audio = !v.host.system_audio),
     ));
     access.push(toggle("direct", wide, "Allow direct connections",
-        "Let iPhones try a faster encrypted path when Tailscale uses a relay. This contacts a public STUN server. Tailscale access rules do not filter this path.", h.direct_connection,
+        "Let other devices try a faster encrypted path when Tailscale uses a relay. This contacts a public STUN server. Tailscale access rules do not filter this path.", h.direct_connection,
         |s, _| edit(s, |v| v.host.direct_connection = !v.host.direct_connection)));
     page = page.child(group(wide, "When others connect to this computer", access));
     let fps = if h.max_fps == 0 {

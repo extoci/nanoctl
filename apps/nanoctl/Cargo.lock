@@ -929,6 +929,7 @@ dependencies = [
  "objc2-foundation",
  "openh264",
  "opus",
+ "ring",
  "rune",
  "rustls",
  "rustls-native-certs",
