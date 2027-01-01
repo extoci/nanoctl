@@ -6,7 +6,6 @@ export const cargoTargetPaths = ["apps/nanoctl/target", "crates/nanoctl-agent/ta
 
 const generatedPaths = [
   ...cargoTargetPaths,
-  "packages/protocol/dist",
   "target",
   "coverage",
   "playwright-report",

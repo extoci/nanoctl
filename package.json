@@ -4,10 +4,6 @@
   "private": true,
   "description": "Native remote desktop over Tailscale UDP.",
   "license": "MIT",
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
   "type": "module",
   "scripts": {
     "build": "bun run build:agent",
@@ -17,8 +13,8 @@
     "fmt:check": "oxfmt --check .",
     "lint": "oxlint --deny-warnings .",
     "audit": "bun audit --audit-level high",
-    "typecheck": "node node_modules/@typescript/native/bin/tsc --build",
-    "test": "bun test --parallel packages scripts",
+    "typecheck": "tsc",
+    "test": "bun test --parallel scripts",
     "test:agent": "bun run scripts/cargo.ts test --features udp",
     "clean": "bun run scripts/clean.ts",
     "warm": "bun run scripts/warm.ts",
@@ -28,10 +24,9 @@
   "devDependencies": {
     "@types/bun": "1.3.14",
     "@types/node": "24.13.3",
-    "@typescript/native": "npm:typescript@7.0.2",
     "oxfmt": "0.60.0",
     "oxlint": "1.75.0",
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   },
   "overrides": {
     "tinypool": "2.2.0"

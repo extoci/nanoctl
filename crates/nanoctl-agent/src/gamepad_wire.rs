@@ -620,8 +620,7 @@ mod tests {
 
     use super::*;
 
-    const VECTORS: &str =
-        include_str!("../../../packages/protocol/test/gamepad-extended-vectors.json");
+    const VECTORS: &str = include_str!("../../../fixtures/gamepad-extended-vectors.json");
 
     #[derive(Deserialize)]
     struct VectorFile {

@@ -2,8 +2,7 @@
 
 The host exposes its native-client API over tailnet HTTPS on port 7337.
 Every request and WebSocket upgrade is authorized through Tailscale whois.
-Types and validators live in `packages/protocol`. SDP and ICE signaling are not
-accepted. There is no RTP fallback.
+The host rejects SDP and ICE signaling. There is no RTP fallback.
 
 ## Web viewer
 

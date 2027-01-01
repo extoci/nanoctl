@@ -47,7 +47,7 @@ describe.skipIf(process.platform === "win32")("CI change detection", () => {
     [["apps/ios/Nanoctl/App.swift", "docs/PROTOCOL.md"], "agent=false\napp=false"],
     [["apps/nanoctl/src/main.rs"], "agent=false\napp=true"],
     [["crates/nanoctl-agent/src/main.rs", "apps/ios/project.yml"], "agent=true\napp=false"],
-    [["apps/ios/project.yml", "packages/protocol/src/index.ts"], both],
+    [["apps/ios/project.yml", "fixtures/gamepad-extended-vectors.json"], both],
     [[".github/workflows/ci.yml"], both],
     [["brand-new/file.txt"], both],
   ])("%j -> %j", (files, expected) => {

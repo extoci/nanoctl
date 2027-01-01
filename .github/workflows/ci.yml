@@ -61,7 +61,6 @@ jobs:
       - name: Check version consistency
         run: |
           v=$(jq -r .version package.json)
-          [ "$(jq -r .version packages/protocol/package.json)" = "$v" ]
           grep -qF "version = \"$v\"" crates/nanoctl-agent/Cargo.toml
           grep -qF "version = \"$v\"" crates/nanoctl-agent/Cargo.lock
           grep -qF "version = \"$v\"" apps/nanoctl/Cargo.toml

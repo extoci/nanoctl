@@ -3,10 +3,22 @@ name: iOS prototype
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["apps/ios/**", ".github/workflows/ios.yml", ".github/scripts/content-pass.sh"]
+    paths:
+      [
+        "apps/ios/**",
+        "fixtures/gamepad-extended-vectors.json",
+        ".github/workflows/ios.yml",
+        ".github/scripts/content-pass.sh",
+      ]
   push:
     branches: [master]
-    paths: ["apps/ios/**", ".github/workflows/ios.yml", ".github/scripts/content-pass.sh"]
+    paths:
+      [
+        "apps/ios/**",
+        "fixtures/gamepad-extended-vectors.json",
+        ".github/workflows/ios.yml",
+        ".github/scripts/content-pass.sh",
+      ]
 
 permissions:
   contents: read
@@ -37,7 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           .github/scripts/content-pass.sh ios-simulator
-          apps/ios .github/workflows/ios.yml .github/scripts/content-pass.sh
+          apps/ios fixtures/gamepad-extended-vectors.json .github/workflows/ios.yml .github/scripts/content-pass.sh
 
   simulator:
     needs: changes

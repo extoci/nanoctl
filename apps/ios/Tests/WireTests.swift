@@ -396,7 +396,7 @@ final class WireTests: XCTestCase {
         }
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<4 { root.deleteLastPathComponent() }
-        let vectorsData = try Data(contentsOf: root.appendingPathComponent("packages/protocol/test/gamepad-extended-vectors.json"))
+        let vectorsData = try Data(contentsOf: root.appendingPathComponent("fixtures/gamepad-extended-vectors.json"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: vectorsData) as? [String: Any])
         let inputs = try XCTUnwrap(json["inputs"] as? [String: [String: Any]])
         XCTAssertEqual(inputs["arrival"]?["hex"] as? String, "0f0103027d00")
@@ -453,7 +453,7 @@ final class WireTests: XCTestCase {
         }
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<4 { root.deleteLastPathComponent() }
-        let vectorsData = try Data(contentsOf: root.appendingPathComponent("packages/protocol/test/gamepad-extended-vectors.json"))
+        let vectorsData = try Data(contentsOf: root.appendingPathComponent("fixtures/gamepad-extended-vectors.json"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: vectorsData) as? [String: Any])
         let feedback = try XCTUnwrap(json["feedback"] as? [String: [String: Any]])
         XCTAssertEqual(feedback["rumble"]?["hex"] as? String, "130102061027204efa00")
