@@ -2,9 +2,6 @@
 #[cfg(all(windows, feature = "media"))]
 #[path = "udp_segmentation.rs"]
 mod segmentation;
-#[cfg(all(windows, feature = "media"))]
-#[path = "video_deadlines.rs"]
-mod video_deadlines;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -2135,8 +2132,6 @@ pub struct UdpVideoSink {
     token: u64,
     #[cfg(all(windows, feature = "media"))]
     segment_video: AtomicBool,
-    #[cfg(all(windows, feature = "media"))]
-    deadlines: Option<video_deadlines::Deadlines>,
     connected: AtomicBool,
     peer_caps: AtomicU8,
     initial_keyframe_burst_pending: AtomicBool,
@@ -2168,12 +2163,6 @@ impl UdpVideoSink {
         Self {
             #[cfg(all(windows, feature = "media"))]
             segment_video: AtomicBool::new(segmentation::supported(&socket)),
-            #[cfg(all(windows, feature = "media"))]
-            deadlines: if crate::labs::active().contains(crate::labs::VIDEO_DEADLINES) {
-                video_deadlines::Deadlines::start()
-            } else {
-                None
-            },
             socket,
             peer_addr,
             token,
@@ -2307,17 +2296,6 @@ impl UdpVideoSink {
         floor: Duration,
         remaining: Option<usize>,
     ) {
-        #[cfg(all(windows, feature = "media"))]
-        let deadlines = self
-            .deadlines
-            .as_ref()
-            .filter(|_| remaining.is_some() && !is_repair);
-        #[cfg(all(windows, feature = "media"))]
-        let floor = if deadlines.is_some() {
-            floor.min(Duration::from_micros(500))
-        } else {
-            floor
-        };
         loop {
             let (started, delay, rate_bps, can_confirm) = {
                 let mut pacing = self.pacing.lock().unwrap();
@@ -2332,33 +2310,21 @@ impl UdpVideoSink {
             if delay.is_zero() {
                 return;
             }
-            let precise = if can_confirm {
-                // A lost ACK leaves the ordinary timer in charge.
+            if can_confirm {
+                // Never wait for a receipt. A lost ACK just leaves the ordinary
+                // pacing timer in charge. Recheck the shared budget on either wake.
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {},
                     _ = self.progress.notified() => {},
                 }
-                false
             } else {
-                #[cfg(all(windows, feature = "media"))]
-                if let Some(timer) = deadlines {
-                    timer.sleep(started + delay).await
-                } else {
-                    tokio::time::sleep(delay).await;
-                    false
-                }
-                #[cfg(not(all(windows, feature = "media")))]
-                {
-                    tokio::time::sleep(delay).await;
-                    false
-                }
-            };
+                tokio::time::sleep(delay).await;
+            }
             if crate::flight_recorder::enabled() {
                 crate::flight_recorder::record_udp_pacing(crate::flight_recorder::UdpPacingMeta {
                     bytes: bytes as u32,
                     delay_us: delay.as_micros().min(u64::MAX as u128) as u64,
-                    actual_us: started.elapsed().as_micros() as u64,
-                    precise,
+                    actual_us: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
                     rate_bps,
                     is_repair,
                 });
