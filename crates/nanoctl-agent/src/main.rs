@@ -323,6 +323,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Benchmark {
+    /// Compare standard and experimental NVENC AV1 on identical gaming and scrolling frames.
+    #[cfg(all(windows, feature = "media"))]
+    Av1 {
+        #[arg(long, default_value_t = 12000, value_parser = clap::value_parser!(u32).range(1000..=200000))]
+        bitrate_kbps: u32,
+        /// Also score decoded picture similarity with this FFmpeg executable.
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+    },
     /// Measure input to visible marker latency on Windows with an iPhone viewer.
     Gaming {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(5..=120))]
@@ -764,6 +773,17 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or(AgentConfig::default_path()?);
 
     match cli.command {
+        #[cfg(all(windows, feature = "media"))]
+        Command::Bench {
+            command:
+                Benchmark::Av1 {
+                    bitrate_kbps,
+                    ffmpeg,
+                },
+        } => {
+            let quality = AgentConfig::load_or_default(&config_path)?.quality;
+            windows_nvenc::compare(quality.latency_mode, bitrate_kbps, ffmpeg.as_deref())?;
+        }
         Command::Bench {
             command:
                 Benchmark::Gaming {

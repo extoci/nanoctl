@@ -24,6 +24,9 @@ struct Element {
 }
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const NVENC_AV1: &str = "nvenc-av1";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const GENERATED_FRAMES: &str = "generated-frames";
 
 #[cfg(all(windows, feature = "media"))]
@@ -61,6 +64,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: NVENC_AV1,
+        title: "Clearer motion with NVIDIA AV1",
+        description: "Spend more of each frame’s bitrate where compression is visible. Select AV1 on the viewer and use an NVIDIA GPU with AV1 encoding.",
+        tradeoff: "Uses more GPU time and memory. Run nanoctl bench av1 to compare both modes on this PC.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

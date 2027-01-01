@@ -41,6 +41,7 @@ unsafe extern "C" {
         bitrate: u32,
         fps: u32,
         quality: u32,
+        av1_lab: u32,
         error: *mut c_char,
         len: usize,
     ) -> *mut c_void;
@@ -129,6 +130,7 @@ impl Drop for NvencSession {
 
 pub struct WindowsNvencEncoder {
     codec: VideoCodec,
+    av1_lab: bool,
     h264_high: bool,
     session: Option<NvencSession>,
     gpu_retry: GpuRetry,
@@ -147,13 +149,36 @@ impl WindowsNvencEncoder {
         bitrate_kbps: u32,
         max_fps: u16,
         latency_mode: LatencyMode,
+        dimensions: (u32, u32),
+    ) -> Result<Self> {
+        let lab =
+            codec == VideoCodec::Av1 && crate::labs::active().contains(crate::labs::NVENC_AV1);
+        Self::open(
+            codec,
+            h264_high,
+            bitrate_kbps,
+            max_fps,
+            latency_mode,
+            dimensions,
+            lab,
+        )
+    }
+
+    fn open(
+        codec: VideoCodec,
+        h264_high: bool,
+        bitrate_kbps: u32,
+        max_fps: u16,
+        latency_mode: LatencyMode,
         (probe_width, probe_height): (u32, u32),
+        av1_lab: bool,
     ) -> Result<Self> {
         if unsafe { nanoctl_win_nvenc_probe() } == 0 {
             bail!("nvEncodeAPI64.dll (>= 12.1) is not available on this host");
         }
         let mut encoder = Self {
             codec,
+            av1_lab,
             h264_high,
             session: None,
             gpu_retry: GpuRetry::default(),
@@ -189,22 +214,36 @@ impl WindowsNvencEncoder {
             D3D11_BIND_RENDER_TARGET.0 as u32,
         )?;
         let mut error = [0 as c_char; ERROR_BUFFER_LEN];
-        let handle = unsafe {
-            nanoctl_win_nvenc_open(
-                encode_device.device().as_raw(),
-                nv12_texture.as_raw(),
-                codec_id(self.codec),
-                u32::from(self.h264_high),
-                width,
-                height,
-                self.bitrate_kbps.saturating_mul(1_000).max(1),
-                u32::from(self.max_fps.max(1)),
-                quality_level(self.latency_mode),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let mut open = |lab: bool| {
+            let handle = unsafe {
+                nanoctl_win_nvenc_open(
+                    encode_device.device().as_raw(),
+                    nv12_texture.as_raw(),
+                    codec_id(self.codec),
+                    u32::from(self.h264_high),
+                    width,
+                    height,
+                    self.bitrate_kbps.saturating_mul(1_000).max(1),
+                    u32::from(self.max_fps.max(1)),
+                    quality_level(self.latency_mode),
+                    u32::from(lab),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            NonNull::new(handle).ok_or_else(|| anyhow!("{}", c_error(&error)))
         };
-        let handle = NonNull::new(handle).ok_or_else(|| anyhow!("{}", c_error(&error)))?;
+        let handle = match open(self.av1_lab) {
+            Err(error) if self.av1_lab => {
+                tracing::warn!(%error, "NVENC AV1 Lab unavailable, using standard settings");
+                self.av1_lab = false;
+                open(false)?
+            }
+            result => result?,
+        };
+        if self.codec == VideoCodec::Av1 {
+            tracing::info!(lab = self.av1_lab, width, height, "NVENC AV1 session");
+        }
         self.session = Some(NvencSession {
             handle,
             nv12_texture,
@@ -508,6 +547,9 @@ impl WindowsNvencEncoder {
     }
 }
 
+mod bench;
+pub(crate) use bench::compare;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +635,7 @@ mod tests {
     fn test_encoder_shell() -> WindowsNvencEncoder {
         WindowsNvencEncoder {
             codec: VideoCodec::Av1,
+            av1_lab: false,
             h264_high: false,
             session: None,
             gpu_retry: GpuRetry::default(),
