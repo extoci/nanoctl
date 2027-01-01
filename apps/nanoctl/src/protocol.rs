@@ -118,6 +118,8 @@ pub struct Capabilities {
     pub liveRecording: Option<bool>,
     #[serde(default)]
     pub bypassLimits: Option<bool>,
+    #[serde(default)]
+    pub directConnection: Option<bool>,
     /// Labs switched on at the host.
     #[serde(default)]
     pub labs: Vec<String>,
@@ -211,6 +213,9 @@ pub enum ServerMessage {
     },
     #[serde(rename = "route")]
     Route { route: Route },
+    #[cfg(any(target_os = "macos", windows, test))]
+    #[serde(rename = "direct-answer")]
+    DirectAnswer(crate::direct::Answer),
     #[serde(rename = "udp-ready")]
     UdpReady {
         address: String,

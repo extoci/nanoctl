@@ -1674,6 +1674,7 @@ async fn connect_once_with_direct_udp(
                         ServerMessage::End { reason, by } => return Ok(end_reason(reason, by)),
                         ServerMessage::Hello { .. }
                         | ServerMessage::Route { .. }
+                        | ServerMessage::DirectAnswer(_)
                         | ServerMessage::Clipboard { .. }
                         | ServerMessage::Cursor { .. }
                         | ServerMessage::Av1Encoder { .. }
@@ -2102,11 +2103,22 @@ async fn connect_once_with_direct_udp(
 
     const UDP_RECV_BATCH_LIMIT: usize = 64;
 
+    let mut path = crate::direct::Path::new(
+        target,
+        token,
+        hello_pkt,
+        (host.capabilities.directConnection == Some(true)).then(|| {
+            let control = control.clone();
+            move |message: String| control.try_send(Message::Text(message.into())).is_ok()
+        }),
+    );
+
     let result: Result<String> = loop {
         tokio::select! {
             recv = socket.recv(&mut recv_buf) => {
                 let mut next_len = match recv {
                     Ok(n) => Some(n),
+                    Err(_) if path.survives(&socket).await => continue,
                     Err(e) => break Err(e.into()),
                 };
                 let mut processed = 0usize;
@@ -2121,11 +2133,13 @@ async fn connect_once_with_direct_udp(
                     {
                         last_received = now;
                         match header.kind {
+                            UdpPacketKind::HelloAck => path.greeted(),
                             UdpPacketKind::Pong => {
                                 if payload.len() >= 8 {
                                     let sent_ms =
                                         u64::from_le_bytes(payload[0..8].try_into().unwrap());
                                     if let Some(sample_ms) = rtt.record_pong(sent_ms, now) {
+                                        path.round_trip(sample_ms);
                                         video.update_rtt_ms(Some(sample_ms as f64), now);
                                         if let Some(wire_rtt) = rtt.wire_rtt_ms(now) {
                                             let pkt = encode_udp_packet(
@@ -2199,7 +2213,9 @@ async fn connect_once_with_direct_udp(
                         }
                     }
                 }
-                if let Some(e) = fatal_err {
+                if let Some(e) = fatal_err
+                    && !path.survives(&socket).await
+                {
                     break Err(e.into());
                 }
             }
@@ -2221,7 +2237,14 @@ async fn connect_once_with_direct_udp(
                                     }
                                 }
                             }
+                            ServerMessage::DirectAnswer(answer) => path.answer(answer),
                             ServerMessage::Route { route } => {
+                                // The host only sees its own end of the tunnel.
+                                let route = if path.is_direct() {
+                                    crate::protocol::Route::Direct
+                                } else {
+                                    route
+                                };
                                 let _ = events.try_send(Event::Route(route));
                             }
                             ServerMessage::Cursor { position, image } => {
@@ -2438,8 +2461,14 @@ async fn connect_once_with_direct_udp(
                 let pkt = encode_udp_packet(UdpPacketKind::Ping, 0, token, &ts);
                 let _ = socket.send(&pkt).await;
             }
+            _ = path.follow(&socket) => {
+                if path.is_direct() {
+                    let _ = events.try_send(Event::Route(crate::protocol::Route::Direct));
+                }
+            }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
+                path.keep(&socket, now, last_received).await;
                 send_critical_input_retry_wave(&mut critical_input_retries, |pkt| {
                     let _ = socket.try_send(pkt);
                 });
