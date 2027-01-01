@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "nanoctl-agent"
-version = "3.1.0-alpha.12"
+version = "3.1.0-alpha.13"
 dependencies = [
  "aho-corasick",
  "anstyle-query",
