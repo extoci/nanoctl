@@ -39,9 +39,6 @@ pub(crate) const GENERATED_FRAMES: &str = "generated-frames";
 pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 
 #[cfg(all(windows, feature = "media"))]
-pub(crate) const VIDEO_DEADLINES: &str = "video-deadlines";
-
-#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 
 #[cfg(all(windows, feature = "media"))]
@@ -129,14 +126,6 @@ static ELEMENTS: &[Element] = &[
         title: "Copy separate screen updates on the GPU",
         description: "Copy up to four changed regions instead of the area between them.",
         tradeoff: "Extra commands take GPU time. Missed driver updates can leave stale pixels.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: VIDEO_DEADLINES,
-        title: "Send video closer to its deadline",
-        description: "Use a dedicated timer for short waits between groups of video packets. This can reduce the time the last packets of a frame spend waiting.",
-        tradeoff: "More frequent wakeups can increase CPU use and power consumption.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

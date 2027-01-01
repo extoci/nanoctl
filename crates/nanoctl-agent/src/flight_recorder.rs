@@ -241,7 +241,6 @@ pub struct UdpPacingMeta {
     pub bytes: u32,
     pub delay_us: u64,
     pub actual_us: u64,
-    pub precise: bool,
     pub rate_bps: u64,
     pub is_repair: bool,
 }
@@ -1262,7 +1261,6 @@ fn serialize_record_json(
             map.serialize_entry("bytes", &m.bytes)?;
             map.serialize_entry("delay_us", &m.delay_us)?;
             map.serialize_entry("actual_us", &m.actual_us)?;
-            map.serialize_entry("precise", &m.precise)?;
             map.serialize_entry("rate_bps", &m.rate_bps)?;
             map.serialize_entry("is_repair", &m.is_repair)?;
         }
@@ -1859,7 +1857,6 @@ mod tests {
             bytes: 1200,
             delay_us: 450,
             actual_us: 520,
-            precise: true,
             rate_bps: 2_500_000,
             is_repair: false,
         });
@@ -1909,7 +1906,6 @@ mod tests {
         assert_eq!(pacing["event"], "udp.pacing");
         assert_eq!(pacing["delay_us"], 450);
         assert_eq!(pacing["actual_us"], 520);
-        assert_eq!(pacing["precise"], true);
         assert_eq!(pacing["seq"], 2);
 
         let audio = &lines[3];
@@ -1936,7 +1932,6 @@ mod tests {
                 bytes: 1200,
                 delay_us: u64::from(i),
                 actual_us: u64::from(i),
-                precise: false,
                 rate_bps: 2_000_000,
                 is_repair: false,
             });
