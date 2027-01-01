@@ -506,6 +506,7 @@ impl ServerState {
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
         capabilities["bypassLimits"] = json!(true);
+        capabilities["mouseSideButtons"] = json!(true);
         capabilities["savedRecordings"] = json!(true);
         capabilities["route"] = json!(cfg!(feature = "udp"));
         capabilities["directConnection"] =

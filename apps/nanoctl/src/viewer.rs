@@ -117,6 +117,8 @@ pub struct Viewer {
     over: Option<bool>,
     records: bool,
     bypasses: bool,
+    /// Whether the other computer takes a mouse's back and forward buttons.
+    side_buttons: bool,
     av2: bool,
     /// Whether it hands out what it recorded.
     shares: bool,
@@ -168,7 +170,7 @@ impl Resize {
 #[derive(Default)]
 struct Input {
     keys: BTreeMap<String, (String, String, f32)>,
-    buttons: [bool; 3],
+    buttons: [bool; 5],
     /// A paste waiting for its clipboard, and when to send it anyway.
     paste: Option<(f32, Vec<Vec<u8>>)>,
 }
@@ -222,7 +224,7 @@ impl Input {
 
     fn release(&mut self) -> Vec<Vec<u8>> {
         self.paste = None;
-        self.buttons = [false; 3];
+        self.buttons = [false; 5];
         let mut out: Vec<_> = std::mem::take(&mut self.keys)
             .into_values()
             .filter_map(|(code, key, _)| encode_key(false, false, &code, &key))
@@ -425,6 +427,7 @@ impl Viewer {
             over: None,
             records: false,
             bypasses: false,
+            side_buttons: false,
             av2: false,
             shares: false,
             log: (Log::Off, now),
@@ -551,7 +554,7 @@ impl Viewer {
                 for bytes in self.input.release() {
                     link.send_input_slice(&bytes);
                 }
-                self.game.lock.lock(Some(&link));
+                self.game.lock.lock(Some(&link), self.side_buttons);
                 if self.game.lock.is_active() {
                     self.game.relay = self.game.lock.shared_deltas().and_then(|deltas| {
                         crate::relative_mouse_relay::RelativeMouseRelay::start(deltas, link)
@@ -635,11 +638,13 @@ impl Viewer {
                     images,
                     records,
                     bypasses,
+                    side_buttons,
                     av2,
                     shares,
                 } => {
                     self.records = records;
                     self.bypasses = bypasses;
+                    self.side_buttons = side_buttons;
                     self.images = images;
                     self.av2 = av2;
                     self.shares = shares;
@@ -1134,6 +1139,8 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
                 PointerButton::Primary => 0u8,
                 PointerButton::Middle => 1,
                 PointerButton::Secondary => 2,
+                PointerButton::Back if v.side_buttons => 3,
+                PointerButton::Forward if v.side_buttons => 4,
                 _ => return true,
             };
             #[cfg(any(target_os = "macos", windows))]
@@ -2339,7 +2346,7 @@ mod tests {
         let out = input.release();
         assert_eq!(out.len(), 3);
         assert_eq!(out.last(), Some(&encode_release()));
-        assert!(input.keys.is_empty() && input.buttons == [false; 3]);
+        assert!(input.keys.is_empty() && input.buttons == [false; 5]);
     }
 
     #[test]

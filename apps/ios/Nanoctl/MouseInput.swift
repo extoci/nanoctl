@@ -52,7 +52,7 @@ struct RelativeMouseAccumulator {
 /// UIKit mouse-event mapping shared by the touch surface and unit tests.
 /// UIEvent button masks are bitsets of `1 << (buttonNumber - 1)`. iOS numbers
 /// the physical right button second and the middle button third, while nanoctl's
-/// host wire format uses 0=left, 1=middle, 2=right.
+/// host wire format uses 0=left, 1=middle, 2=right, 3=back, 4=forward.
 enum MouseInput {
     static let binaryPointerRelativeKind: UInt8 = 14
     static let binaryPointerButtonKind: UInt8 = 3
@@ -62,6 +62,8 @@ enum MouseInput {
         (1 << 0, 0),
         (1 << 1, 2),
         (1 << 2, 1),
+        (1 << 3, 3),
+        (1 << 4, 4),
     ]
 
     /// iOS 14+ includes the released button in the release event's mask. Convert
@@ -145,7 +147,7 @@ enum MouseInput {
     /// sets flag bit `0x40` so the host clicks without warping the cursor.
     static func encodeButton(down: Bool, button: Int, x: Double = 0, y: Double = 0,
                              relative: Bool = false) -> Data? {
-        guard (0...2).contains(button) else { return nil }
+        guard (0...4).contains(button) else { return nil }
         let flags = UInt8(down ? 0 : 0x80) | (relative ? relativeButtonFlag : 0) | UInt8(button)
         let xu = relative ? 0 : UInt16((min(1, max(0, x)) * 65535).rounded())
         let yu = relative ? 0 : UInt16((min(1, max(0, y)) * 65535).rounded())

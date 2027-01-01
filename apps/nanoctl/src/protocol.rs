@@ -118,6 +118,9 @@ pub struct Capabilities {
     pub liveRecording: Option<bool>,
     #[serde(default)]
     pub bypassLimits: Option<bool>,
+    /// Whether it takes a mouse's back and forward buttons.
+    #[serde(default)]
+    pub mouseSideButtons: Option<bool>,
     #[serde(default)]
     pub directConnection: Option<bool>,
     /// Labs switched on at the host.
@@ -754,7 +757,7 @@ pub fn encode_pointer_button_array(down: bool, button: u8, x: f64, y: f64) -> [u
     let p = pos_le_bytes(x, y);
     [
         3,
-        if down { 0 } else { 0x80 } | (button & 0x03),
+        if down { 0 } else { 0x80 } | (button & 0x07),
         p[0],
         p[1],
         p[2],
@@ -771,7 +774,7 @@ pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> 
 pub fn encode_pointer_button_relative_array(down: bool, button: u8) -> [u8; 6] {
     [
         3,
-        if down { 0 } else { 0x80 } | 0x40 | (button & 0x03),
+        if down { 0 } else { 0x80 } | 0x40 | (button & 0x07),
         0,
         0,
         0,
@@ -958,6 +961,10 @@ mod tests {
         assert_eq!(
             encode_pointer_button_relative(false, 2),
             vec![3, 0xc2, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            encode_pointer_button_relative(false, 4),
+            vec![3, 0xc4, 0, 0, 0, 0]
         );
     }
 

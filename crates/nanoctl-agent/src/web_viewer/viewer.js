@@ -723,7 +723,8 @@ function start(offers, sound) {
     canvas.addEventListener("contextmenu", (event) => event.preventDefault(), options);
     function pointer(event) {
       event.preventDefault();
-      if (event.button < 0 || event.button > 2) return;
+      // 3 and 4 are back and forward, which older hosts refuse.
+      if (event.button < 0 || event.button > (host.capabilities.mouseSideButtons ? 4 : 2)) return;
       const down = event.type === "pointerdown";
       if (locked())
         return critical(new Uint8Array([3, event.button | 64 | (down ? 0 : 128), 0, 0, 0, 0]));
@@ -737,6 +738,15 @@ function start(offers, sound) {
     }
     canvas.addEventListener("pointerdown", pointer, options);
     canvas.addEventListener("pointerup", pointer, options);
+    // Otherwise the browser itself goes back or forward.
+    for (const name of ["mousedown", "mouseup"])
+      canvas.addEventListener(
+        name,
+        (event) => {
+          if (event.button > 2) event.preventDefault();
+        },
+        options,
+      );
     canvas.addEventListener(
       "wheel",
       (event) => {

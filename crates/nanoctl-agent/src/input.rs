@@ -54,6 +54,8 @@ mod mac_send {
     pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     pub const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+    pub const K_CG_MOUSE_BUTTON_BACK: u32 = 3;
+    pub const K_CG_MOUSE_BUTTON_FORWARD: u32 = 4;
 
     const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
@@ -134,6 +136,8 @@ mod mac_send {
     const BUTTON_LEFT_BIT: u8 = 1 << 0;
     const BUTTON_RIGHT_BIT: u8 = 1 << 1;
     const BUTTON_MIDDLE_BIT: u8 = 1 << 2;
+    const BUTTON_BACK_BIT: u8 = 1 << 3;
+    const BUTTON_FORWARD_BIT: u8 = 1 << 4;
 
     const MOD_SHIFT_LEFT: u16 = 1 << 0;
     const MOD_SHIFT_RIGHT: u16 = 1 << 1;
@@ -169,6 +173,8 @@ mod mac_send {
                 Button::Left => BUTTON_LEFT_BIT,
                 Button::Right => BUTTON_RIGHT_BIT,
                 Button::Middle => BUTTON_MIDDLE_BIT,
+                Button::Back => BUTTON_BACK_BIT,
+                Button::Forward => BUTTON_FORWARD_BIT,
                 _ => 0,
             }
         }
@@ -249,6 +255,10 @@ mod mac_send {
                 (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
             } else if self.button_mask & BUTTON_MIDDLE_BIT != 0 {
                 (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else if self.button_mask & BUTTON_BACK_BIT != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_BACK)
+            } else if self.button_mask & BUTTON_FORWARD_BIT != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_FORWARD)
             } else {
                 (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
             }
@@ -382,13 +392,13 @@ mod mac_send {
     }
 
     struct ClickTracker {
-        entries: [ClickEntry; 3],
+        entries: [ClickEntry; 5],
     }
 
     impl ClickTracker {
         const fn new() -> Self {
             Self {
-                entries: [ClickEntry::EMPTY; 3],
+                entries: [ClickEntry::EMPTY; 5],
             }
         }
 
@@ -427,6 +437,8 @@ mod mac_send {
         match button {
             Button::Left => 0,
             Button::Right => 1,
+            Button::Back => 3,
+            Button::Forward => 4,
             _ => 2,
         }
     }
@@ -449,12 +461,19 @@ mod mac_send {
             (Button::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, None),
             (Button::Right, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT, None),
             (Button::Right, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT, None),
-            (_, true) => (
-                K_CG_EVENT_OTHER_MOUSE_DOWN,
-                K_CG_MOUSE_BUTTON_CENTER,
-                Some(2),
-            ),
-            (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER, Some(2)),
+            (other, press) => {
+                let number = match other {
+                    Button::Back => K_CG_MOUSE_BUTTON_BACK,
+                    Button::Forward => K_CG_MOUSE_BUTTON_FORWARD,
+                    _ => K_CG_MOUSE_BUTTON_CENTER,
+                };
+                let kind = if press {
+                    K_CG_EVENT_OTHER_MOUSE_DOWN
+                } else {
+                    K_CG_EVENT_OTHER_MOUSE_UP
+                };
+                (kind, number, Some(i64::from(number)))
+            }
         }
     }
 
@@ -1238,6 +1257,10 @@ mod win_send {
     const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
     const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+    const MOUSEEVENTF_XUP: u32 = 0x0100;
+    const XBUTTON1: i32 = 1;
+    const XBUTTON2: i32 = 2;
     const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
@@ -1406,16 +1429,25 @@ mod win_send {
         }
     }
 
-    fn button_flags(button: enigo::Button, press: bool) -> Result<u32> {
-        match (button, press) {
-            (enigo::Button::Left, true) => Ok(MOUSEEVENTF_LEFTDOWN),
-            (enigo::Button::Left, false) => Ok(MOUSEEVENTF_LEFTUP),
-            (enigo::Button::Right, true) => Ok(MOUSEEVENTF_RIGHTDOWN),
-            (enigo::Button::Right, false) => Ok(MOUSEEVENTF_RIGHTUP),
-            (enigo::Button::Middle, true) => Ok(MOUSEEVENTF_MIDDLEDOWN),
-            (enigo::Button::Middle, false) => Ok(MOUSEEVENTF_MIDDLEUP),
+    /// The `SendInput` flags for a button, and the data that says which side button it is.
+    fn button_input(button: enigo::Button, press: bool) -> Result<(u32, i32)> {
+        let flags = match (button, press) {
+            (enigo::Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (enigo::Button::Left, false) => MOUSEEVENTF_LEFTUP,
+            (enigo::Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (enigo::Button::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (enigo::Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (enigo::Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            (enigo::Button::Back | enigo::Button::Forward, true) => MOUSEEVENTF_XDOWN,
+            (enigo::Button::Back | enigo::Button::Forward, false) => MOUSEEVENTF_XUP,
             _ => anyhow::bail!("unsupported Windows mouse button"),
-        }
+        };
+        let data = match button {
+            enigo::Button::Back => XBUTTON1,
+            enigo::Button::Forward => XBUTTON2,
+            _ => 0,
+        };
+        Ok((flags, data))
     }
 
     /// Absolute move across the whole virtual desktop (all monitors).
@@ -1428,16 +1460,16 @@ mod win_send {
 
     /// Direct mouse button press/release via `SendInput`, bypassing `enigo`.
     pub fn button(button: enigo::Button, press: bool) -> Result<()> {
-        let flags = button_flags(button, press)?;
-        send(&event(flags, 0, 0, 0))
+        let (flags, data) = button_input(button, press)?;
+        send(&event(flags, data, 0, 0))
     }
 
     /// Positioned mouse click in one atomic `SendInput` syscall: skips the
     /// cursor warp when `LAST_ABS_CURSOR` already matches `(x, y)`, otherwise
     /// submits `[MOVE_ABS, BUTTON]` in a single kernel transition.
     pub fn move_abs_and_button(x: i32, y: i32, button: enigo::Button, press: bool) -> Result<()> {
-        let flags = button_flags(button, press)?;
-        let btn = event(flags, 0, 0, 0);
+        let (flags, data) = button_input(button, press)?;
+        let btn = event(flags, data, 0, 0);
         if cursor_matches_and_refresh(x, y) {
             return send(&btn);
         }
@@ -1665,12 +1697,16 @@ impl HeldButtons {
     const LEFT: u8 = 1 << 0;
     const RIGHT: u8 = 1 << 1;
     const MIDDLE: u8 = 1 << 2;
+    const BACK: u8 = 1 << 3;
+    const FORWARD: u8 = 1 << 4;
 
     fn bit(button: Button) -> u8 {
         match button {
             Button::Left => Self::LEFT,
             Button::Right => Self::RIGHT,
             Button::Middle => Self::MIDDLE,
+            Button::Back => Self::BACK,
+            Button::Forward => Self::FORWARD,
             _ => 0,
         }
     }
@@ -1830,7 +1866,7 @@ pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
             payload.len() == 5 && (payload[1] | payload[2] | payload[3] | payload[4]) != 0
         }
         BINARY_POINTER_BUTTON => {
-            payload.len() == 6 && (payload[1] & 0x03) <= 2 && (payload[1] & 0x3c) == 0
+            payload.len() == 6 && (payload[1] & 0x07) <= 4 && (payload[1] & 0x38) == 0
         }
         BINARY_POINTER_WHEEL => {
             payload.len() >= 6 && {
@@ -2019,8 +2055,8 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage<'_>> {
                 anyhow::bail!("invalid binary pointer button length");
             }
             let control = bytes[1];
-            let button = control & 0x03;
-            if button > 2 || control & 0x3c != 0 {
+            let button = control & 0x07;
+            if button > 4 || control & 0x38 != 0 {
                 anyhow::bail!("invalid binary pointer button flags");
             }
             let (x, y) = position(u16_at(2)?, u16_at(4)?);
@@ -2881,6 +2917,8 @@ impl InputController {
             (HeldButtons::LEFT, Button::Left),
             (HeldButtons::RIGHT, Button::Right),
             (HeldButtons::MIDDLE, Button::Middle),
+            (HeldButtons::BACK, Button::Back),
+            (HeldButtons::FORWARD, Button::Forward),
         ] {
             if held_mask & bit == 0 {
                 continue;
@@ -3014,6 +3052,8 @@ fn map_button(value: Option<u8>) -> Result<Button> {
         0 => Ok(Button::Left),
         1 => Ok(Button::Middle),
         2 => Ok(Button::Right),
+        3 => Ok(Button::Back),
+        4 => Ok(Button::Forward),
         _ => anyhow::bail!("unsupported pointer button"),
     }
 }
@@ -3908,7 +3948,7 @@ mod tests {
             &[BINARY_POINTER_RELATIVE, 1, 0, 0, 0],
             &[BINARY_POINTER_RELATIVE, 0, 0, 0, 0],
             &[BINARY_POINTER_BUTTON, 0, 1, 2, 3, 4],
-            &[BINARY_POINTER_BUTTON, 0x03, 1, 2, 3, 4],
+            &[BINARY_POINTER_BUTTON, 0x05, 1, 2, 3, 4],
             &[BINARY_POINTER_BUTTON, 0x04, 1, 2, 3, 4],
             &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0],
             &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0, 0x40],

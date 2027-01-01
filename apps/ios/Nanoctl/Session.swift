@@ -1037,6 +1037,8 @@ final class Session {
             _ = send(data, pointer: false)
             return
         }
+        // Older hosts refuse the back and forward buttons.
+        guard button <= 2 || current.host?.capabilities.mouseSideButtons == true else { return }
         guard action == "down" || action == "up",
               let data = MouseInput.encodeButton(down: action == "down", button: button,
                                                  x: x, y: y, relative: relative) else { return }

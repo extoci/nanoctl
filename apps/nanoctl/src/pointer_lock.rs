@@ -32,13 +32,14 @@ impl PointerLock {
         self.active
     }
 
-    /// Windows sends mouse buttons to `session` from its input thread.
-    pub fn lock(&mut self, session: Option<&crate::session::SessionHandle>) {
+    /// Windows sends mouse buttons to `session` from its input thread. Hosts without
+    /// `side_buttons` refuse the back and forward buttons.
+    pub fn lock(&mut self, session: Option<&crate::session::SessionHandle>, side_buttons: bool) {
         if self.active {
             return;
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = session;
+        let _ = (session, side_buttons);
         #[cfg(target_os = "macos")]
         {
             self.capture = platform::Capture::lock();
@@ -46,7 +47,7 @@ impl PointerLock {
         }
         #[cfg(target_os = "windows")]
         {
-            self.capture = platform::Capture::lock(session.cloned());
+            self.capture = platform::Capture::lock(session.cloned(), side_buttons);
             self.active = self.capture.is_some();
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -57,7 +58,7 @@ impl PointerLock {
 
     /// Returns the buttons that the capture left down on the host. The UI must
     /// release those.
-    pub fn unlock(&mut self) -> [bool; 3] {
+    pub fn unlock(&mut self) -> [bool; 5] {
         self.active = false;
         #[cfg(target_os = "windows")]
         if let Some(capture) = self.capture.take() {
@@ -67,7 +68,7 @@ impl PointerLock {
         {
             self.capture = None;
         }
-        [false; 3]
+        [false; 5]
     }
 
     /// Whether the capture sends mouse buttons itself. The toolkit's copies must then
@@ -431,11 +432,13 @@ mod windows {
                     GetMessageTime, GetMessageW, GetQueueStatus, GetSystemMetrics,
                     GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW,
                     PostQuitMessage, QS_KEY, QS_MOUSEBUTTON, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
-                    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
-                    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-                    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
-                    RegisterClassW, SM_SWAPBUTTON, SetCursorPos, SetWindowLongPtrW, ShowCursor,
-                    UnregisterClassW, WM_APP, WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
+                    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
+                    RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+                    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+                    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+                    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON,
+                    SetCursorPos, SetWindowLongPtrW, ShowCursor, UnregisterClassW, WM_APP,
+                    WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
                 },
             },
         },
@@ -460,7 +463,7 @@ mod windows {
     }
 
     impl Capture {
-        pub fn lock(session: Option<SessionHandle>) -> Option<Self> {
+        pub fn lock(session: Option<SessionHandle>, side_buttons: bool) -> Option<Self> {
             unsafe {
                 let foreground = GetForegroundWindow();
                 // A focus change can race the UI command that starts capture.
@@ -494,7 +497,7 @@ mod windows {
                     session,
                 }));
                 let mut capture = Self {
-                    input: InputThread::start(foreground, mouse.clone())?,
+                    input: InputThread::start(foreground, mouse.clone(), side_buttons)?,
                     deltas,
                     mouse,
                     confined: false,
@@ -528,7 +531,7 @@ mod windows {
         }
 
         /// Stops the input thread, then reports the buttons still down.
-        pub fn finish(mut self) -> [bool; 3] {
+        pub fn finish(mut self) -> [bool; 5] {
             self.input.stop();
             self.mouse.down_on_host()
         }
@@ -581,7 +584,7 @@ mod windows {
     }
 
     impl InputThread {
-        fn start(foreground: HWND, mouse: Arc<GameMouse>) -> Option<Self> {
+        fn start(foreground: HWND, mouse: Arc<GameMouse>, side_buttons: bool) -> Option<Self> {
             let foreground = foreground as usize;
             let (ready, started) = std::sync::mpsc::sync_channel(1);
             let worker = std::thread::Builder::new()
@@ -591,6 +594,7 @@ mod windows {
                     let context = InputContext {
                         foreground: foreground as HWND,
                         mouse,
+                        side_buttons,
                         pressed: RefCell::default(),
                     };
                     // The window keeps a pointer to `context`, which outlives it.
@@ -643,6 +647,7 @@ mod windows {
     struct InputContext {
         foreground: HWND,
         mouse: Arc<GameMouse>,
+        side_buttons: bool,
         /// Tells a new press from a key repeat. Never leaves this thread.
         pressed: RefCell<HashSet<(u16, u32)>>,
     }
@@ -770,8 +775,12 @@ mod windows {
                 (RI_MOUSE_RIGHT_BUTTON_UP, right, false),
                 (RI_MOUSE_MIDDLE_BUTTON_DOWN, 1, true),
                 (RI_MOUSE_MIDDLE_BUTTON_UP, 1, false),
+                (RI_MOUSE_BUTTON_4_DOWN, 3, true),
+                (RI_MOUSE_BUTTON_4_UP, 3, false),
+                (RI_MOUSE_BUTTON_5_DOWN, 4, true),
+                (RI_MOUSE_BUTTON_5_UP, 4, false),
             ] {
-                if flags & flag != 0 {
+                if flags & flag != 0 && (button <= 2 || self.side_buttons) {
                     self.mouse.button(button, down, focused);
                 }
             }

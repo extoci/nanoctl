@@ -106,6 +106,10 @@ final class MouseInputTests: XCTestCase {
             MouseInput.transitions(from: 0, to: 4),
             [MouseButtonTransition(down: true, button: 1)]
         )
+        XCTAssertEqual(
+            MouseInput.transitions(from: 0, to: 8 | 16),
+            [MouseButtonTransition(down: true, button: 3), MouseButtonTransition(down: true, button: 4)]
+        )
     }
 
     func testReleaseMaskMatchesIos14ReleasedButtonBehavior() {
@@ -167,7 +171,11 @@ final class MouseInputTests: XCTestCase {
             MouseInput.encodeButton(down: false, button: 2, relative: true),
             Data([3, 0xc2, 0, 0, 0, 0])
         )
-        XCTAssertNil(MouseInput.encodeButton(down: true, button: 3, relative: true))
+        XCTAssertEqual(
+            MouseInput.encodeButton(down: true, button: 4, relative: true),
+            Data([3, 0x44, 0, 0, 0, 0])
+        )
+        XCTAssertNil(MouseInput.encodeButton(down: true, button: 5, relative: true))
     }
 
     func testWheelEncodingKeepsLegacyBytesAndFlagsScrollingAtCurrentPosition() {
