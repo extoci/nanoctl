@@ -366,6 +366,18 @@ Compare `refresh_wait_us` in the viewer samples. In the detailed events, count
 the decoded frames without a `video.render_commit`. Those never reached the
 screen. `frame_shifts` in the host samples shows that the host took the requests.
 
+#### Send large frames sooner on fast local networks
+
+Frames up to 48 KiB leave at once on a clean connection. Larger ones are spread over several
+milliseconds, so a slow link doesn't drop them. The `lan-frame-credit` Element lets frames of up to
+20 ms of video, at most 256 KiB, leave at once too. It needs a best round trip of 8 ms or less, and
+stops for four seconds after a lost packet or a round trip that is more than 30 ms above the best.
+
+Record the same scene twice with **Log everything**, first with the Element off. Compare `send_us` in
+`video.transport` for frames with more than 48 KiB in `bytes_sent`. Part of that time can move into
+the network, so also compare `loss`, `repair_bytes` and `rtt_ms` in the link reports. Test on Wi-Fi
+and on a cable.
+
 #### Draw each frame as soon as it arrives
 
 The Mac app normally draws when its screen refreshes. A decoded frame waits for that, and then for

@@ -112,7 +112,7 @@ static ELEMENTS: &[Element] = &[
     Element {
         id: LAN_FRAME_CREDIT,
         title: "Send large frames sooner on fast local networks",
-        description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
+        description: "Send a whole video frame at once instead of spreading it out, while the viewer is close by and nothing gets lost. Takes effect above roughly 20 Mbps.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
         conflicts: &[],
     },
