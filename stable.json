@@ -15,6 +15,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "3.1.0",
+          "buildVersion": "4353",
+          "marketingVersion": "3.1.0",
+          "date": "2027-01-01",
+          "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0",
+          "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0/nanoctl-ios.ipa",
+          "size": 727914,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.1.0",
           "buildVersion": "1",
           "marketingVersion": "0.1.0",
