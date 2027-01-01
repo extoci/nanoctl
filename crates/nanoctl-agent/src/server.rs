@@ -499,6 +499,7 @@ impl ServerState {
             .expect("platform capability task failed");
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
+        capabilities["bypassLimits"] = json!(true);
         capabilities["savedRecordings"] = json!(true);
         capabilities["route"] = json!(cfg!(feature = "udp"));
         capabilities["directConnection"] =

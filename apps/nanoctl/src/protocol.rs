@@ -116,6 +116,8 @@ pub struct Capabilities {
     pub gamepad: Option<bool>,
     #[serde(default)]
     pub liveRecording: Option<bool>,
+    #[serde(default)]
+    pub bypassLimits: Option<bool>,
     /// Labs switched on at the host.
     #[serde(default)]
     pub labs: Vec<String>,
@@ -816,8 +818,13 @@ pub fn encode_quality(
     max_bitrate: Option<u32>,
     width: Option<u32>,
     height: Option<u32>,
+    unlimited: bool,
 ) -> Vec<u8> {
     let mut v = serde_json::json!({"type":"quality"});
+    // The real limits go along. They apply again once the recording ends.
+    if unlimited {
+        v["unlimited"] = true.into()
+    }
     if let Some(x) = max_fps {
         v["maxFps"] = x.into()
     }

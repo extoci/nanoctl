@@ -114,6 +114,7 @@ pub struct Viewer {
     /// Whether the pointer was last seen over the controls. The cursor changes on the way.
     over: Option<bool>,
     records: bool,
+    bypasses: bool,
     /// Whether it hands out what it recorded.
     shares: bool,
     log: (Log, f32),
@@ -415,6 +416,7 @@ impl Viewer {
             part: None,
             over: None,
             records: false,
+            bypasses: false,
             shares: false,
             log: (Log::Off, now),
             report: None,
@@ -618,9 +620,11 @@ impl Viewer {
                     displays,
                     sound,
                     records,
+                    bypasses,
                     shares,
                 } => {
                     self.records = records;
+                    self.bypasses = bypasses;
                     self.shares = shares;
                     self.target.os = os;
                     self.displays = displays;
@@ -691,6 +695,7 @@ impl Viewer {
                 Update::Log(log) => {
                     // The other computer can also start this by itself.
                     self.choices.log = log == Log::On;
+                    self.choices.picture.unlimited &= log == Log::On;
                     self.log = (log, now);
                 }
                 Update::Clipboard(text) => {
@@ -1863,6 +1868,22 @@ fn logs(v: &Viewer) -> El {
             Log::Failed => "That didn’t work. Try once more.".into(),
         };
         body = body.child(hint(copy));
+        if v.bypasses && v.log.0 == Log::On {
+            body = body
+                .child(switch(
+                    "Bypass limits",
+                    v.choices.picture.unlimited,
+                    |s, _| {
+                        let Some(v) = &mut s.viewer else { return };
+                        let mut choices = v.choices.clone();
+                        choices.picture.unlimited ^= true;
+                        v.choose(choices);
+                    },
+                ))
+                .child(hint(
+                    "Full size, up to 240 fps and 300 Mbps, until the recording ends.",
+                ));
+        }
     } else {
         body = body.child(hint(format!("Update nanoctl on {name} to log everything.")));
     }
