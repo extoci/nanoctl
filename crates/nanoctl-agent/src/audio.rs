@@ -9,6 +9,10 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 
 const SAMPLES: usize = 960 * 2;
+// One 20 ms Opus frame per datagram. Audio has a smaller header than video,
+// so the same payload fits every path that carries video, even on VBR peaks.
+const MAX_OPUS_BYTES: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
+const MAX_AUDIO_KBPS: u32 = MAX_OPUS_BYTES as u32 * 8 / 20;
 
 // Keep only one 20 ms frame waiting at each handoff. Consumers normally wait
 // for producers, so these slots exist to absorb scheduling jitter; when the
@@ -248,7 +252,7 @@ impl OutputSelection {
 }
 
 fn encoder() -> Result<opus::Encoder> {
-    encoder_with_bitrate(128)
+    encoder_with_bitrate(MAX_AUDIO_KBPS)
 }
 
 fn encoder_with_bitrate(kbps: u32) -> Result<opus::Encoder> {
@@ -263,11 +267,8 @@ fn encoder_with_bitrate(kbps: u32) -> Result<opus::Encoder> {
     Ok(encoder)
 }
 
-/// Audio is a constant share of the same association the video congestion
-/// controller is measuring. Keep full quality while the link has comfortable
-/// headroom, but spend scarce capacity on video first: below these REMB tiers
-/// 128kbps stereo audio would otherwise crowd out the pictures the input is
-/// reacting to. Opus bitrate changes are in-band and need no decoder reset.
+/// Keep stereo at full quality unless video feedback shows congestion.
+/// Opus can change rate in-band without resetting the decoder.
 #[derive(Debug)]
 struct AdaptiveAudioBitrate {
     bitrate_kbps: u32,
@@ -277,7 +278,7 @@ struct AdaptiveAudioBitrate {
 impl Default for AdaptiveAudioBitrate {
     fn default() -> Self {
         Self {
-            bitrate_kbps: 128,
+            bitrate_kbps: MAX_AUDIO_KBPS,
             raise_since: None,
         }
     }
@@ -288,9 +289,11 @@ impl AdaptiveAudioBitrate {
 
     fn target(sample: crate::adaptive::VideoNetworkSample) -> u32 {
         if !sample.constrained {
-            return 128;
+            return MAX_AUDIO_KBPS;
         }
         match sample.video_kbps {
+            // At 10 Mbps the full audio packet takes less than 5% of the link.
+            10_000.. => MAX_AUDIO_KBPS,
             2_500.. => 128,
             1_500.. => 96,
             700.. => 64,
@@ -866,9 +869,9 @@ fn encode_audio(
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         let _mmcss = crate::media::register_mmcss();
-        let mut output = [0; 4000];
+        let mut output = [0; MAX_OPUS_BYTES];
         let mut adaptive = AdaptiveAudioBitrate::default();
-        let mut encoder_kbps = 128;
+        let mut encoder_kbps = adaptive.bitrate_kbps;
         while let Some(frame) = pcm.blocking_recv() {
             if encoded.is_closed() {
                 pcm.recycle(frame);
@@ -927,7 +930,7 @@ fn encode_audio(
                     let mut data = {
                         let mut pool = encoded_pool.lock().unwrap_or_else(PoisonError::into_inner);
                         pool.pop()
-                            .unwrap_or_else(|| Vec::with_capacity(size.max(512)))
+                            .unwrap_or_else(|| Vec::with_capacity(MAX_OPUS_BYTES))
                     };
                     data.clear();
                     data.extend_from_slice(&output[..size]);
@@ -1194,7 +1197,7 @@ mod tests {
         let silence = vec![0_i16; SAMPLES];
         let mut regression_control = encoder().unwrap();
         regression_control.set_dtx(true).unwrap();
-        let mut output = [0; 4000];
+        let mut output = [0; MAX_OPUS_BYTES];
         let dtx_sizes: Vec<usize> = (0..SILENCE_FRAMES)
             .map(|_| regression_control.encode(&silence, &mut output).unwrap())
             .collect();
@@ -1438,7 +1441,7 @@ mod tests {
         for planar in [false, true] {
             let mut framer = FloatPcmFramer::default();
             let mut encoder = encoder().unwrap();
-            let mut encoded = [0_u8; 4000];
+            let mut encoded = [0_u8; MAX_OPUS_BYTES];
             let mut opus_frames = 0_usize;
             let mut payload_bytes = 0_usize;
             let started = Instant::now();
@@ -1472,6 +1475,7 @@ mod tests {
             at: start + Duration::from_secs(seconds),
         };
         let mut adaptive = AdaptiveAudioBitrate::default();
+        assert_eq!(adaptive.observe(sample(100_000, 0)), MAX_AUDIO_KBPS);
         assert_eq!(adaptive.observe(sample(4_000, 0)), 128);
         let mut unconstrained = sample(100, 1);
         unconstrained.constrained = false;
@@ -1480,51 +1484,78 @@ mod tests {
         assert_eq!(adaptive.observe(sample(4_000, 2)), 64);
         assert_eq!(adaptive.observe(sample(4_000, 6)), 64);
         assert_eq!(adaptive.observe(sample(4_000, 7)), 128);
+        unconstrained.at = start + Duration::from_secs(8);
+        assert_eq!(adaptive.observe(unconstrained), 128);
+        unconstrained.at += AdaptiveAudioBitrate::RAISE_DELAY;
+        assert_eq!(adaptive.observe(unconstrained), MAX_AUDIO_KBPS);
     }
 
-    /// Payload + RTP wire rate for adaptive Opus bitrate tiers on loud,
+    /// Payload and IPv6 wire rate for adaptive Opus bitrate tiers on loud,
     /// wideband game-like audio. Run with `--ignored --nocapture`.
     #[test]
     #[ignore = "benchmark"]
     fn bench_adaptive_audio_wire_bytes() {
-        const OVERHEAD: usize = 20 + 8 + 12 + 10;
+        const OVERHEAD: usize = 40 + 8 + crate::udp_transport::UDP_HEADER_LEN + 8;
         const SECONDS: usize = 20;
         let frames = SECONDS * 50;
-        let noise = |frame: usize, state: &mut u32| -> Vec<i16> {
-            (0..SAMPLES / 2)
-                .flat_map(|i| {
-                    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    let noise = ((*state >> 16) as i16).wrapping_div(3);
-                    let t = (frame * SAMPLES / 2 + i) as f64 / 48_000.0;
-                    let tone = (2_000.0 * (t * 220.0 * std::f64::consts::TAU).sin()) as i16;
-                    let left = noise.saturating_add(tone);
-                    let right = noise.saturating_add((tone as i32 * 4 / 5) as i16);
-                    [left, right]
-                })
-                .collect()
+        // A revving engine under bursts of gunfire on alternating sides.
+        // Generate the same stereo scene once for every encoder setting.
+        let mut state = 1_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i16 as f64
         };
-        let mut output = [0; 4000];
-        for kbps in [128, 96, 64, 48] {
+        let scene: Vec<i16> = (0..frames * SAMPLES / 2)
+            .flat_map(|i| {
+                let t = i as f64 / 48_000.0;
+                let rev = t % 2.0;
+                let engine = 4_000.0 * (std::f64::consts::TAU * rev * (80.0 + 40.0 * rev)).sin();
+                let burst = if rev < 0.6 {
+                    (-35.0 * (rev % 0.1)).exp()
+                } else {
+                    0.0
+                };
+                let shot = noise() * burst * 0.7;
+                let near = (engine + shot + noise() * 0.12) as i16;
+                let far = (engine + shot * 0.3 + noise() * 0.12) as i16;
+                if t % 4.0 < 2.0 {
+                    [near, far]
+                } else {
+                    [far, near]
+                }
+            })
+            .collect();
+        let mut output = [0; MAX_OPUS_BYTES];
+        for kbps in [MAX_AUDIO_KBPS, 128, 96, 64, 48] {
             let mut encoder = encoder_with_bitrate(kbps).unwrap();
-            let mut local_state = 1_u32;
+            let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+            let mut decoded = [0; SAMPLES];
             let mut payload = 0;
-            for frame in 0..frames {
-                payload += encoder
-                    .encode(&noise(frame, &mut local_state), &mut output)
-                    .unwrap();
+            let mut peak = 0;
+            for frame in scene.chunks_exact(SAMPLES) {
+                let size = encoder.encode(frame, &mut output).unwrap();
+                assert_eq!(
+                    decoder
+                        .decode(&output[..size], &mut decoded, false)
+                        .unwrap(),
+                    SAMPLES / 2
+                );
+                peak = peak.max(size);
+                payload += size;
             }
             let wire = payload + frames * OVERHEAD;
             println!(
-                "{kbps}kbps target: payload {:.1} kbps, wire {:.1} kbps",
+                "{kbps}kbps target: payload {:.1} kbps, wire {:.1} kbps, peak {} bytes",
                 payload as f64 * 8.0 / SECONDS as f64 / 1000.0,
                 wire as f64 * 8.0 / SECONDS as f64 / 1000.0,
+                peak + OVERHEAD,
             );
         }
     }
 
     #[test]
     fn encodes_silence_as_opus() {
-        let mut output = [0; 4000];
+        let mut output = [0; MAX_OPUS_BYTES];
         assert!(
             encoder()
                 .unwrap()
@@ -1566,7 +1597,7 @@ mod tests {
         let (capture, pcm) = capture().unwrap();
         let pid = capture.child.id().unwrap();
         let mut encoder = encoder().unwrap();
-        let mut output = [0; 4000];
+        let mut output = [0; MAX_OPUS_BYTES];
         let mut frames = 0;
         let mut energy = 0_u64;
         while frames < 50 {
