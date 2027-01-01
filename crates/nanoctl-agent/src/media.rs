@@ -31,6 +31,10 @@ use std::time::{Duration, Instant};
 #[path = "linux_damage.rs"]
 mod linux_damage;
 
+#[cfg(windows)]
+#[path = "av2_encoder.rs"]
+pub(crate) mod av2_encoder;
+
 #[cfg(feature = "svt-av1")]
 #[path = "svt_av1_encoder.rs"]
 mod svt_av1_encoder;
@@ -3117,6 +3121,15 @@ impl EncoderBackend {
     fn activate_next(&mut self, mut last_error: Option<anyhow::Error>) -> Result<()> {
         if last_error.is_some() {
             invalidate_encoder_probe_cache();
+        }
+        #[cfg(windows)]
+        if self.settings.codec == VideoCodec::Av2 && last_error.is_none() {
+            self.active = Some(ActiveEncoder {
+                hardware: None,
+                encoder: Box::new(av2_encoder::Encoder::new(self.settings)?),
+                needs_initial_idr: true,
+            });
+            return Ok(());
         }
         // Some drivers support only one active hardware session.
         self.active.take();

@@ -183,6 +183,13 @@ async fn select_udp_bind_ip(state: &Arc<ServerState>) -> Result<std::net::IpAddr
     crate::udp_transport::select_bind_ip(&node.ips, loopback)
 }
 
+#[cfg(all(windows, feature = "media", feature = "udp"))]
+fn av2_requested(control: bool, codecs: &[String]) -> bool {
+    control
+        && codecs.first().is_some_and(|id| id == "av2")
+        && crate::media::av2_encoder::available()
+}
+
 #[cfg(feature = "udp")]
 #[allow(clippy::too_many_arguments)]
 async fn start_udp_session(
@@ -198,7 +205,13 @@ async fn start_udp_session(
     let bind_ip = select_udp_bind_ip(state).await?;
     #[cfg(feature = "media")]
     crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
-    let codec = if software_av1 && codecs.iter().any(|id| id.eq_ignore_ascii_case("av1")) {
+    #[cfg(all(windows, feature = "media"))]
+    let experimental = av2_requested(control, codecs).then_some(crate::codec::VideoCodec::Av2);
+    #[cfg(not(all(windows, feature = "media")))]
+    let experimental: Option<crate::codec::VideoCodec> = None;
+    let codec = if let Some(selected) = experimental {
+        selected
+    } else if software_av1 && codecs.iter().any(|id| id.eq_ignore_ascii_case("av1")) {
         crate::codec::VideoCodec::Av1
     } else {
         crate::udp_transport::negotiate_codec(codecs)?
@@ -1212,6 +1225,14 @@ async fn session(
 
     #[allow(unused_mut)]
     let mut info = state.info(&identity, control).await;
+    #[cfg(all(windows, feature = "media", feature = "udp"))]
+    if udp_offer
+        .as_ref()
+        .is_some_and(|offer| av2_requested(control, &offer.codecs))
+        && let Some(codecs) = info["capabilities"]["codecs"].as_array_mut()
+    {
+        codecs.push(json!("av2"));
+    }
     // The viewer must explicitly opt in. Never add CPU AV1 to global capabilities.
     #[cfg(feature = "svt-av1")]
     let software_av1 = if control

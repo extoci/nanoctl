@@ -87,6 +87,7 @@ fn codec_id(codec: VideoCodec) -> u32 {
     match codec {
         VideoCodec::H264 => 0,
         VideoCodec::Hevc => 1,
+        VideoCodec::Av2 => unreachable!("Vulkan AV2 uses a dedicated backend"),
         VideoCodec::Av1 => 2,
     }
 }

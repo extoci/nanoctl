@@ -24,6 +24,9 @@ struct Element {
 }
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const AV2: &str = "av2-vulkan";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const NVENC_AV1: &str = "nvenc-av1";
 
 #[cfg(all(windows, feature = "media"))]
@@ -70,6 +73,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: AV2,
+        title: "Stream AV2 with Vulkan",
+        description: "Install the experimental AV2 worker on both Windows PCs, then choose AV2 in the viewer. Auto never uses it.",
+        tradeoff: "Shader compilation can delay startup. Encoding competes with games for GPU time and decoding uses the viewer CPU.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

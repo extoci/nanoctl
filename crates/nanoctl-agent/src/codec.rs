@@ -12,6 +12,8 @@ pub enum VideoCodec {
     H264,
     Hevc,
     Av1,
+    #[cfg(all(windows, feature = "media"))]
+    Av2,
 }
 
 impl VideoCodec {
@@ -22,6 +24,8 @@ impl VideoCodec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            #[cfg(all(windows, feature = "media"))]
+            Self::Av2 => "av2",
             Self::Av1 => "av1",
         }
     }
@@ -41,6 +45,8 @@ impl VideoCodec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            #[cfg(all(windows, feature = "media"))]
+            Self::Av2 => "AV2",
             Self::Av1 => "AV1",
         }
     }
@@ -552,6 +558,8 @@ pub fn prepare_access_unit(codec: VideoCodec, bytes: &mut Vec<u8>) -> bool {
             |h| (16..=21).contains(&((h >> 1) & 0x3f)),
             |h| (h >> 1) & 0x3f == 38,
         ),
+        #[cfg(all(windows, feature = "media"))]
+        VideoCodec::Av2 => is_keyframe(codec, bytes),
         VideoCodec::Av1 => prepare_av1_access_unit(bytes)
             .is_ok_and(|info| info.sequence_header.is_some() && info.coded_keyframe),
     }
@@ -564,6 +572,8 @@ pub fn prepare_access_unit(codec: VideoCodec, bytes: &mut Vec<u8>) -> bool {
 pub fn is_coded_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 | VideoCodec::Hevc => is_keyframe(codec, bytes),
+        #[cfg(all(windows, feature = "media"))]
+        VideoCodec::Av2 => is_keyframe(codec, bytes),
         VideoCodec::Av1 => av1_summary(bytes).is_ok_and(|summary| summary.key_frame),
     }
 }
@@ -592,6 +602,8 @@ pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
             .is_ok()
                 && key
         }
+        #[cfg(all(windows, feature = "media"))]
+        VideoCodec::Av2 => matches!(bytes, [1, _, ..]),
         VideoCodec::Av1 => {
             av1_summary(bytes).is_ok_and(|summary| summary.sequence_header && summary.key_frame)
         }
@@ -626,6 +638,8 @@ pub fn has_parameter_sets(codec: VideoCodec, bytes: &[u8]) -> bool {
                 && sps
                 && pps
         }
+        #[cfg(all(windows, feature = "media"))]
+        VideoCodec::Av2 => is_keyframe(codec, bytes),
         VideoCodec::Av1 => av1_summary(bytes).is_ok_and(|summary| summary.sequence_header),
     }
 }
@@ -657,6 +671,12 @@ pub fn validate_initial_access_unit(codec: VideoCodec, bytes: &[u8]) -> Result<(
             })?;
             if !(irap && vps && sps && pps) {
                 bail!("first HEVC access unit did not contain IRAP, VPS, SPS and PPS");
+            }
+        }
+        #[cfg(all(windows, feature = "media"))]
+        VideoCodec::Av2 => {
+            if !is_keyframe(codec, bytes) {
+                bail!("missing AV2 random access frame");
             }
         }
         VideoCodec::Av1 => {

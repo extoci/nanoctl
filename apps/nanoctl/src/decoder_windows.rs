@@ -47,13 +47,18 @@ const HELD_TOO_LONG: u32 = 8;
 const STEP: i64 = 10_000;
 
 pub use crate::low_delay::Codec;
+#[path = "../../../labs/av2/pipe.rs"]
+mod av2;
+pub use av2::installed as av2_installed;
 
 impl Codec {
     /// The session already removed unsupported and previously failed decoders.
     pub fn negotiate(available: &[String], preference: Option<&str>) -> Self {
         let has = |name: &str| available.iter().any(|c| c.eq_ignore_ascii_case(name));
         let wants = |name: &str| preference.is_some_and(|p| p.eq_ignore_ascii_case(name));
-        if wants("h264") && has("h264") {
+        if wants("av2") && has("av2") {
+            Self::Av2
+        } else if wants("h264") && has("h264") {
             Self::H264
         } else if wants("hevc") && has("hevc") {
             Self::Hevc
@@ -71,6 +76,7 @@ impl Codec {
         static HEVC: OnceLock<bool> = OnceLock::new();
         let probe = match self {
             Self::H264 => return true, // OpenH264 is always available.
+            Self::Av2 => return false,
             Self::Av1 => &AV1,
             Self::Hevc => &HEVC,
         };
@@ -189,17 +195,61 @@ impl Decoder {
 
 /// Whether an Annex B access unit holds a picture that needs no earlier ones.
 fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
-    if codec == Codec::Av1 {
+    if matches!(codec, Codec::Av1 | Codec::Av2) {
         return false; // Only the transport keyframe flag applies.
     }
     au.windows(4).any(|w| {
         w[..3] == [0, 0, 1]
             && match codec {
-                Codec::Av1 => unreachable!(),
+                Codec::Av1 | Codec::Av2 => unreachable!(),
                 Codec::H264 => w[3] & 0x1f == 5,
                 Codec::Hevc => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
             }
     })
+}
+
+fn decode_av2(
+    packets: mpsc::Receiver<Packet>,
+    out: &mpsc::Sender<Result<SendFrame, String>>,
+) -> Result<()> {
+    use std::io::Read;
+    let mut worker = av2::Pipe::spawn("decode")?;
+    for packet in packets {
+        let Some((&flag, unit)) = packet.au.split_first() else {
+            continue;
+        };
+        anyhow::ensure!(
+            flag <= 1 && !unit.is_empty() && unit.len() <= 32 * 1024 * 1024,
+            "invalid AV2 unit"
+        );
+        worker.start(3, &[unit.len() as u32], unit)?;
+        let w = worker.number()?;
+        let h = worker.number()?;
+        anyhow::ensure!(
+            (16..=8192).contains(&w) && (16..=8192).contains(&h) && (w | h) & 1 == 0,
+            "invalid AV2 dimensions"
+        );
+        let n = (w * h) as usize;
+        let mut y = vec![0; n];
+        let mut uv = vec![0; n / 2];
+        worker.output.read_exact(&mut y)?;
+        worker.output.read_exact(&mut uv)?;
+        worker.finish()?;
+        let picture = Picture::Bytes(ByteFrame::new(
+            w,
+            h,
+            Format::Nv12Video,
+            ColorInfo::default(),
+            [y, uv],
+        ));
+        if out
+            .send(Ok(SendFrame::new(picture, packet.done(0, false))))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn work(
@@ -208,6 +258,12 @@ fn work(
     recycle: mpsc::SyncSender<Vec<u8>>,
     out: mpsc::Sender<Result<SendFrame, String>>,
 ) {
+    if codec == Codec::Av2 {
+        if let Err(error) = decode_av2(packets, &out) {
+            let _ = out.send(Err(format!("AV2 decoder failed. {error:#}")));
+        }
+        return;
+    }
     let mut hardware = match Hardware::new(codec) {
         Ok(hardware) => Some(hardware),
         Err(error) if codec != Codec::H264 => {
@@ -323,6 +379,7 @@ impl Hardware {
             let profile = match codec {
                 Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
                 Codec::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+                Codec::Av2 => unreachable!("AV2 uses dav2d"),
                 Codec::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
             };
             let video: ID3D11VideoDevice = device.cast()?;
@@ -344,7 +401,9 @@ impl Hardware {
             let transform = transform(codec)?;
             let attributes = transform.GetAttributes()?;
             if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                return Err(anyhow!("The installed decoder does not use the graphics card"));
+                return Err(anyhow!(
+                    "The installed decoder does not use the graphics card"
+                ));
             }
             // Show each picture as soon as it is ready instead of holding some back.
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -360,10 +419,7 @@ impl Hardware {
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
-            input.SetUINT32(
-                &MF_MT_INTERLACE_MODE,
-                MFVideoInterlace_Progressive.0 as u32,
-            )?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             // The real size replaces this one as soon as the first picture arrives.
             input.SetUINT64(&MF_MT_FRAME_SIZE, 1920 << 32 | 1080)?;
             input.SetUINT64(&MF_MT_FRAME_RATE, 60 << 32 | 1)?;
@@ -443,7 +499,7 @@ impl Hardware {
         if self.mark_end {
             // An access unit delimiter belongs to the next picture, so it completes this one.
             packet.au.extend_from_slice(match self.codec {
-                Codec::Av1 => &[],
+                Codec::Av1 | Codec::Av2 => &[],
                 Codec::H264 => &[0, 0, 0, 1, 0x09, 0xf0],
                 Codec::Hevc => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
             });
@@ -567,6 +623,7 @@ fn subtype(codec: Codec) -> windows::core::GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
         Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av2 => unreachable!("AV2 uses dav2d"),
         Codec::Av1 => MFVideoFormat_AV1,
     }
 }
@@ -574,8 +631,7 @@ fn subtype(codec: Codec) -> windows::core::GUID {
 unsafe fn transform(codec: Codec) -> Result<IMFTransform> {
     unsafe {
         if codec == Codec::H264
-            && let Ok(found) =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+            && let Ok(found) = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
         {
             return Ok(found);
         }
@@ -657,7 +713,10 @@ mod tests {
 
     #[test]
     fn only_a_complete_picture_restarts_the_stream() {
-        assert!(starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 1]));
+        assert!(starts_fresh(
+            Codec::H264,
+            &[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 1]
+        ));
         assert!(!starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x41, 9]));
         assert!(starts_fresh(Codec::Hevc, &[0, 0, 1, 19 << 1, 1]));
         assert!(!starts_fresh(Codec::Hevc, &[0, 0, 1, 1 << 1, 1]));

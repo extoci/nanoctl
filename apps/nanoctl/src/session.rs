@@ -667,10 +667,16 @@ fn codec_id(codec: Codec) -> &'static str {
         Codec::H264 => "h264",
         Codec::Hevc => "hevc",
         Codec::Av1 => "av1",
+        #[cfg(windows)]
+        Codec::Av2 => "av2",
     }
 }
 
 fn codec_from_str(name: &str) -> Option<Codec> {
+    #[cfg(windows)]
+    if name == "av2" {
+        return Some(Codec::Av2);
+    }
     if name.eq_ignore_ascii_case("av1") {
         return Some(Codec::Av1);
     }
@@ -725,7 +731,16 @@ fn local_codec_names() -> Vec<String> {
 }
 
 fn offered_codecs(preference: Option<&str>, failed: &FailedCodecs) -> Vec<&'static str> {
-    let available = failed.available(&local_codec_names());
+    let names = local_codec_names();
+    #[cfg(windows)]
+    let names = {
+        let mut names = names;
+        if preference == Some("av2") && crate::decoder::av2_installed() {
+            names.push("av2".into());
+        }
+        names
+    };
+    let available = failed.available(&names);
     requested_codec_order(&available, Codec::negotiate(&available, preference))
 }
 
@@ -1681,6 +1696,9 @@ async fn connect_once_with_direct_udp(
         .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let _ = events.send(Event::ActiveCodec(codec_id(codec))).await;
     let notice = match (settings.codec.as_deref(), codec) {
+        #[cfg(windows)]
+        (Some("av2"), Codec::Av2) => Some("Experimental AV2. CPU decoding is active."),
+        (Some("av2"), _) => Some("AV2 unavailable. Using a fallback format."),
         (Some("av1"), Codec::Hevc) => Some("AV1 unavailable. Using HEVC."),
         (Some("av1"), Codec::H264) => Some("AV1 unavailable. Using H.264."),
         _ => None,
