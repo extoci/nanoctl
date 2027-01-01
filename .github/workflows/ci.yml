@@ -347,6 +347,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Exclude build outputs from Defender
         if: matrix.platform == 'windows'
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
@@ -430,6 +431,7 @@ jobs:
           # of the 10 GB limit.
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Exclude build outputs from Defender
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
