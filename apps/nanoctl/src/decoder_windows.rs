@@ -212,6 +212,7 @@ fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
 }
 
 fn decode_av2(
+    recycle: &mpsc::SyncSender<Vec<u8>>,
     packets: mpsc::Receiver<Packet>,
     out: &mpsc::Sender<Result<SendFrame, String>>,
 ) -> Result<()> {
@@ -249,10 +250,9 @@ fn decode_av2(
             },
             [y, uv],
         ));
-        if out
-            .send(Ok(SendFrame::new(picture, packet.done(0, false))))
-            .is_err()
-        {
+        let timing = packet.done(0, false);
+        let _ = recycle.try_send(packet.au);
+        if out.send(Ok(SendFrame::new(picture, timing))).is_err() {
             break;
         }
     }
@@ -266,7 +266,7 @@ fn work(
     out: mpsc::Sender<Result<SendFrame, String>>,
 ) {
     if codec == Codec::Av2 {
-        if let Err(error) = decode_av2(packets, &out) {
+        if let Err(error) = decode_av2(&recycle, packets, &out) {
             let _ = out.send(Err(format!("AV2 decoder failed. {error:#}")));
         }
         return;
