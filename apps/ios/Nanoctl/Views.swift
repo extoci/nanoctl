@@ -688,9 +688,9 @@ struct SessionView: View {
                 Picker("Preset", selection: Binding(
                     get: { currentPreset },
                     set: { preset in
-                        guard let caps = preset.caps else { return }
-                        desktop.session.maxFps = caps.maxFps
-                        desktop.session.maxBitrateKbps = caps.maxBitrateKbps
+                        guard preset != .custom else { return }
+                        desktop.session.maxFps = preset.maxFps
+                        desktop.session.maxBitrateKbps = nil
                         desktop.update()
                     }
                 )) {

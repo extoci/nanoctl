@@ -1652,20 +1652,14 @@ fn picture(v: &Viewer) -> El {
     if let Some((notice, _)) = v.encoder_notice {
         body = body.child(hint(notice));
     }
-    for (i, (name, about)) in PRESETS
-        .iter()
-        .map(|p| p.0)
-        .zip(["Fit this window", "Smooth, 20 Mbps", "60 fps, 10 Mbps"])
-        .enumerate()
-    {
+    for (name, about, fps) in PRESETS {
         body = body.child(option(name, about, p.preset() == name).on_press(
             move |s: &mut State, _: &mut Tx| {
-                let (_, fps, kbps) = PRESETS[i];
                 pick(s, |choices| {
                     choices.picture.full_resolution = false;
                     choices.picture.resolution = None;
                     choices.picture.fps = fps;
-                    choices.picture.kbps = kbps;
+                    choices.picture.kbps = None;
                 })
             },
         ));
