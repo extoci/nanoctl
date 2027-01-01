@@ -151,6 +151,7 @@ fn advanced_probe_uses_the_native_factory_and_validates_before_drop() {
         codec: VideoCodec::Hevc,
         h264_high: false,
         h264_cabac: false,
+        full_color: false,
         bitrate_kbps: 1_000,
         max_fps: 30,
         latency_mode: LatencyMode::Balanced,

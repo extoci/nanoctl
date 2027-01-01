@@ -1584,6 +1584,9 @@ struct EncoderSettings {
     codec: VideoCodec,
     h264_high: bool,
     h264_cabac: bool,
+    /// The `full-color` Lab is on and the viewer shows 4:4:4. Only NVENC on Windows uses it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    full_color: bool,
     bitrate_kbps: u32,
     max_fps: u16,
     latency_mode: LatencyMode,
@@ -1651,12 +1654,24 @@ const HARDWARE_BACKENDS: &[HardwareBackend] = &[
         codecs: [H264, Hevc]
     ),
     #[cfg(target_os = "windows")]
-    hardware_backend!(
-        "nvenc",
-        "NVIDIA NVENC (D3D11)",
-        crate::windows_nvenc::WindowsNvencEncoder,
-        codecs: [H264, Hevc, Av1]
-    ),
+    HardwareBackend {
+        id: "nvenc",
+        name: "NVIDIA NVENC (D3D11)",
+        codecs: &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+        open: |settings, dimensions| {
+            Ok(Box::new(
+                crate::windows_nvenc::WindowsNvencEncoder::with_codec(
+                    settings.codec,
+                    settings.h264_high,
+                    settings.bitrate_kbps,
+                    settings.max_fps,
+                    settings.latency_mode,
+                    dimensions,
+                    settings.full_color,
+                )?,
+            ))
+        },
+    },
     #[cfg(target_os = "windows")]
     hardware_backend!(
         "media-foundation",
@@ -2417,6 +2432,7 @@ impl CaptureEncoder {
         codec: VideoCodec,
         h264_high: bool,
         h264_cabac: bool,
+        full_color: bool,
         stats: Arc<PipelineStats>,
     ) -> Result<Self> {
         let monitors = Monitor::all().context("screen capture is unavailable")?;
@@ -2440,6 +2456,7 @@ impl CaptureEncoder {
             codec,
             h264_high,
             h264_cabac,
+            full_color,
             bitrate_kbps: max_bitrate_kbps,
             max_fps,
             latency_mode,
@@ -2523,6 +2540,7 @@ impl CaptureEncoder {
         codec: VideoCodec,
         h264_high: bool,
         h264_cabac: bool,
+        full_color: bool,
     ) -> Result<Self> {
         let (initial_width, initial_height) =
             fit_dimensions(source_width, source_height, max_width, max_height);
@@ -2531,6 +2549,7 @@ impl CaptureEncoder {
                 codec,
                 h264_high,
                 h264_cabac,
+                full_color,
                 bitrate_kbps: max_bitrate_kbps,
                 max_fps,
                 latency_mode,
@@ -3093,6 +3112,7 @@ impl EncoderBackend {
                 codec: VideoCodec::H264,
                 h264_high: false,
                 h264_cabac: false,
+                full_color: false,
                 bitrate_kbps,
                 max_fps,
                 latency_mode,
@@ -3307,6 +3327,7 @@ impl EncoderBackend {
             codec: VideoCodec::H264,
             h264_high: false,
             h264_cabac: false,
+            full_color: false,
             bitrate_kbps,
             max_fps,
             latency_mode,
@@ -4336,6 +4357,7 @@ fn probe_encoder_with(
         codec: VideoCodec::H264,
         h264_high: false,
         h264_cabac: false,
+        full_color: false,
         bitrate_kbps: 1_000,
         max_fps: 30,
         latency_mode: LatencyMode::Balanced,
@@ -4519,6 +4541,7 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
                 codec,
                 h264_high: false,
                 h264_cabac: false,
+                full_color: false,
                 bitrate_kbps: 1_000,
                 max_fps: 30,
                 latency_mode: LatencyMode::Balanced,
@@ -5276,6 +5299,7 @@ pub fn run_smoke(
         VideoCodec::H264,
         std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
         std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
+        false,
         Arc::default(),
     )?;
     if measure_psnr {
@@ -5595,6 +5619,7 @@ pub fn run_bench(
         codec,
         false,
         false,
+        false,
     )?;
     if measure_psnr {
         encoder.enable_psnr_probe()?;
@@ -5752,6 +5777,7 @@ pub struct VideoQuality {
     pub codec: VideoCodec,
     pub h264_high: bool,
     pub h264_cabac: bool,
+    pub full_color: bool,
 }
 
 /// Owns both halves of the capture pipeline so shutdown can wait for the blocking worker to
@@ -5969,6 +5995,7 @@ fn spawn_video_inner(
                             quality.codec,
                             quality.h264_high,
                             quality.h264_cabac,
+                            quality.full_color,
                         )?
                     }
                     None => CaptureEncoder::primary(
@@ -5981,6 +6008,7 @@ fn spawn_video_inner(
                         quality.codec,
                         quality.h264_high,
                         quality.h264_cabac,
+                        quality.full_color,
                         producer_stats.clone(),
                     )?,
                 };
@@ -8150,6 +8178,7 @@ mod tests {
                     VideoCodec::H264,
                     false,
                     false,
+                    false,
                 )
                 .unwrap();
                 let full_damage = super::DirtyRect {
@@ -8571,6 +8600,7 @@ mod tests {
             EncoderPreference::Hardware,
             VideoCodec::H264,
             true,
+            false,
             false,
             stats.clone(),
         )
@@ -9216,6 +9246,7 @@ mod tests {
         codec: crate::codec::VideoCodec::H264,
         h264_high: false,
         h264_cabac: false,
+        full_color: false,
         bitrate_kbps: 4_000,
         max_fps: 30,
         latency_mode: LatencyMode::Balanced,

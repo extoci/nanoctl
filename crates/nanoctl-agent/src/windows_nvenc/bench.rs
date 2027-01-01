@@ -31,9 +31,10 @@ pub(crate) fn compare(
         (SceneKind::TextScroll, [true, false]),
     ] {
         for lab in order {
-            let options = Av1Options {
+            let options = SessionOptions {
                 quality: lab && !events,
                 events: lab && events,
+                full_color: false,
             };
             let mut encoder = WindowsNvencEncoder::open(
                 VideoCodec::Av1,
@@ -55,7 +56,7 @@ pub(crate) fn compare(
             let mut stream = Vec::new();
             for index in 0..FRAMES {
                 let image = RgbaFrame::from_raw(WIDTH, HEIGHT, content.next_frame()).unwrap();
-                encoder.upload_cpu_nv12(&image, PixelFormat::Rgba)?;
+                encoder.upload_cpu(&image, PixelFormat::Rgba)?;
                 let before = unsafe { nanoctl_win_nvenc_thread_cycles() };
                 let start = Instant::now();
                 let mut frame = encoder.encode_registered_surface(WIDTH, HEIGHT)?;

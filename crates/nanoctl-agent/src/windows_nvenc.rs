@@ -17,7 +17,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::core::Interface;
 
 use crate::codec::VideoCodec;
@@ -34,7 +36,7 @@ unsafe extern "C" {
     fn nanoctl_win_nvenc_probe() -> c_int;
     fn nanoctl_win_nvenc_open(
         d3d11_device: *mut c_void,
-        d3d11_nv12_texture: *mut c_void,
+        d3d11_texture: *mut c_void,
         codec: u32,
         h264_high: u32,
         width: u32,
@@ -44,6 +46,7 @@ unsafe extern "C" {
         quality: u32,
         av1_lab: u32,
         events: u32,
+        full_color: u32,
         error: *mut c_char,
         len: usize,
     ) -> *mut c_void;
@@ -114,11 +117,11 @@ impl Drop for MappedUpload<'_> {
 
 struct NvencSession {
     handle: NonNull<c_void>,
-    // Keep the registered D3D11 NV12 texture and owning device alive until
+    // Keep the registered D3D11 input texture and owning device alive until
     // `nanoctl_win_nvenc_close` finishes unregistering and destroying the session.
-    nv12_texture: ID3D11Texture2D,
-    nv12_output_view: CachedOutputView,
-    cpu_staging_nv12: Option<ID3D11Texture2D>,
+    input_texture: ID3D11Texture2D,
+    input_view: CachedOutputView,
+    cpu_staging: Option<ID3D11Texture2D>,
     encode_device: Arc<GpuDevice>,
     capture_device: Option<Arc<GpuDevice>>,
     width: u32,
@@ -132,14 +135,26 @@ impl Drop for NvencSession {
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-struct Av1Options {
+struct SessionOptions {
     quality: bool,
     events: bool,
+    /// 4:4:4 chroma from a BGRA input texture, HEVC only.
+    full_color: bool,
+}
+
+impl SessionOptions {
+    fn input_format(self) -> DXGI_FORMAT {
+        if self.full_color {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            DXGI_FORMAT_NV12
+        }
+    }
 }
 
 pub struct WindowsNvencEncoder {
     codec: VideoCodec,
-    options: Av1Options,
+    options: SessionOptions,
     h264_high: bool,
     session: Option<NvencSession>,
     gpu_retry: GpuRetry,
@@ -159,6 +174,7 @@ impl WindowsNvencEncoder {
         max_fps: u16,
         latency_mode: LatencyMode,
         dimensions: (u32, u32),
+        full_color: bool,
     ) -> Result<Self> {
         let lab =
             codec == VideoCodec::Av1 && crate::labs::active().contains(crate::labs::NVENC_AV1);
@@ -169,10 +185,11 @@ impl WindowsNvencEncoder {
             max_fps,
             latency_mode,
             dimensions,
-            Av1Options {
+            SessionOptions {
                 quality: lab,
                 events: codec == VideoCodec::Av1
                     && crate::labs::active().contains(crate::labs::NVENC_EVENTS),
+                full_color: full_color && codec == VideoCodec::Hevc,
             },
         )
     }
@@ -184,7 +201,7 @@ impl WindowsNvencEncoder {
         max_fps: u16,
         latency_mode: LatencyMode,
         (probe_width, probe_height): (u32, u32),
-        options: Av1Options,
+        options: SessionOptions,
     ) -> Result<Self> {
         if unsafe { nanoctl_win_nvenc_probe() } == 0 {
             bail!("nvEncodeAPI64.dll (>= 12.1) is not available on this host");
@@ -220,18 +237,18 @@ impl WindowsNvencEncoder {
         // Release the previous session before opening a new one so single-session
         // or session-limited consumer GPUs do not hold two sessions concurrently.
         self.session = None;
-        let nv12_texture = encode_device.create_texture(
-            width,
-            height,
-            DXGI_FORMAT_NV12,
-            D3D11_BIND_RENDER_TARGET.0 as u32,
-        )?;
         let mut error = [0 as c_char; ERROR_BUFFER_LEN];
-        let mut open = |options: Av1Options| {
+        let mut open = |options: SessionOptions| {
+            let texture = encode_device.create_texture(
+                width,
+                height,
+                options.input_format(),
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )?;
             let handle = unsafe {
                 nanoctl_win_nvenc_open(
                     encode_device.device().as_raw(),
-                    nv12_texture.as_raw(),
+                    texture.as_raw(),
                     codec_id(self.codec),
                     u32::from(self.h264_high),
                     width,
@@ -241,11 +258,14 @@ impl WindowsNvencEncoder {
                     quality_level(self.latency_mode),
                     u32::from(options.quality),
                     u32::from(options.events),
+                    u32::from(options.full_color),
                     error.as_mut_ptr(),
                     error.len(),
                 )
             };
-            NonNull::new(handle).ok_or_else(|| anyhow!("{}", c_error(&error)))
+            NonNull::new(handle)
+                .map(|handle| (handle, texture))
+                .ok_or_else(|| anyhow!("{}", c_error(&error)))
         };
         let mut result = open(self.options);
         if let Err(error) = &result
@@ -262,7 +282,22 @@ impl WindowsNvencEncoder {
             self.options.quality = false;
             result = open(self.options);
         }
-        let handle = result?;
+        if let Err(error) = &result
+            && self.options.full_color
+        {
+            tracing::warn!(%error, "4:4:4 Lab unavailable, using 4:2:0");
+            self.options.full_color = false;
+            result = open(self.options);
+        }
+        let (handle, input_texture) = result?;
+        if self.codec == VideoCodec::Hevc {
+            tracing::info!(
+                full_color = self.options.full_color,
+                width,
+                height,
+                "NVENC HEVC session"
+            );
+        }
         if self.codec == VideoCodec::Av1 {
             tracing::info!(
                 lab = self.options.quality,
@@ -274,9 +309,9 @@ impl WindowsNvencEncoder {
         }
         self.session = Some(NvencSession {
             handle,
-            nv12_texture,
-            nv12_output_view: Mutex::new(None),
-            cpu_staging_nv12: None,
+            input_texture,
+            input_view: Mutex::new(None),
+            cpu_staging: None,
             encode_device,
             capture_device,
             width,
@@ -332,14 +367,14 @@ impl WindowsNvencEncoder {
         })
     }
 
-    fn upload_cpu_nv12(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<()> {
+    fn upload_cpu(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<()> {
         let width = image.width();
         let height = image.height();
         let session = self
             .session
             .as_mut()
             .context("Windows NVENC session is not initialized")?;
-        let staging = match session.cpu_staging_nv12.as_ref() {
+        let staging = match session.cpu_staging.as_ref() {
             Some(tex) => tex.clone(),
             None => {
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -347,7 +382,7 @@ impl WindowsNvencEncoder {
                     Height: height,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: self.options.input_format(),
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -363,23 +398,63 @@ impl WindowsNvencEncoder {
                         .encode_device
                         .device()
                         .CreateTexture2D(&desc, None, Some(&mut created))
-                        .context("cannot allocate NV12 staging texture for NVENC CPU upload")?;
+                        .context("cannot allocate a staging texture for NVENC CPU upload")?;
                 }
-                let created =
-                    created.context("NV12 staging texture creation returned no texture")?;
-                session.cpu_staging_nv12 = Some(created.clone());
+                let created = created.context("staging texture creation returned no texture")?;
+                session.cpu_staging = Some(created.clone());
                 created
             }
         };
         let _guard = session.encode_device.lock_context();
-        upload_nv12_texture(
+        let upload = if self.options.full_color {
+            upload_bgra_texture
+        } else {
+            upload_nv12_texture
+        };
+        upload(
             session.encode_device.context(),
             &staging,
-            &session.nv12_texture,
+            &session.input_texture,
             image,
             format,
         )
     }
+}
+
+/// Keeps every pixel's own color, for NVENC to encode as 4:4:4.
+fn upload_bgra_texture(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    destination: &ID3D11Texture2D,
+    image: &RgbaFrame<'_>,
+    format: PixelFormat,
+) -> Result<()> {
+    let row_bytes = image.width() as usize * 4;
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .context("cannot map BGRA staging texture for NVENC")?;
+        let upload = MappedUpload { context, staging };
+        let pitch = mapped.RowPitch as usize;
+        let dst = mapped.pData as *mut u8;
+        if dst.is_null() || pitch < row_bytes {
+            bail!("BGRA staging texture has invalid row pitch");
+        }
+        for (y, row) in image.as_raw().chunks_exact(row_bytes).enumerate() {
+            let out = dst.add(y * pitch);
+            std::ptr::copy_nonoverlapping(row.as_ptr(), out, row_bytes);
+            if format == PixelFormat::Rgba {
+                for pixel in slice::from_raw_parts_mut(out, row_bytes).chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
+        }
+        drop(upload);
+        context.CopyResource(destination, staging);
+        context.Flush();
+    }
+    Ok(())
 }
 
 fn upload_nv12_texture(
@@ -496,7 +571,7 @@ impl FrameEncoder for WindowsNvencEncoder {
                 .map_or_else(GpuDevice::create, Ok)?;
             self.open_session(device, None, width, height)?;
         }
-        self.upload_cpu_nv12(image, format)?;
+        self.upload_cpu(image, format)?;
         self.encode_registered_surface(width, height)
     }
 
@@ -564,11 +639,11 @@ impl WindowsNvencEncoder {
             .session
             .as_mut()
             .context("Windows NVENC session is unavailable")?;
-        gpu.convert_to_nv12_on(
+        gpu.convert_on(
             &session.encode_device,
-            &session.nv12_texture,
+            &session.input_texture,
             (target_width, target_height),
-            &session.nv12_output_view,
+            &session.input_view,
         )?;
         session.capture_device.get_or_insert(capture_device);
         self.encode_registered_surface(target_width, target_height)
@@ -663,7 +738,7 @@ mod tests {
     fn test_encoder_shell() -> WindowsNvencEncoder {
         WindowsNvencEncoder {
             codec: VideoCodec::Av1,
-            options: Av1Options::default(),
+            options: SessionOptions::default(),
             h264_high: false,
             session: None,
             gpu_retry: GpuRetry::default(),
@@ -882,6 +957,7 @@ mod tests {
                 60,
                 LatencyMode::Responsiveness,
                 (w, h),
+                false,
             )
             .expect("WindowsNvencEncoder::with_codec");
             let probe_device = enc.session.as_ref().unwrap().encode_device.clone();

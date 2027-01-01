@@ -192,6 +192,7 @@ pub(crate) fn spawn_media_udp(
             codec: session.video_codec(),
             h264_high: session.h264_high(),
             h264_cabac: session.h264_cabac(),
+            full_color: session.full_color,
         },
     )
 }

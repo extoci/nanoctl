@@ -112,6 +112,7 @@ struct CachedVideoProcessor {
     input_height: u32,
     output_width: u32,
     output_height: u32,
+    output_format: DXGI_FORMAT,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
 }
@@ -377,6 +378,7 @@ impl GpuDevice {
         input_height: u32,
         output_width: u32,
         output_height: u32,
+        output_format: DXGI_FORMAT,
     ) -> Result<(u64, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
         let mut cache = self
             .video_processor
@@ -387,6 +389,7 @@ impl GpuDevice {
             && cached.input_height == input_height
             && cached.output_width == output_width
             && cached.output_height == output_height
+            && cached.output_format == output_format
         {
             return Ok((
                 cached.generation,
@@ -426,13 +429,13 @@ impl GpuDevice {
         };
         let output_caps = unsafe {
             enumerator
-                .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
-                .context("cannot query D3D11 NV12 video output support")?
+                .CheckVideoProcessorFormat(output_format)
+                .context("cannot query D3D11 video output support")?
         };
         if input_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0
             || output_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0
         {
-            bail!("D3D11 video processor does not support BGRA to NV12 conversion");
+            bail!("D3D11 video processor does not support this conversion from BGRA");
         }
         let processor = unsafe {
             self.video_device
@@ -454,7 +457,14 @@ impl GpuDevice {
         // Bitfield layout documented by D3D11_VIDEO_PROCESSOR_COLOR_SPACE:
         // bit 2 clear = BT.601, bits 4..5 = nominal range (1 limited, 2 full).
         let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
-        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
+        // For BGRA output, bit 1 clear = full-range RGB.
+        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: if output_format == DXGI_FORMAT_NV12 {
+                1 << 4
+            } else {
+                0
+            },
+        };
         {
             let _guard = self.lock_context();
             unsafe {
@@ -490,6 +500,7 @@ impl GpuDevice {
             input_height,
             output_width,
             output_height,
+            output_format,
             enumerator: enumerator.clone(),
             processor: processor.clone(),
         });
@@ -574,7 +585,7 @@ impl GpuDevice {
                 std::slice::from_ref(&stream),
             );
             let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
-            result.context("D3D11 BGRA to NV12 conversion failed")?;
+            result.context("D3D11 color conversion failed")?;
             // Flush queued video-processor work so an asynchronous hardware MFT
             // reading this NV12 surface sees the converted frame immediately.
             self.context.Flush();
@@ -582,10 +593,10 @@ impl GpuDevice {
         Ok(())
     }
 
-    /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
-    /// reusing cached video-processor input and output views keyed by device and
+    /// Converts a full-range BGRA texture to limited-range BT.601 NV12, or scales it
+    /// and keeps it BGRA, on the GPU, reusing cached video-processor views keyed by device and
     /// processor generation.
-    pub fn convert_bgra_to_nv12_cached(
+    pub fn convert_bgra_cached(
         &self,
         input: &ID3D11Texture2D,
         (input_width, input_height): (u32, u32),
@@ -594,8 +605,14 @@ impl GpuDevice {
         (output_width, output_height): (u32, u32),
         output_view_cache: &CachedOutputView,
     ) -> Result<()> {
-        let (generation, enumerator, processor) =
-            self.video_processor_for(input_width, input_height, output_width, output_height)?;
+        let output_format = texture_format(output);
+        let (generation, enumerator, processor) = self.video_processor_for(
+            input_width,
+            input_height,
+            output_width,
+            output_height,
+            output_format,
+        )?;
         let device_id = self.device_id();
         let input_view = {
             let mut slot = input_view_cache
@@ -656,6 +673,7 @@ impl GpuDevice {
             input_desc.Height,
             output_desc.Width,
             output_desc.Height,
+            output_desc.Format,
         )?;
         let input_view = self.create_input_view(input, &enumerator)?;
         let output_view = self.create_output_view(output, &enumerator)?;
@@ -900,9 +918,9 @@ impl GpuTexture {
         Ok(opened)
     }
 
-    /// Converts this shared capture texture to NV12 on an independent same-adapter
+    /// Converts this shared capture texture to NV12, or copies it as BGRA, on an independent same-adapter
     /// encoder device, reusing cached video-processor views.
-    pub fn convert_to_nv12_on(
+    pub fn convert_on(
         &self,
         target: &GpuDevice,
         output: &ID3D11Texture2D,
@@ -911,7 +929,13 @@ impl GpuTexture {
     ) -> Result<()> {
         let input = self.texture_for_device(target)?;
         self.with_access(&input, || {
-            target.convert_bgra_to_nv12_cached(
+            if texture_format(output) == DXGI_FORMAT_B8G8R8A8_UNORM
+                && output_dims == (self.width, self.height)
+            {
+                target.copy_texture(output, &input, &[]);
+                return Ok(());
+            }
+            target.convert_bgra_cached(
                 &input,
                 (self.width, self.height),
                 &self.input_view,
@@ -921,6 +945,12 @@ impl GpuTexture {
             )
         })
     }
+}
+
+fn texture_format(texture: &ID3D11Texture2D) -> DXGI_FORMAT {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Format
 }
 
 pub fn gpu_texture_capacity() -> usize {
@@ -1087,7 +1117,7 @@ mod tests {
             }
             capture_tex.copy_from(&upload, &[]).unwrap();
             capture_tex
-                .convert_to_nv12_on(&encode_device, &output, (width, height), &output_view)
+                .convert_on(&encode_device, &output, (width, height), &output_view)
                 .unwrap();
             assert!(texture_is_unshared(&output));
             let gpu_nv12 = encode_device.read_texture(&output).unwrap();
@@ -1279,8 +1309,7 @@ mod tests {
                 while !stop_flag.load(Ordering::Relaxed) {
                     // Keep up to three frames queued, like a game.
                     for _ in 0..3 {
-                        src.convert_to_nv12_on(&target, &dst, (3840, 2160), &view)
-                            .unwrap();
+                        src.convert_on(&target, &dst, (3840, 2160), &view).unwrap();
                     }
                     wait_for_gpu(&target);
                 }
@@ -1309,14 +1338,14 @@ mod tests {
             }
             for _ in 0..20 {
                 cap_tex
-                    .convert_to_nv12_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
+                    .convert_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
                     .unwrap();
             }
             let mut us = Vec::with_capacity(200);
             for _ in 0..200 {
                 let t0 = Instant::now();
                 cap_tex
-                    .convert_to_nv12_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
+                    .convert_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
                     .unwrap();
                 wait_for_gpu(&encode_dev);
                 us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);

@@ -864,6 +864,7 @@ mod tests {
             crate::codec::VideoCodec::H264,
             true,
             true,
+            false,
         )
         .unwrap();
         struct InjectedFrame {
