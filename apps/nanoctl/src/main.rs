@@ -164,7 +164,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if !rune::is_headless()
             && matches!(s.flow.preview, flow::Preview::Live)
             && s.flow.page == Page::Welcome
-            && s.home.restore(&mut s.flow)
+            && s.home.restore(&mut s.flow, now)
         {
             // Setup is done, so later launches open on the computers.
             s.flow.page = Page::Home;
