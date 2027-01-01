@@ -617,29 +617,6 @@ impl EncodeScale {
     }
 }
 
-fn viewport_rate_scale(pixel_ratio: f64) -> f64 {
-    if !pixel_ratio.is_finite() || pixel_ratio >= 1.0 {
-        return 1.0;
-    }
-    // Bitrate needs fall off more slowly than pixel count: the smaller encode has
-    // less redundant area and needs more bits per output pixel to remain transparent
-    // at the physical size the viewer actually renders. The 0.8 exponent was
-    // measured indistinguishable from sqrt scaling at the viewport while using
-    // 22-34% fewer bytes.
-    pixel_ratio.max(0.0).powf(0.8)
-}
-
-fn viewport_scaled_rate(bitrate_kbps: u32, ceiling_kbps: u32, pixel_ratio: f64) -> (u32, u32) {
-    let rate_scale = viewport_rate_scale(pixel_ratio);
-    if rate_scale >= 1.0 {
-        return (bitrate_kbps, ceiling_kbps);
-    }
-    (
-        (f64::from(bitrate_kbps) * rate_scale).round().max(1.0) as u32,
-        (f64::from(ceiling_kbps) * rate_scale).round().max(1.0) as u32,
-    )
-}
-
 #[derive(Debug)]
 struct VideoDeliveryUnavailable;
 
@@ -6067,7 +6044,6 @@ fn spawn_video_inner(
                 producer_stats
                     .target_fps
                     .store(startup.fps, Ordering::Relaxed);
-                let mut viewport_bitrate_scale = 1.0;
                 let mut waiting_since = Instant::now();
                 let mut waiting_for_writer = false;
                 let mut next_frame_id = 0_u32;
@@ -6206,12 +6182,8 @@ fn spawn_video_inner(
                     if udp_backpressure != udp_backpressure_seen {
                         udp_backpressure_seen = udp_backpressure;
                         if let Some(decision) = controller.note_local_backpressure(now) {
-                            let (target_kbps, target_ceiling) = viewport_scaled_rate(
-                                decision.bitrate_kbps,
-                                bitrate_ceiling,
-                                viewport_bitrate_scale,
-                            );
-                            encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
+                            encoder
+                                .apply_bitrate_estimate(decision.bitrate_kbps, bitrate_ceiling)?;
                             fps = decision.fps;
                             pacer.set_fps(fps);
                             forced_keyframe |= scale.apply_feedback(
@@ -6222,7 +6194,7 @@ fn spawn_video_inner(
                             );
                             producer_stats
                                 .target_kbps
-                                .store(target_kbps, Ordering::Relaxed);
+                                .store(decision.bitrate_kbps, Ordering::Relaxed);
                             producer_stats.target_fps.store(fps, Ordering::Relaxed);
                         }
                     }
@@ -6233,12 +6205,10 @@ fn spawn_video_inner(
                         for sample in reports.into_iter().flatten() {
                             last_feedback_at = Some(sample.at);
                             if let Some(decision) = controller.observe(sample) {
-                                let (target_kbps, target_ceiling) = viewport_scaled_rate(
+                                encoder.apply_bitrate_estimate(
                                     decision.bitrate_kbps,
                                     bitrate_ceiling,
-                                    viewport_bitrate_scale,
-                                );
-                                encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
+                                )?;
                                 fps = decision.fps;
                                 pacer.set_fps(fps);
                                 forced_keyframe |= scale.apply_feedback(
@@ -6249,7 +6219,7 @@ fn spawn_video_inner(
                                 );
                                 producer_stats
                                     .target_kbps
-                                    .store(target_kbps, Ordering::Relaxed);
+                                    .store(decision.bitrate_kbps, Ordering::Relaxed);
                                 producer_stats.target_fps.store(fps, Ordering::Relaxed);
                             }
                             let video_decision = controller.decision();
@@ -6282,12 +6252,7 @@ fn spawn_video_inner(
                         }
                         bypassing = limits.unlimited;
                         bitrate_ceiling = ceiling;
-                        let (target_kbps, target_ceiling) = viewport_scaled_rate(
-                            decision.bitrate_kbps,
-                            bitrate_ceiling,
-                            viewport_bitrate_scale,
-                        );
-                        encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
+                        encoder.apply_bitrate_estimate(decision.bitrate_kbps, bitrate_ceiling)?;
                         fps = decision.fps;
                         pacer.set_fps(fps);
                         forced_keyframe |= scale.changed_limits(
@@ -6297,7 +6262,7 @@ fn spawn_video_inner(
                         );
                         producer_stats
                             .target_kbps
-                            .store(target_kbps, Ordering::Relaxed);
+                            .store(decision.bitrate_kbps, Ordering::Relaxed);
                         producer_stats.target_fps.store(fps, Ordering::Relaxed);
                     }
                     let mut switched = false;
@@ -6531,30 +6496,6 @@ fn spawn_video_inner(
                     let (max_width, max_height) = compute_scale.as_ref().map_or(caps, |scaler| {
                         scaler.limits((content_width, content_height), caps)
                     });
-                    let (viewer_fit_width, viewer_fit_height) = fit_dimensions(
-                        content_width,
-                        content_height,
-                        viewer_dimensions.0,
-                        viewer_dimensions.1,
-                    );
-                    let viewport_scale = (f64::from(viewer_fit_width)
-                        * f64::from(viewer_fit_height)
-                        / (f64::from(content_width) * f64::from(content_height)))
-                    .min(1.0);
-                    if (viewport_scale - viewport_bitrate_scale).abs() >= 0.005 {
-                        viewport_bitrate_scale = viewport_scale;
-                        controller.set_rate_scale(viewport_rate_scale(viewport_bitrate_scale));
-                        let decision = controller.decision();
-                        let (target_kbps, target_ceiling) = viewport_scaled_rate(
-                            decision.bitrate_kbps,
-                            bitrate_ceiling,
-                            viewport_bitrate_scale,
-                        );
-                        encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
-                        producer_stats
-                            .target_kbps
-                            .store(target_kbps, Ordering::Relaxed);
-                    }
                     let frame_id = next_frame_id;
                     next_frame_id = next_frame_id.wrapping_add(1);
                     let recording = crate::flight_recorder::enabled();
@@ -7004,7 +6945,7 @@ mod tests {
         ReferenceRecovery, SoftwareEncoder, TimingSample, TimingSamples,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
         bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        video_heartbeat_message,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
@@ -7248,17 +7189,6 @@ mod tests {
         assert_eq!(&heartbeat[..], &[4, 3, 2, 1, 8]);
     }
 
-    #[test]
-    fn viewport_bitrate_scaling_preserves_more_bits_per_pixel() {
-        assert_eq!(viewport_scaled_rate(12_000, 12_000, 1.0), (12_000, 12_000));
-        // 1080p in a 720p viewport has 4/9 of the pixels. The measured 0.8
-        // exponent still gives the smaller encode more bits per visible pixel
-        // than a linear pixel-ratio cut.
-        assert_eq!(
-            viewport_scaled_rate(12_000, 12_000, 4.0 / 9.0),
-            (6_272, 6_272)
-        );
-    }
     use crate::display::{Frame, ImageBuffer, Rgba, RgbaImage};
     use std::time::{Duration, Instant};
 
