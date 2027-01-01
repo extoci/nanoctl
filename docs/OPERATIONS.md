@@ -293,6 +293,21 @@ pixel bytes. Both are zero when the GPU capture path is inactive. Expect
 similar counts in full-screen games and fewer copied bytes when changes
 stay in one area. Use game frame times to check the impact on play.
 
+#### Time frames to the viewer's screen
+
+Frames that arrive just after a screen refresh wait for the next one, and two
+that arrive within one refresh cost a dropped frame. The `display-sync` Element
+on a Windows host holds the exact frame rate cap. Once a second, the Mac app
+measures how long frames waited and asks the host to send up to 1.5 ms sooner
+or later. It aims for frames to be ready 5 ms before a refresh, or 30% of a
+refresh on faster screens. Without a steady rhythm, such as a game running
+below the screen's rate, the Mac app doesn't ask for a change.
+
+Record the same scene twice with **Log everything**, first with the Element off.
+Compare `refresh_wait_us` in the viewer samples. In the detailed events, count
+the decoded frames without a `video.render_commit`. Those never reached the
+screen. `frame_shifts` in the host samples shows that the host took the requests.
+
 ### GPU priority for streaming
 
 While a stream is active on Windows, nanoctl asks the GPU scheduler to run

@@ -406,6 +406,8 @@ pub struct PipelineStats {
     pub native_cpu_fallbacks: AtomicU64,
     shared_cpu_submissions: AtomicU64,
     pub pacer_skips: AtomicU64,
+    /// Schedule changes made for the viewer's screen.
+    pub frame_shifts: AtomicU64,
     pub backpressure_skips: AtomicU64,
     pub udp_backpressure_events: AtomicU64,
     pub last_idr_wire_bytes: AtomicU32,
@@ -443,6 +445,10 @@ impl PipelineStats {
             (
                 "udp_backpressure_events",
                 Some(self.udp_backpressure_events.load(Ordering::Relaxed)),
+            ),
+            (
+                "frame_shifts",
+                Some(self.frame_shifts.load(Ordering::Relaxed)),
             ),
             (
                 "target_fps",
@@ -5949,7 +5955,12 @@ fn spawn_video_inner(
                 let mut display_selection = display_selection;
                 let display_selection_feedback = display_selection_feedback;
                 let mut fps = startup.fps;
+                #[cfg(windows)]
+                let display_sync = crate::labs::active().contains(crate::labs::DISPLAY_SYNC);
+                #[cfg(not(windows))]
                 let mut pacer = DamagePacer::new(fps);
+                #[cfg(windows)]
+                let mut pacer = DamagePacer::new(fps).steady(display_sync);
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
                 // Keep fixed-size benchmarks and normal sessions independent of CPU load.
                 let mut compute_scale = (std::env::var("NANOCTL_ADAPTIVE_RESOLUTION").as_deref()
@@ -6210,6 +6221,10 @@ fn spawn_video_inner(
                                 finish_buffered = false;
                                 damage_since_encode = None;
                                 pacer = DamagePacer::new(fps);
+                                #[cfg(windows)]
+                                {
+                                    pacer = pacer.steady(display_sync);
+                                }
                                 if let Some(scaler) = &mut compute_scale {
                                     *scaler = resolution_scaler::ResolutionScaler::new(fps);
                                 }
@@ -6362,6 +6377,14 @@ fn spawn_video_inner(
                         if finish_only {
                             // Keep the normal schedule for submitting it again.
                             continue;
+                        }
+                    }
+                    #[cfg(windows)]
+                    if display_sync {
+                        let shift = producer_stream.frame_shift_us.swap(0, Ordering::Relaxed);
+                        if shift != 0 {
+                            pacer.shift(shift);
+                            producer_stats.frame_shifts.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     let encode_demand = changed || pending_drain_frames > 0;

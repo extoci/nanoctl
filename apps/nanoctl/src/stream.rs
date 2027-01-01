@@ -208,6 +208,38 @@ struct Here {
     pushed: Mutex<VecDeque<(u64, u32, Instant, Instant)>>,
     committed: AtomicU64,
     draws: Mutex<Draws>,
+    /// How long each new picture waited for the screen, in microseconds.
+    waits: Mutex<Vec<u32>>,
+}
+
+/// How long before a refresh frames should be ready. Enough to absorb normal network jitter.
+const READY_AHEAD_US: f64 = 5_000.;
+
+/// How much later the host should send, in microseconds, so that pictures are ready shortly
+/// before this screen refreshes. Negative means sooner. `None` when the waits show no steady
+/// rhythm to adjust, like a game below the screen's rate.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn frame_shift(waits: &[u32], refresh_hz: u32) -> Option<i64> {
+    use std::f64::consts::TAU;
+    if waits.len() < 30 || refresh_hz == 0 {
+        return None;
+    }
+    let period = 1e6 / f64::from(refresh_hz);
+    // A wait just above zero is next to one just below a full refresh, so average on a circle.
+    let (x, y) = waits.iter().fold((0., 0.), |(x, y), &wait| {
+        let (sin, cos) = (f64::from(wait) / period * TAU).sin_cos();
+        (x + cos, y + sin)
+    });
+    if x.hypot(y) / (waits.len() as f64) < 0.3 {
+        return None;
+    }
+    let wait = (y.atan2(x) / TAU).rem_euclid(1.) * period;
+    let mut early = wait - READY_AHEAD_US.min(period * 0.3);
+    if early > period / 2. {
+        early -= period;
+    }
+    // Correct half of it. The next report shows what is left.
+    (early.abs() > 500.).then(|| (early / 2.).clamp(-1_500., 1_500.) as i64)
 }
 
 struct Draws {
@@ -294,10 +326,17 @@ impl Here {
             if self.committed.fetch_max(id, Ordering::Relaxed) >= id {
                 return;
             }
-            recorder::note("video.render_commit", || {
-                json!({"frame_id": seq, "mailbox_latency_us":
-                    us(timing.submitted_at.saturating_duration_since(pushed))})
-            });
+            let wait = us(timing.submitted_at.saturating_duration_since(pushed));
+            {
+                let mut waits = self.waits.lock().unwrap();
+                if waits.len() < 512 {
+                    waits.push(wait as u32);
+                }
+            }
+            recorder::note(
+                "video.render_commit",
+                || json!({"frame_id": seq, "mailbox_latency_us": wait}),
+            );
             return;
         };
         let total = us(done.saturating_duration_since(arrived));
@@ -596,6 +635,7 @@ async fn run(
     #[cfg(not(windows))]
     let backend = "";
     let mut next_probe = None;
+    let mut display_sync = false;
     let mut last_route = None;
     let mut records = false;
     let mut timeline = None;
@@ -653,6 +693,13 @@ async fn run(
             Event::Host(host) => {
                 next_probe = host.capabilities.route.then(Instant::now);
                 last_route = None;
+                // Windows viewers draw at once, so only the Mac has a refresh to aim for.
+                display_sync = cfg!(target_os = "macos")
+                    && host
+                        .capabilities
+                        .labs
+                        .iter()
+                        .any(|lab| lab == "display-sync");
                 records = host.capabilities.liveRecording == Some(true);
                 recorder::remember("The other computer answered");
                 host_notes = json!({"platform": host.platform, "version": host.version,
@@ -707,6 +754,7 @@ async fn run(
                 showing = false;
                 *here.draws.lock().unwrap() = Draws::default();
                 here.pushed.lock().unwrap().clear();
+                here.waits.lock().unwrap().clear();
                 recorder::remember(format!("Connection ended: {reason}"));
                 if !reconnecting {
                     return out.send(Update::Ended(reason));
@@ -736,6 +784,18 @@ async fn run(
                     Some(Route::Relay) => " · Relay",
                     None => "",
                 };
+                let waits = std::mem::take(&mut *here.waits.lock().unwrap());
+                let refresh_wait_us = (!waits.is_empty()).then(|| {
+                    waits.iter().map(|&us| u64::from(us)).sum::<u64>() / waits.len() as u64
+                });
+                if display_sync
+                    && let Some(hz) = choices.lock().unwrap().picture.display_fps
+                    && let Some(micros) = frame_shift(&waits, hz)
+                {
+                    handle
+                        .send_control(json!({"type": "frame-shift", "micros": micros}).to_string());
+                    recorder::note("video.frame_shift", || json!({"micros": micros}));
+                }
                 let (drawn, (here, first_ms, gap_us)) = {
                     let mut draws = here.draws.lock().unwrap();
                     (draws.count, draws.sample())
@@ -757,6 +817,7 @@ async fn run(
                             ("decoded", Some(id)),
                             ("drawn_in_window", Some(drawn)),
                             ("frame_gap_p95_us", gap_us),
+                            ("refresh_wait_us", refresh_wait_us),
                             ("keyframe_requests", Some(stats.keyframe_requests as u64)),
                             ("kbps", Some(u64::from(stats.bitrate_kbps))),
                             ("rtt_ms", stats.rtt_ms),
@@ -940,6 +1001,37 @@ mod tests {
             assert!(draws.record(id, first + Duration::from_millis(8 * (id - 1)), 8000));
         }
         assert_eq!(draws.sample().2, Some(8000));
+    }
+
+    #[test]
+    fn frames_settle_just_before_the_refresh() {
+        for hz in [60, 120] {
+            let period = 1e6 / f64::from(hz);
+            let target = READY_AHEAD_US.min(period * 0.3);
+            for start in 0..16 {
+                // Sending later shortens the wait. Jitter moves some waits across a refresh.
+                let mut wait = period * f64::from(start) / 16.;
+                for _ in 0..30 {
+                    let waits: Vec<u32> = (0..60)
+                        .map(|i| {
+                            let jitter = f64::from(i * 7 % 13 - 6) * period / 60.;
+                            (wait + jitter).rem_euclid(period) as u32
+                        })
+                        .collect();
+                    let shift = frame_shift(&waits, hz).unwrap_or(0);
+                    wait = (wait - shift as f64).rem_euclid(period);
+                }
+                assert!((wait - target).abs() < 700., "{hz} Hz from {start}: {wait}");
+            }
+        }
+    }
+
+    #[test]
+    fn frames_without_a_rhythm_are_left_alone() {
+        let spread: Vec<u32> = (0..60).map(|i| i * 16_667 / 60).collect();
+        assert_eq!(frame_shift(&spread, 60), None);
+        assert_eq!(frame_shift(&[9_000; 29], 60), None);
+        assert_eq!(frame_shift(&[9_000; 60], 0), None);
     }
 
     #[tokio::test]

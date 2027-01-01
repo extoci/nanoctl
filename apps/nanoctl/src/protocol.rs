@@ -116,6 +116,9 @@ pub struct Capabilities {
     pub gamepad: Option<bool>,
     #[serde(default)]
     pub liveRecording: Option<bool>,
+    /// Labs switched on at the host.
+    #[serde(default)]
+    pub labs: Vec<String>,
     #[serde(default)]
     pub savedRecordings: Option<bool>,
     #[serde(default)]

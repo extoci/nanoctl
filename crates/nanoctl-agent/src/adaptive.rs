@@ -967,6 +967,8 @@ pub struct DamagePacer {
     last_change: Option<Instant>,
     pending: bool,
     refresh_pending: bool,
+    /// Keep accepting early captures without letting them advance the schedule.
+    steady: bool,
 }
 
 impl DamagePacer {
@@ -978,7 +980,30 @@ impl DamagePacer {
             last_change: None,
             pending: false,
             refresh_pending: false,
+            steady: false,
         }
+    }
+
+    /// Hold exactly `fps` when the screen always has a newer picture ready.
+    /// Otherwise every early capture pulls the next slot forward with it.
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    pub fn steady(mut self, steady: bool) -> Self {
+        self.steady = steady;
+        self
+    }
+
+    /// Move the schedule so that frames reach the viewer at a better moment.
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    pub fn shift(&mut self, micros: i64) {
+        let limit = Self::early(self.fps) / 4;
+        let by = Duration::from_micros(micros.unsigned_abs()).min(limit);
+        self.slot = self.slot.and_then(|slot| {
+            if micros < 0 {
+                slot.checked_sub(by)
+            } else {
+                slot.checked_add(by)
+            }
+        });
     }
 
     pub fn set_fps(&mut self, fps: u16) {
@@ -1064,7 +1089,12 @@ impl DamagePacer {
         if forced_keyframe || (ready && (self.pending || refresh || keepalive)) {
             self.last_encode = Some(now);
             // A forced keyframe may ignore the slot, but must not push it far away.
-            let from = self.slot.map_or(now, |slot| slot.clamp(now, now + early));
+            let ahead = if self.steady {
+                early + tolerance
+            } else {
+                early
+            };
+            let from = self.slot.map_or(now, |slot| slot.clamp(now, now + ahead));
             self.slot = Some(from + Self::frame(self.fps));
             self.pending = false;
             if refresh {
@@ -2214,8 +2244,11 @@ mod tests {
     /// `cap` frames, with capture callbacks up to `jitter_us` late. Returns the
     /// frames encoded and the longest gap between two of them.
     fn play(hz: u32, cap: u16, jitter_us: u64, seconds: u32) -> (u32, Duration) {
+        play_with(DamagePacer::new(cap), hz, jitter_us, seconds)
+    }
+
+    fn play_with(mut pacer: DamagePacer, hz: u32, jitter_us: u64, seconds: u32) -> (u32, Duration) {
         let start = Instant::now();
-        let mut pacer = DamagePacer::new(cap);
         let mut random = 7_u64;
         let mut captures = (0..hz * seconds)
             .map(|i| {
@@ -2273,9 +2306,49 @@ mod tests {
     #[test]
     fn a_display_at_the_cap_keeps_every_frame() {
         for hz in [30, 60, 120] {
-            let (count, _) = play(hz, hz as u16, 1_500, 10);
-            assert_eq!(count, hz * 10, "{hz} Hz");
+            for steady in [false, true] {
+                let pacer = DamagePacer::new(hz as u16).steady(steady);
+                let (count, _) = play_with(pacer, hz, 1_500, 10);
+                assert_eq!(count, hz * 10, "{hz} Hz, steady: {steady}");
+            }
         }
+    }
+
+    #[test]
+    fn an_uncapped_game_holds_the_cap_on_a_steady_schedule() {
+        for (hz, cap) in [(450, 60), (1000, 120), (144, 60), (165, 120)] {
+            let (count, longest) = play_with(DamagePacer::new(cap).steady(true), hz, 300, 20);
+            let wanted = u32::from(cap) * 20;
+            assert!(
+                (wanted * 97 / 100..=wanted + 2).contains(&count),
+                "{hz} Hz with a cap of {cap} sent {count} frames"
+            );
+            assert!(longest <= DamagePacer::frame(cap) * 2, "{hz}/{cap}");
+        }
+    }
+
+    #[test]
+    fn a_shift_moves_later_frames_once_and_stays_bounded() {
+        let start = Instant::now();
+        let frame = DamagePacer::frame(60);
+        let mut pacer = DamagePacer::new(60).steady(true);
+        pacer.shift(1_000); // Nothing is scheduled yet.
+        assert_eq!(pacer.on_frame(start, true, false), PaceAction::Encode);
+        pacer.defer_change(start);
+        let due = pacer.next_deadline(start);
+        pacer.shift(1_000);
+        let later = due + Duration::from_millis(1);
+        assert_eq!(pacer.next_deadline(start), later);
+        assert_eq!(pacer.on_frame(later, true, false), PaceAction::Encode);
+        pacer.defer_change(later);
+        assert_eq!(pacer.next_deadline(later), later + frame);
+        pacer.shift(-1_000);
+        assert_eq!(pacer.next_deadline(later), due + frame);
+        pacer.shift(i64::MIN);
+        assert_eq!(
+            pacer.next_deadline(later),
+            due + frame - DamagePacer::early(60) / 4
+        );
     }
 
     #[test]
