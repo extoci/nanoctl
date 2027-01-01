@@ -21,6 +21,8 @@ typedef struct {
     uint32_t fps;
     uint32_t codec;
     bool av1_lab;
+    HANDLE completion;
+    bool registered_event;
 } NanoWinNvenc;
 
 typedef void (*NanoWinNvencOutput)(void *, const uint8_t *, size_t);
@@ -103,6 +105,12 @@ void nanoctl_win_nvenc_close(NanoWinNvenc *h) {
         return;
     }
     if (h->session) {
+        if (h->registered_event) {
+            NV_ENC_EVENT_PARAMS event = {0};
+            event.version = NV_ENC_EVENT_PARAMS_VER;
+            event.completionEvent = h->completion;
+            h->api.nvEncUnregisterAsyncEvent(h->session, &event);
+        }
         if (h->output && h->api.nvEncDestroyBitstreamBuffer) {
             h->api.nvEncDestroyBitstreamBuffer(h->session, h->output);
         }
@@ -113,6 +121,7 @@ void nanoctl_win_nvenc_close(NanoWinNvenc *h) {
             h->api.nvEncDestroyEncoder(h->session);
         }
     }
+    if (h->completion) CloseHandle(h->completion);
     if (h->library) {
         FreeLibrary(h->library);
     }
@@ -147,6 +156,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     uint32_t fps,
     uint32_t quality,
     uint32_t av1_lab,
+    uint32_t events,
     char *error,
     size_t len
 ) {
@@ -326,6 +336,14 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     h->params.frameRateNum = h->fps;
     h->params.frameRateDen = 1;
     h->params.enablePTD = 1;
+    if (events && codec == NANO_WIN_CODEC_AV1) {
+        if (!get_cap(h, codec_id, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT) ||
+            !h->api.nvEncRegisterAsyncEvent || !h->api.nvEncUnregisterAsyncEvent) {
+            fail(error, len, "NVENC completion events unsupported", 0);
+            goto failed;
+        }
+        h->params.enableEncodeAsync = 1;
+    }
     h->params.encodeConfig = &h->config;
 
     status = h->api.nvEncInitializeEncoder(h->session, &h->params);
@@ -363,6 +381,22 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
         goto failed;
     }
     h->output = out_buf.bitstreamBuffer;
+    if (h->params.enableEncodeAsync) {
+        h->completion = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!h->completion) {
+            fail(error, len, "CreateEventW failed", (int)GetLastError());
+            goto failed;
+        }
+        NV_ENC_EVENT_PARAMS event = {0};
+        event.version = NV_ENC_EVENT_PARAMS_VER;
+        event.completionEvent = h->completion;
+        status = h->api.nvEncRegisterAsyncEvent(h->session, &event);
+        if (status != NV_ENC_SUCCESS) {
+            fail(error, len, "nvEncRegisterAsyncEvent failed", (int)status);
+            goto failed;
+        }
+        h->registered_event = true;
+    }
     return h;
 
 failed:
@@ -416,6 +450,7 @@ int nanoctl_win_nvenc_encode(
     pic.inputHeight = h->height;
     pic.inputBuffer = mapped.mappedResource;
     pic.outputBitstream = h->output;
+    pic.completionEvent = h->completion;
     pic.bufferFmt = mapped.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.inputTimeStamp = timestamp;
@@ -433,7 +468,16 @@ int nanoctl_win_nvenc_encode(
     memset(&lock, 0, sizeof(lock));
     lock.version = NV_ENC_LOCK_BITSTREAM_VER;
     lock.outputBitstream = h->output;
+    // Keep ownership of the mapped input until completion. The native owner
+    // watchdog isolates a stalled driver without recycling a live surface.
+    if (h->completion && WaitForSingleObject(h->completion, INFINITE) == WAIT_OBJECT_0) {
+        lock.doNotWait = 1;
+    }
     status = h->api.nvEncLockBitstream(h->session, &lock);
+    if (lock.doNotWait && status == NV_ENC_ERR_LOCK_BUSY) {
+        lock.doNotWait = 0;
+        status = h->api.nvEncLockBitstream(h->session, &lock);
+    }
     if (status != NV_ENC_SUCCESS) {
         h->api.nvEncUnmapInputResource(h->session, mapped.mappedResource);
         return fail(error, len, "nvEncLockBitstream failed", (int)status);
@@ -450,4 +494,9 @@ int nanoctl_win_nvenc_encode(
         return fail(error, len, "nvEncUnmapInputResource failed", (int)unmap_status);
     }
     return 0;
+}
+
+uint64_t nanoctl_win_nvenc_thread_cycles(void) {
+    ULONG64 cycles = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
 }

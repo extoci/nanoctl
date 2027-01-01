@@ -15,7 +15,12 @@ fn scene(kind: SceneKind) -> BenchScene {
     BenchScene::new(kind, WIDTH as usize, HEIGHT as usize, 1)
 }
 
-pub(crate) fn compare(mode: LatencyMode, kbps: u32, ffmpeg: Option<&Path>) -> Result<()> {
+pub(crate) fn compare(
+    mode: LatencyMode,
+    kbps: u32,
+    events: bool,
+    ffmpeg: Option<&Path>,
+) -> Result<()> {
     println!("NVENC AV1 1080p60 · {mode:?} · {kbps} kbps · {FRAMES} frames per run");
     println!("Lower encode times and smaller bursts are better. Higher SSIM is better.");
     if ffmpeg.is_none() {
@@ -26,6 +31,10 @@ pub(crate) fn compare(mode: LatencyMode, kbps: u32, ffmpeg: Option<&Path>) -> Re
         (SceneKind::TextScroll, [true, false]),
     ] {
         for lab in order {
+            let options = Av1Options {
+                quality: lab && !events,
+                events: lab && events,
+            };
             let mut encoder = WindowsNvencEncoder::open(
                 VideoCodec::Av1,
                 false,
@@ -33,25 +42,36 @@ pub(crate) fn compare(mode: LatencyMode, kbps: u32, ffmpeg: Option<&Path>) -> Re
                 FPS,
                 mode,
                 (WIDTH, HEIGHT),
-                lab,
+                options,
             )?;
-            anyhow::ensure!(encoder.av1_lab == lab, "driver rejected the NVENC AV1 Lab");
+            anyhow::ensure!(
+                encoder.options == options,
+                "driver rejected the NVENC AV1 Lab"
+            );
             let mut content = scene(kind);
+            let mut cycles = 0u64;
             let mut times = Vec::new();
             let mut sizes = Vec::new();
             let mut stream = Vec::new();
             for index in 0..FRAMES {
                 let image = RgbaFrame::from_raw(WIDTH, HEIGHT, content.next_frame()).unwrap();
                 encoder.upload_cpu_nv12(&image, PixelFormat::Rgba)?;
+                let before = unsafe { nanoctl_win_nvenc_thread_cycles() };
                 let start = Instant::now();
                 let mut frame = encoder.encode_registered_surface(WIDTH, HEIGHT)?;
                 let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let after = unsafe { nanoctl_win_nvenc_thread_cycles() };
                 let info = crate::codec::prepare_av1_access_unit(&mut frame.bytes)?;
                 anyhow::ensure!(info.frames == 1, "expected one AV1 picture per input");
                 if index == 0 {
                     crate::codec::validate_initial_access_unit(VideoCodec::Av1, &frame.bytes)?;
                 }
                 if index >= WARMUP {
+                    anyhow::ensure!(
+                        before != 0 && after >= before,
+                        "thread cycle counter unavailable"
+                    );
+                    cycles += after - before;
                     times.push(ms);
                     sizes.push(frame.bytes.len());
                 }
@@ -71,13 +91,20 @@ pub(crate) fn compare(mode: LatencyMode, kbps: u32, ffmpeg: Option<&Path>) -> Re
             let rate = sizes.iter().sum::<usize>() as f64 * 8.0 * f64::from(FPS)
                 / sizes.len() as f64
                 / 1000.0;
-            let label = if lab { "Lab" } else { "Standard" };
+            let label = if !lab {
+                "Standard"
+            } else if events {
+                "Events"
+            } else {
+                "Quality Lab"
+            };
+            let cycles = cycles / times.len() as u64;
             let score = match ffmpeg {
                 Some(exe) => format!(" · SSIM {:.5}", similarity(exe, kind, &stream)?),
                 None => String::new(),
             };
             println!(
-                "{kind:?} {label} · encode p50 {:.2} ms p95 {:.2} ms · {rate:.0} kbps · p95 frame {} bytes{score}",
+                "{kind:?} {label} · encode p50 {:.2} ms p95 {:.2} ms · {cycles} thread cycles/frame · {rate:.0} kbps · p95 frame {} bytes{score}",
                 times[times.len() / 2],
                 times[p95],
                 sizes[p95]

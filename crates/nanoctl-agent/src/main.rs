@@ -328,6 +328,9 @@ enum Benchmark {
     Av1 {
         #[arg(long, default_value_t = 12000, value_parser = clap::value_parser!(u32).range(1000..=200000))]
         bitrate_kbps: u32,
+        /// Compare driver completion events with synchronous output at identical quality.
+        #[arg(long)]
+        events: bool,
         /// Also score decoded picture similarity with this FFmpeg executable.
         #[arg(long)]
         ffmpeg: Option<PathBuf>,
@@ -778,11 +781,17 @@ async fn run(cli: Cli) -> Result<()> {
             command:
                 Benchmark::Av1 {
                     bitrate_kbps,
+                    events,
                     ffmpeg,
                 },
         } => {
             let quality = AgentConfig::load_or_default(&config_path)?.quality;
-            windows_nvenc::compare(quality.latency_mode, bitrate_kbps, ffmpeg.as_deref())?;
+            windows_nvenc::compare(
+                quality.latency_mode,
+                bitrate_kbps,
+                events,
+                ffmpeg.as_deref(),
+            )?;
         }
         Command::Bench {
             command:
