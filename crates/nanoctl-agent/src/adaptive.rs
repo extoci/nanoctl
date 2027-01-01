@@ -41,8 +41,8 @@ pub struct LinkSample {
 }
 
 /// The video rate controller's current view of network pressure, shared with
-/// lower-priority streams. `video_kbps` is the controller's video target before
-/// viewport scaling; `constrained` means that target is below the session's
+/// lower-priority streams. `video_kbps` is the controller's video target.
+/// `constrained` means that target is below the session's
 /// configured ceiling because of network feedback rather than a viewer cap.
 #[derive(Clone, Copy, Debug)]
 pub struct VideoNetworkSample {
@@ -191,7 +191,6 @@ pub struct RateController {
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
     send_kbps: Option<f64>,
-    rate_scale: f64,
     app_limited: bool,
     active_since: Option<Instant>,
     last_loss_report: Option<Instant>,
@@ -231,7 +230,6 @@ impl RateController {
             low_fps_since: None,
             last_local_backpressure_cut: None,
             send_kbps: None,
-            rate_scale: 1.0,
             app_limited: false,
             active_since: None,
             last_loss_report: None,
@@ -285,8 +283,8 @@ impl RateController {
         // far below its target. Near-target output means the bitrate is really
         // buying fidelity, so clean feedback may recover quality even while
         // nothing moves; conflating both cases freezes a prior congestion cut.
-        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
-        let output_near_target = kbps.is_finite() && kbps >= effective_target * 0.5;
+        let target = f64::from(self.reported.bitrate_kbps);
+        let output_near_target = kbps.is_finite() && kbps >= target * 0.5;
         let app_limited = idle_content && !output_near_target;
         if app_limited {
             self.active_since = None;
@@ -295,18 +293,6 @@ impl RateController {
             self.active_since.get_or_insert(at);
         }
         self.app_limited = app_limited;
-    }
-
-    /// Records the viewport bitrate scale currently applied to the encoder so
-    /// sender-utilization checks compare wire egress against the encoder's
-    /// actual target instead of the unscaled controller rate.
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
-    pub fn set_rate_scale(&mut self, scale: f64) {
-        self.rate_scale = if scale.is_finite() {
-            scale.clamp(0.05, 1.0)
-        } else {
-            1.0
-        };
     }
 
     /// Minimum controller rate required before sender-shortfall gating may hold
@@ -373,22 +359,17 @@ impl RateController {
         // target; cutting anyway turns every scene-change burst into a
         // multiplicative-decrease death spiral. Sustained overload still shows
         // up when the sender is actually using a meaningful fraction of target.
-        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
-        if self
-            .send_kbps
-            .is_some_and(|sent| sent < effective_target * 0.5)
-        {
+        let target = f64::from(self.reported.bitrate_kbps);
+        if self.send_kbps.is_some_and(|sent| sent < target * 0.5) {
             tracing::info!(
                 target_kbps = self.reported.bitrate_kbps,
                 send_kbps = self.send_kbps,
-                rate_scale = self.rate_scale,
                 "video local backpressure ignored while sender is below target"
             );
             crate::diagnostics::event_lazy("host.video.localBackpressureSuppressed", || {
                 serde_json::json!({
                     "targetKbps": self.reported.bitrate_kbps,
                     "sendKbps": self.send_kbps,
-                    "rateScale": self.rate_scale,
                 })
             });
             return None;
@@ -430,7 +411,6 @@ impl RateController {
                 "applied": changed,
                 "sendKbps": self.send_kbps,
                 "ceilingKbps": self.ceiling,
-                "rateScale": self.rate_scale,
             })
         });
         if changed {
@@ -454,7 +434,7 @@ impl RateController {
             return;
         };
         let drained = previous.saturating_sub(rtt);
-        let target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        let target = f64::from(self.reported.bitrate_kbps);
         // A queue also drains when a calm scene sends less.
         let Some(sent) = self.send_kbps.filter(|sent| *sent >= target * 0.85) else {
             return;
@@ -517,23 +497,18 @@ impl RateController {
             && raw_trend.is_some_and(|slope| slope > 0.015)
             && previous.is_some_and(|(_, signal)| signal.trend.is_some_and(|slope| slope > 0.015));
         let queue_limit = (baseline / 4).max(Duration::from_millis(30));
-        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        let target = f64::from(self.reported.bitrate_kbps);
         // ICE RTT measures the whole path, not this stream's send queue. A
         // latency plateau while video uses little of its budget is not enough
         // evidence to cut video repeatedly. Receiver loss still cuts normally.
-        let carrying_video_budget = self
-            .send_kbps
-            .is_none_or(|sent| sent >= effective_target * 0.5);
+        let carrying_video_budget = self.send_kbps.is_none_or(|sent| sent >= target * 0.5);
         let sending_at_target = self.reported.bitrate_kbps >= MIN_BITRATE_KBPS * 2
-            && self
-                .send_kbps
-                .is_none_or(|sent| sent >= effective_target * 0.85);
+            && self.send_kbps.is_none_or(|sent| sent >= target * 0.85);
         let congested = if sending_at_target {
             // One slow Pong cuts at once, unless the link has just proven that
             // it carries this rate. Then the RTT has to stay high.
             let proven = self.proven_kbps.is_some_and(|(at, kbps)| {
-                effective_target <= kbps
-                    && sample.at.saturating_duration_since(at) <= PROVEN_RATE_HOLD
+                target <= kbps && sample.at.saturating_duration_since(at) <= PROVEN_RATE_HOLD
             });
             let rtt = if proven { filtered } else { rtt };
             rtt.saturating_sub(baseline) > queue_limit
@@ -598,7 +573,6 @@ impl RateController {
                     "send_kbps": self.send_kbps,
                     "rate_kbps": self.rate,
                     "ceiling_kbps": self.ceiling,
-                    "rate_scale": self.rate_scale,
                     "fps": self.fps,
                     "link_kbps": self.link.map(|link| link.kbps),
                     "link_limit_kbps": self.link_limit(),
@@ -819,11 +793,10 @@ impl RateController {
         // full resolution and frame rate have been restored. Below that floor,
         // downscaling/fps caps themselves lower egress and would otherwise
         // deadlock recovery after a transient cut.
-        let effective_previous = previous_rate * self.rate_scale;
         if self.rate > previous_rate
             && self
                 .send_kbps
-                .is_some_and(|sent| sent < effective_previous * 0.5)
+                .is_some_and(|sent| sent < previous_rate * 0.5)
         {
             let cap = previous_rate.max(self.quality_recovery_floor());
             if self.rate > cap {
@@ -908,7 +881,6 @@ impl RateController {
                     "trendMsPerS": delay.trend.map(|slope| slope * 1000.0),
                     "sendKbps": self.send_kbps,
                     "ceilingKbps": self.ceiling,
-                    "rateScale": self.rate_scale,
                     "appLimited": self.app_limited,
                     "lossEvidence": sample.loss_evidence,
                 })
@@ -926,7 +898,7 @@ impl RateController {
     /// holds for a while, then grows so a faster link is found again.
     fn update_link(&mut self, at: Instant, congested: bool, clean_for: Duration) {
         let Some(sent) = self.send_kbps else { return };
-        let target = self.rate * self.rate_scale;
+        let target = self.rate;
         if congested {
             if let Some(link) = &self.link
                 && at.duration_since(link.at) < LINK_EVENT
@@ -965,7 +937,7 @@ impl RateController {
     /// The highest target whose heaviest scenes still fit the link.
     fn link_limit(&self) -> Option<f64> {
         let link = self.link?;
-        let utilization = self.peak_utilization.max(0.5) * self.rate_scale;
+        let utilization = self.peak_utilization.max(0.5);
         Some((link.kbps * LINK_SHARE / utilization).max(self.quality_recovery_floor()))
     }
 
@@ -1291,28 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn viewport_scaled_sender_utilization_does_not_block_probing() {
-        let now = Instant::now();
-        let mut controller = RateController::new(50_000, 60);
-        controller.set_rate_scale(0.33);
-        // At 2000 kbps * 0.33 = 660 kbps applied encoder target, 600 kbps actual
-        // egress is ~91% utilization and must allow probing above 2000 kbps.
-        for second in 0..=6 {
-            let at = now + Duration::from_secs(second);
-            controller.update_sender(600.0, false, at);
-            let mut clean = sample(at, 0.0);
-            clean.loss_evidence = 60;
-            clean.rtt = Some(Duration::from_millis(9));
-            controller.observe(clean);
-        }
-        assert!(
-            controller.decision().bitrate_kbps > 2_000,
-            "viewport-scaled utilization should probe up: {:?}",
-            controller.decision()
-        );
-    }
-
-    #[test]
     fn persistent_low_unrecovered_video_loss_cuts_without_waiting_for_ten_percent() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
@@ -1423,6 +1373,7 @@ mod tests {
         let limits =
             ViewerLimits::parse(br#"{"type":"quality","maxWidth":1281,"maxHeight":719}"#).unwrap();
         assert_eq!(limits.resolve_dimensions(3840, 2160), (1280, 718));
+        assert_eq!(limits.resolve(100_000, 120), (100_000, 120));
         let raised =
             ViewerLimits::parse(br#"{"type":"quality","maxWidth":7680,"maxHeight":4320}"#).unwrap();
         assert_eq!(raised.resolve_dimensions(3840, 2160), (3840, 2160));
