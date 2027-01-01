@@ -67,9 +67,20 @@ pub(crate) const CLIPBOARD: &str = "advanced-clipboard";
 #[cfg(feature = "web-viewer")]
 pub(crate) const WEB_VIEWER: &str = "web-viewer";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const SIGN_IN: &str = "sign-in-screen";
+
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: SIGN_IN,
+        title: "Sign in to Windows from afar",
+        description: "Reach this PC after a restart, before anybody has signed in. Turn on “Run unattended” in the Tailscale menu on this PC first.",
+        tradeoff: "Adds a Windows service with system rights that runs while nobody is signed in. People who can control this PC can then type at its sign-in screen. Turning this off or updating removes the service. The lock screen still does not work.",
+        conflicts: &[],
+    },
     #[cfg(feature = "web-viewer")]
     Element {
         id: WEB_VIEWER,

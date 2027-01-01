@@ -237,6 +237,8 @@ mod service_manager;
 mod session_input;
 mod setup;
 mod setup_protocol;
+#[cfg(all(windows, feature = "media"))]
+mod sign_in;
 #[cfg(any(windows, test))]
 mod supervisor;
 mod tailnet;
@@ -388,6 +390,14 @@ enum Command {
         #[command(subcommand)]
         action: helper::Action,
     },
+    /// The Windows service of the sign-in screen Lab.
+    #[cfg(all(windows, feature = "media"))]
+    #[command(hide = true)]
+    SignInService,
+    /// The agent which that service starts.
+    #[cfg(all(windows, feature = "media"))]
+    #[command(hide = true)]
+    SignInAgent,
     /// Measure stream performance.
     #[command(display_order = 11)]
     Bench {
@@ -819,6 +829,12 @@ async fn run(cli: Cli) -> Result<()> {
                 anyhow::bail!("Run nanoctl bench gaming on the Windows host.");
             }
         }
+        #[cfg(all(windows, feature = "media"))]
+        Command::SignInService => tokio::task::block_in_place(sign_in::run_service)?,
+        #[cfg(all(windows, feature = "media"))]
+        Command::SignInAgent => {
+            sign_in::run_agent(AgentConfig::load_or_default(&config_path)?).await?;
+        }
         Command::Labs { command } => labs::run(command).await?,
         Command::Run {
             dangerously_log_everything,
@@ -852,6 +868,10 @@ async fn run(cli: Cli) -> Result<()> {
                     macos_app::settle(config.features.remote_input);
                     tracing::info!(target: "nanoctl::status", "nanoctl {} starting", env!("CARGO_PKG_VERSION"));
                     tracing::info!(target: "nanoctl::status", elements = ?labs::active(), "Labs");
+                    #[cfg(all(windows, feature = "media"))]
+                    if windows_install::is_elevated() {
+                        tokio::spawn(sign_in::follow_lab(config.clone()));
+                    }
                     #[cfg(windows)]
                     if cli.ready_file.is_none() && cli.ready_token.is_none() {
                         loop {

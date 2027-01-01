@@ -35,14 +35,16 @@ pub(crate) async fn run_worker(config: AgentConfig) -> Result<()> {
     .await
 }
 
-async fn run_until(
+pub(crate) async fn run_until(
     config: AgentConfig,
     ready_file: Option<PathBuf>,
     ready_token: Option<String>,
     shutdown_requested: impl Future<Output = Result<&'static str>>,
 ) -> Result<()> {
     #[cfg(all(windows, feature = "media"))]
-    let _tray = crate::tray::start();
+    let _tray = (!crate::sign_in::runs_here())
+        .then(crate::tray::start)
+        .flatten();
     let state =
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);

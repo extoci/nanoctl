@@ -23,7 +23,8 @@ DXGI Desktop Duplication / Windows.Graphics.Capture supplies frames, hardware
 NVENC or Media Foundation encodes video (with OpenH264 software fallback),
 WASAPI loopback captures system audio, and [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)
 provides virtual Xbox 360 and DualShock 4 gamepads. Windows still blocks
-remote control of sign-in screens and of UAC prompts on the secure desktop.
+remote control of the lock screen and of UAC prompts on the secure desktop.
+The sign-in screen after a restart has [a Lab](OPERATIONS.md#sign-in-screen-windows-experimental).
 
 ## macOS (Apple Silicon)
 

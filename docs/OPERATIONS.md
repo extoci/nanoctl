@@ -175,6 +175,27 @@ DualSense on a cable or an iPhone, plays them as rumble.
 The driver only connects to nanoctl on the same PC. If it is missing or fails,
 games get the DualShock 4 as before, and `agent.log` says why.
 
+### Sign-in screen (Windows, experimental)
+
+The agent runs as you, so it only starts after you sign in. This Lab covers the time before that.
+
+1. In the Tailscale menu on the PC, turn on **Preferences > Run unattended**. Without it the PC is
+   offline until somebody signs in.
+2. Turn on **Sign in to Windows from afar** in Labs, apply, and check that `agent.log` says the Lab
+   is ready.
+3. Restart the PC and connect. Click once to get to the password field, type it and press Enter. The
+   stream ends when Windows signs you in and comes back a few seconds later.
+
+Do the first test within reach of the PC. Sound, clipboard and controllers are off until you sign
+in. A PC that asks for Ctrl+Alt+Del first does not work yet, and neither does a drive that asks for
+a BitLocker PIN. The lock screen of somebody who is signed in does not either.
+
+The Windows service `nanoctl-sign-in` runs as the system. While the PC's own screen has nobody signed
+in, it runs the installed `nanoctl.exe` there with `sign-in.toml`, a copy of your settings that only
+administrators can change. The same people can connect as usual. Labs are off in that agent. Its log
+is `C:\Windows\System32\config\systemprofile\AppData\Local\nanoctl\nanoctl\data\logs\diagnostics.log`.
+Turning the Lab off, updating or uninstalling removes the service.
+
 ### GPU capture on Windows
 
 Hardware encoders, including NVIDIA NVENC, read captured frames directly on

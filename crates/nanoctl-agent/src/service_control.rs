@@ -607,7 +607,10 @@ pub(crate) async fn apply_and_restart(apply: impl FnOnce() -> Result<()>) -> Res
 }
 
 pub(crate) fn confirm_restart() -> Result<()> {
-    for entry in std::fs::read_dir(ServiceControlPaths::default()?.directory)? {
+    let paths = ServiceControlPaths::default()?;
+    // The agent at the sign-in screen takes no lock, so nothing else has made this yet.
+    paths.prepare()?;
+    for entry in std::fs::read_dir(paths.directory)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "restarting") {
             remove_if_present(&path)?;
