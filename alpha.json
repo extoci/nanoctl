@@ -16,6 +16,16 @@
       "versions": [
         {
           "version": "3.1.0",
+          "buildVersion": "4345",
+          "marketingVersion": "3.1.0-alpha.13",
+          "date": "2027-01-01",
+          "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0-alpha.13",
+          "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0-alpha.13/nanoctl-ios.ipa",
+          "size": 727921,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "3.1.0",
           "buildVersion": "4306",
           "marketingVersion": "3.1.0-alpha.12",
           "date": "2027-01-01",
@@ -102,16 +112,6 @@
           "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0-alpha.4",
           "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0-alpha.4/nanoctl-ios.ipa",
           "size": 706275,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "3.1.0",
-          "buildVersion": "4133",
-          "marketingVersion": "3.1.0-alpha.3",
-          "date": "2026-12-30",
-          "localizedDescription": "See https://github.com/extoci/nanoctl/releases/tag/v3.1.0-alpha.3",
-          "downloadURL": "https://github.com/extoci/nanoctl/releases/download/v3.1.0-alpha.3/nanoctl-ios.ipa",
-          "size": 701144,
           "minOSVersion": "17.0"
         }
       ],
