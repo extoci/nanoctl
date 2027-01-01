@@ -39,6 +39,8 @@ pub enum Update {
         records: bool,
         /// Whether it can ignore the limits while it does.
         bypasses: bool,
+        /// Whether it takes a mouse's back and forward buttons.
+        side_buttons: bool,
         /// Whether the other computer has the AV2 Lab on and this one can decode it.
         av2: bool,
         /// Whether it hands out what it recorded.
@@ -881,6 +883,7 @@ async fn run(
                 out.send(Update::Host {
                     records,
                     bypasses: host.capabilities.bypassLimits == Some(true),
+                    side_buttons: host.capabilities.mouseSideButtons == Some(true),
                     av2: host.capabilities.labs.iter().any(|lab| lab == "av2-vulkan")
                         && crate::decoder::av2_installed(),
                     shares: host.capabilities.savedRecordings == Some(true),
@@ -1160,6 +1163,7 @@ async fn run(
         images: true,
         records: true,
         bypasses: true,
+        side_buttons: true,
         av2: true,
         shares: true,
     });

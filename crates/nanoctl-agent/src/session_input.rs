@@ -1593,8 +1593,8 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
     critical.len() == 6
         && critical[0] == 3
         && critical[1] & 0x40 != 0
-        && critical[1] & 0x3c == 0
-        && (critical[1] & 0x03) <= 2
+        && critical[1] & 0x38 == 0
+        && (critical[1] & 0x07) <= 4
 }
 
 #[cfg(feature = "media")]
@@ -1624,8 +1624,8 @@ fn is_fast_positioned_input(bytes: &[u8], allow_button: bool) -> bool {
         && inner.len() == 6
         && inner[0] == 3
         && inner[1] & 0x40 == 0
-        && inner[1] & 0x3c == 0
-        && (inner[1] & 0x03) <= 2
+        && inner[1] & 0x38 == 0
+        && (inner[1] & 0x07) <= 4
 }
 
 /// Sequenced kinds that are a few SendInput calls at most: button, wheel,
@@ -2242,6 +2242,38 @@ mod tests {
 
     #[cfg(feature = "media")]
     #[test]
+    fn side_buttons_are_pressed_and_let_go_with_everything_else() {
+        use crate::input::{InputLane, test_injection::Event};
+        use enigo::{Button, Direction};
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = events.clone();
+        let mut input =
+            crate::input::InputController::with_mock_injection(Arc::new(move |event| {
+                log.lock().unwrap().push(event)
+            }));
+        input
+            .dispatch(&[3, 0x43, 0, 0, 0, 0], InputLane::Reliable)
+            .unwrap();
+        input
+            .dispatch(&[3, 0x44, 0, 0, 0, 0], InputLane::Reliable)
+            .unwrap();
+        input
+            .dispatch(&[3, 0xc4, 0, 0, 0, 0], InputLane::Reliable)
+            .unwrap();
+        input.release_all();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Button(Button::Back, Direction::Press),
+                Event::Button(Button::Forward, Direction::Press),
+                Event::Button(Button::Forward, Direction::Release),
+                Event::Button(Button::Back, Direction::Release),
+            ]
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
     fn revocation_cancels_motion_waiting_at_injection_fence() {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
@@ -2297,6 +2329,9 @@ mod tests {
             &[3, 0x40, 0, 0, 0, 0][..],
             &[3, 0xc1, 0, 0, 0, 0][..],
             &[3, 0x42, 0, 0, 0, 0][..],
+            // Back and forward.
+            &[3, 0x43, 0, 0, 0, 0][..],
+            &[3, 0xc4, 0, 0, 0, 0][..],
             // Pointer-lock wheel input carries only deltas and scrolls at the
             // current cursor position.
             &[4, 0, 0, 0, 0, 0, 0x40][..],
@@ -2309,8 +2344,8 @@ mod tests {
             &[3, 0x00, 0, 0, 0, 0][..],
             &[3, 0x80, 0, 0, 0, 0][..],
             // Reserved flags, invalid buttons, truncation, and other input kinds.
-            &[3, 0x44, 0, 0, 0, 0][..],
-            &[3, 0x43, 0, 0, 0, 0][..],
+            &[3, 0x48, 0, 0, 0, 0][..],
+            &[3, 0x45, 0, 0, 0, 0][..],
             &[3, 0x40, 0, 0, 0][..],
             &[1, 0, 0, 0, 0][..],
             &[14, 1, 0, 0, 0][..],

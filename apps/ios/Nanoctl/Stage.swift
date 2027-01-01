@@ -244,6 +244,12 @@ final class Stage: UIView {
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
             DispatchQueue.main.async { self?.handleRelativeMouseButton(1, pressed: pressed) }
         }
+        // Back, then forward.
+        for (index, button) in (input.auxiliaryButtons ?? []).prefix(2).enumerated() {
+            button.pressedChangedHandler = { [weak self] _, _, pressed in
+                DispatchQueue.main.async { self?.handleRelativeMouseButton(3 + index, pressed: pressed) }
+            }
+        }
         input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
             switch bridge.consumeScroll(deltaX: xValue, deltaY: yValue) {
             case .send(let udp, let dx, let dy):
@@ -265,6 +271,7 @@ final class Stage: UIView {
             input.leftButton.pressedChangedHandler = nil
             input.rightButton?.pressedChangedHandler = nil
             input.middleButton?.pressedChangedHandler = nil
+            input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
             input.scroll.valueChangedHandler = nil
         }
         attachedMouse = nil

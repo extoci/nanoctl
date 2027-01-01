@@ -158,6 +158,7 @@ struct HostInfo: Decodable {
         let sequencedInputRecovery: Bool?
         let sequencedTextInput: Bool?
         let sequencedWheelInput: Bool?
+        let mouseSideButtons: Bool?
         let gamepadExtended: Bool?
         let liveRecording: Bool?
         let route: Bool?

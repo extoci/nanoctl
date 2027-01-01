@@ -62,14 +62,14 @@ struct Pending {
 struct State<S> {
     sink: S,
     /// Buttons the host has been told are down, or will be.
-    held: [bool; 3],
+    held: [bool; 5],
     pending: VecDeque<Pending>,
     /// Newest key or wheel event the UI has not handled yet.
     ui_event: Option<u32>,
     /// Newest time up to which the UI has handled its input.
     ui_handled: Option<u32>,
     /// Clicks sent before the UI saw its own copy, by button and direction.
-    ahead: [[u32; 2]; 3],
+    ahead: [[u32; 2]; 5],
 }
 
 pub(crate) struct GameMouse<S = SessionSink>(Mutex<State<S>>);
@@ -83,11 +83,11 @@ impl<S: GameMouseSink> GameMouse<S> {
     pub(crate) fn new(sink: S) -> Self {
         Self(Mutex::new(State {
             sink,
-            held: [false; 3],
+            held: [false; 5],
             pending: VecDeque::new(),
             ui_event: None,
             ui_handled: None,
-            ahead: [[0; 2]; 3],
+            ahead: [[0; 2]; 5],
         }))
     }
 
@@ -148,7 +148,7 @@ impl<S: GameMouseSink> GameMouse<S> {
 
     /// Buttons that may be down on the host once the input thread has stopped.
     /// A waiting release was never sent, so its button still counts.
-    pub(crate) fn down_on_host(&self) -> [bool; 3] {
+    pub(crate) fn down_on_host(&self) -> [bool; 5] {
         let state = self.state();
         let mut down = state.held;
         for next in &state.pending {
@@ -208,7 +208,7 @@ impl<S: GameMouseSink> State<S> {
             self.ui_event = None;
         }
         if drained {
-            self.ahead = [[0; 2]; 3];
+            self.ahead = [[0; 2]; 5];
         }
         while self
             .pending
@@ -382,7 +382,7 @@ mod tests {
         // This release waits for a key, so the host has not seen it.
         mouse.ui_event_queued(100);
         mouse.button(2, false, true);
-        assert_eq!(mouse.down_on_host(), [true, false, true]);
+        assert_eq!(mouse.down_on_host(), [true, false, true, false, false]);
     }
 
     fn session(capacity: usize) -> (SessionHandle, async_channel::Receiver<Command>) {
