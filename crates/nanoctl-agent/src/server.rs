@@ -319,6 +319,11 @@ pub struct ServerState {
     pub config: AgentConfig,
     tailnet: Arc<dyn Tailnet>,
     node: RwLock<Node>,
+    /// When Tailscale last described this computer. None before the first answer.
+    node_checked: std::sync::Mutex<Option<tokio::time::Instant>>,
+    node_refresh: Mutex<()>,
+    /// Makes `serve` check Tailscale now.
+    tailnet_changed: Arc<tokio::sync::Notify>,
     active: Mutex<Option<ActiveSession>>,
     stopping: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -355,6 +360,9 @@ impl ServerState {
             config,
             tailnet,
             node: RwLock::new(Node::default()),
+            node_checked: std::sync::Mutex::new(None),
+            node_refresh: Mutex::new(()),
+            tailnet_changed: Arc::new(tokio::sync::Notify::new()),
             active: Mutex::new(None),
             stopping: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -493,6 +501,46 @@ impl ServerState {
         payload
     }
 
+    async fn set_node(&self, node: Node) -> bool {
+        let changed = *self.node.read().await != node;
+        if changed {
+            *self.node.write().await = node;
+        }
+        *self.node_checked.lock().unwrap() = Some(tokio::time::Instant::now());
+        changed
+    }
+
+    /// Access depends on who owns this computer, and a new owner or tag doesn't
+    /// always change its address. So a connecting viewer never relies on an
+    /// answer older than `NODE_MAX_AGE`.
+    async fn refresh_stale_node(&self) -> Result<()> {
+        let stale = || {
+            self.node_checked
+                .lock()
+                .unwrap()
+                .is_some_and(|checked| checked.elapsed() >= NODE_MAX_AGE)
+        };
+        if !stale() {
+            return Ok(());
+        }
+        let _refresh = self.node_refresh.lock().await;
+        if !stale() {
+            return Ok(());
+        }
+        match self.tailnet.status().await {
+            Ok(node) => {
+                if self.set_node(node).await {
+                    self.tailnet_changed.notify_one();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.tailnet_changed.notify_one();
+                Err(error)
+            }
+        }
+    }
+
     async fn authenticate(
         &self,
         peer: SocketAddr,
@@ -500,7 +548,6 @@ impl ServerState {
         ws: bool,
         tls: bool,
     ) -> Result<(Identity, bool)> {
-        let node = self.node.read().await.clone();
         let identity = if peer.ip().is_loopback() {
             let login = if self.config.tailnet.serve_loopback {
                 headers
@@ -522,7 +569,12 @@ impl ServerState {
             if !tailnet::is_tailnet_ip(peer.ip()) {
                 bail!("identity=anonymous: not a tailnet address");
             }
-            match self.tailnet.whois(peer).await {
+            let (identity, refreshed) =
+                tokio::join!(self.tailnet.whois(peer), self.refresh_stale_node());
+            if let Err(error) = refreshed {
+                bail!("identity=unknown: tailscale status failed: {error:#}");
+            }
+            match identity {
                 Ok(identity) => identity,
                 Err(_) => {
                     self.tailnet.invalidate_whois(peer.ip()).await;
@@ -531,6 +583,7 @@ impl ServerState {
                 }
             }
         };
+        let node = self.node.read().await.clone();
         let label = format!("identity={} tags={:?}", identity.login, identity.tags);
         if !valid_host(headers, &node, peer.ip().is_loopback()) {
             bail!("{label}: invalid Host");
@@ -1945,16 +1998,38 @@ async fn bind_listener(
 
 const TAILNET_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const TAILNET_STEADY_INTERVAL: Duration = Duration::from_secs(30);
+/// The system reports address changes, so this only catches what it misses.
+const TAILNET_FALLBACK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Tailscale's own state can lag behind its address, so keep checking for a while.
+const TAILNET_SETTLE_TIME: Duration = Duration::from_secs(60);
+const NODE_MAX_AGE: Duration = Duration::from_secs(30);
 
+/// Each check starts the Tailscale CLI. `settled` means that address events
+/// work and that nothing changed for `TAILNET_SETTLE_TIME`.
 fn tailnet_poll_interval(
     tailscale_ready: bool,
+    settled: bool,
     expected: &HashSet<IpAddr>,
     listener_ready: impl Fn(&IpAddr) -> bool,
 ) -> Duration {
-    if tailscale_ready && !expected.is_empty() && expected.iter().all(listener_ready) {
-        TAILNET_STEADY_INTERVAL
-    } else {
-        TAILNET_RETRY_INTERVAL
+    let listening = !expected.is_empty() && expected.iter().all(listener_ready);
+    match (tailscale_ready, settled) {
+        (true, true) if listening => TAILNET_FALLBACK_INTERVAL,
+        (true, false) if listening => TAILNET_STEADY_INTERVAL,
+        (false, true) => TAILNET_STEADY_INTERVAL,
+        _ => TAILNET_RETRY_INTERVAL,
+    }
+}
+
+/// One change is often reported several times in a row.
+async fn wait_for_quiet(changed: &tokio::sync::Notify) {
+    for _ in 0..4 {
+        if tokio::time::timeout(Duration::from_millis(250), changed.notified())
+            .await
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -1969,15 +2044,30 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
     let mut waiting_for_tailscale = false;
     let mut waiting_for_listener = false;
     let listener_stopped = Arc::new(tokio::sync::Notify::new());
+    let address_events = crate::address_events::AddressEvents::watch(state.tailnet_changed.clone());
+    let mut last_change = tokio::time::Instant::now();
+    let mut reason = "start";
     loop {
         if *shutdown.borrow() {
             break;
         }
         let mut wanted = HashSet::new();
+        let check_started = std::time::Instant::now();
         let status = state.tailnet.status().await;
+        tracing::info!(
+            reason,
+            took_ms = check_started.elapsed().as_millis() as u64,
+            ok = status.is_ok(),
+            "checked Tailscale"
+        );
         match status {
             Ok(node) => {
                 waiting_for_tailscale = false;
+                // Before the certificate, which can take a minute: this answer is
+                // only as fresh as the moment it arrived.
+                if state.set_node(node.clone()).await {
+                    last_change = tokio::time::Instant::now();
+                }
                 // Bind IPv4 tailnet addresses only; UDP media transport already requires
                 // IPv4, and IPv6 tailnet addresses frequently fail to bind on Windows hosts.
                 wanted.extend(node.ips.iter().copied().filter(IpAddr::is_ipv4));
@@ -2012,9 +2102,6 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     cert_node = node.dns_name.clone();
                     cert_checked = Some(tokio::time::Instant::now());
                 }
-                if *state.node.read().await != node {
-                    *state.node.write().await = node;
-                }
             }
             Err(error) => {
                 if waiting_for_tailscale {
@@ -2025,9 +2112,8 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 }
                 state.invalidate_peer_cache().await;
                 state.tailnet.invalidate_cache().await;
-                let default_node = Node::default();
-                if *state.node.read().await != default_node {
-                    *state.node.write().await = default_node;
+                if state.set_node(Node::default()).await {
+                    last_change = tokio::time::Instant::now();
                 }
             }
         }
@@ -2134,14 +2220,21 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         }
         let next_check = tailnet_poll_interval(
             !waiting_for_tailscale && !node.ips.is_empty(),
+            address_events.is_some() && last_change.elapsed() >= TAILNET_SETTLE_TIME,
             &wanted,
             listener_ready,
         );
         drop(node);
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = tokio::time::sleep(next_check) => {}
+            _ = tokio::time::sleep(next_check) => reason = "timer",
+            _ = state.tailnet_changed.notified() => {
+                wait_for_quiet(&state.tailnet_changed).await;
+                last_change = tokio::time::Instant::now();
+                reason = "address changed";
+            }
             _ = listener_stopped.notified() => {
+                reason = "listener stopped";
                 // A failed listener must not wait for the steady-state discovery interval.
                 tokio::select! {
                     _ = shutdown.changed() => break,
@@ -2434,24 +2527,81 @@ mod tests {
         let ipv4: IpAddr = "100.64.1.2".parse().unwrap();
         let ipv6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
         let expected = HashSet::from([loopback, ipv4, ipv6]);
-        for (tailscale_ready, bound, interval) in [
-            (false, vec![loopback], TAILNET_RETRY_INTERVAL),
-            (false, vec![loopback, ipv4, ipv6], TAILNET_RETRY_INTERVAL),
-            (true, vec![], TAILNET_RETRY_INTERVAL),
-            (true, vec![loopback], TAILNET_RETRY_INTERVAL),
-            (true, vec![loopback, ipv4], TAILNET_RETRY_INTERVAL),
-            (true, vec![loopback, ipv4, ipv6], TAILNET_STEADY_INTERVAL),
+        let all = vec![loopback, ipv4, ipv6];
+        for (tailscale_ready, settled, bound, interval) in [
+            (false, false, all.clone(), TAILNET_RETRY_INTERVAL),
+            (false, true, all.clone(), TAILNET_STEADY_INTERVAL),
+            (true, false, vec![loopback, ipv4], TAILNET_RETRY_INTERVAL),
+            (true, true, vec![loopback, ipv4], TAILNET_RETRY_INTERVAL),
+            (true, false, all.clone(), TAILNET_STEADY_INTERVAL),
+            (true, true, all.clone(), TAILNET_FALLBACK_INTERVAL),
         ] {
             assert_eq!(
-                tailnet_poll_interval(tailscale_ready, &expected, |ip| bound.contains(ip)),
+                tailnet_poll_interval(tailscale_ready, settled, &expected, |ip| bound.contains(ip)),
                 interval,
-                "Tailscale ready={tailscale_ready}, bound={bound:?}"
+                "Tailscale ready={tailscale_ready}, settled={settled}, bound={bound:?}"
             );
         }
         assert_eq!(
-            tailnet_poll_interval(true, &HashSet::new(), |_| true),
+            tailnet_poll_interval(true, true, &HashSet::new(), |_| true),
             TAILNET_RETRY_INTERVAL
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_is_checked_against_the_current_owner() {
+        struct OwnedTailnet(std::sync::Mutex<&'static str>);
+        impl Tailnet for OwnedTailnet {
+            fn status(&self) -> crate::tailnet::BoxFuture<'_, Result<Node>> {
+                let owner = *self.0.lock().unwrap();
+                Box::pin(async move {
+                    if owner.is_empty() {
+                        bail!("tailscaled stopped");
+                    }
+                    Ok(Node {
+                        ips: vec!["100.64.0.1".parse().unwrap()],
+                        owner: owner.into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn whois(&self, _: SocketAddr) -> crate::tailnet::BoxFuture<'_, Result<Identity>> {
+                Box::pin(async {
+                    Ok(Identity {
+                        login: "first@example.com".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let tailnet = Arc::new(OwnedTailnet(std::sync::Mutex::new("first@example.com")));
+        let state = ServerState::new(AgentConfig::default(), tailnet.clone());
+        state.set_node(tailnet.status().await.unwrap()).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "100.64.0.1:7337".parse().unwrap());
+        let peer = "100.64.0.2:40000".parse().unwrap();
+
+        tokio::time::advance(NODE_MAX_AGE).await;
+        assert!(
+            state
+                .authenticate(peer, &headers, false, false)
+                .await
+                .is_ok()
+        );
+
+        for owner in ["second@example.com", ""] {
+            *tailnet.0.lock().unwrap() = owner;
+            tokio::time::advance(NODE_MAX_AGE).await;
+            assert!(
+                state
+                    .authenticate(peer, &headers, false, false)
+                    .await
+                    .is_err()
+            );
+            // `serve` must hear about it too.
+            state.tailnet_changed.notified().await;
+        }
     }
 
     #[tokio::test]
