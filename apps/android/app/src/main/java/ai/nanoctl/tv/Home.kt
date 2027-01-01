@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -36,6 +37,9 @@ class Home(context: Context, private val prefs: SharedPreferences, val start: (S
     private val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
     private val devices = ui.text("", 15, true)
     private val note = ui.text("", 16, true)
+    private val update = ui.text("", 15)
+    private val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+    private var checkedAt: Long? = null
     private val heading = ui.text("Your computers", 32)
     private val prompt = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
     private val cover = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
@@ -69,6 +73,8 @@ class Home(context: Context, private val prefs: SharedPreferences, val start: (S
         }, LinearLayout.LayoutParams(-1, ui.dp(208)).apply { setMargins(ui.dp(42), 0, ui.dp(42), 0) })
         content.addView(note, ui.row(50))
         content.addView(devices, ui.row(32))
+        update.visibility = GONE
+        content.addView(update, ui.row(40))
         addView(prompt, LayoutParams(-1, -1))
         addView(cover, LayoutParams(-1, -1))
         cover.addView(symbol, ui.row(94))
@@ -151,6 +157,19 @@ class Home(context: Context, private val prefs: SharedPreferences, val start: (S
         }
     }
 
+    /** Says when this app is out of date. TVs stay on for days, so look again now and then. */
+    private fun checkVersion() {
+        val now = SystemClock.elapsedRealtime()
+        if (checkedAt?.let { now - it < CHECK_AGAIN_MS } == true) return
+        checkedAt = now
+        searches.add(Releases.check(version) { newest ->
+            post {
+                update.visibility = if (newest == null) GONE else VISIBLE
+                update.text = "nanoctl $newest is out. This TV has $version. Get it at github.com/extoci/nanoctl/releases"
+            }
+        })
+    }
+
     private fun showPrompt(title: String) {
         editing = true
         prompt.removeAllViews()
@@ -219,6 +238,7 @@ class Home(context: Context, private val prefs: SharedPreferences, val start: (S
         prompt.visibility = GONE
         content.visibility = VISIBLE
         visibility = VISIBLE
+        checkVersion()
         heading.text = if (cards.isEmpty()) "Play on your TV" else "Your computers"
         note.text = reason.ifEmpty {
             if (cards.isEmpty()) "Sign in to Tailscale on your TV and PC." else "OK to connect     ·     Hold OK to remove"
@@ -338,6 +358,7 @@ class Home(context: Context, private val prefs: SharedPreferences, val start: (S
     }
 
     companion object {
+        private const val CHECK_AGAIN_MS = 6L * 60 * 60 * 1000
         private val client = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).followRedirects(false).build()
     }
 }
