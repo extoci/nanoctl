@@ -215,6 +215,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     moving || changed
 }
 
+/// Keys that no text field wanted. While connected, they belong to the other computer.
+fn key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let settings = key.is_command(',') && s.flow.page == Page::Home && s.viewer.is_none();
+    if settings {
+        settings::open(s, tx);
+    }
+    settings
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
     s.viewport.set(stream::viewport(w, h, cx.env().scale));
@@ -298,6 +307,7 @@ fn main() {
         setup: Some(|s: &mut State, wake| s.wake = Some(wake)),
         min_size: Some((400., 460.)),
         poll: Some(poll),
+        on_key: Some(key),
         fonts: &[
             include_bytes!("../assets/fonts/Geist-Regular.ttf"),
             include_bytes!("../assets/fonts/Geist-Medium.ttf"),
