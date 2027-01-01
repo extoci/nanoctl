@@ -8,6 +8,8 @@ pub enum Codec {
     H264,
     Hevc,
     Av1,
+    #[cfg(windows)]
+    Av2,
 }
 
 struct Reader<'a> {
@@ -329,6 +331,8 @@ pub fn rewrite(codec: Codec, au: &[u8]) -> Option<Vec<u8>> {
     let is_sps: fn(u8) -> bool = match codec {
         Codec::H264 => |first| first & 0x1f == 7,
         Codec::Hevc => |first| first >> 1 & 0x3f == 33,
+        #[cfg(windows)]
+        Codec::Av2 => return None,
         Codec::Av1 => return None,
     };
     // Parameter sets come before the picture, so a plain picture costs a look at its first bytes.
@@ -343,6 +347,8 @@ pub fn rewrite(codec: Codec, au: &[u8]) -> Option<Vec<u8>> {
     let new = match codec {
         Codec::H264 => h264(&raw)?,
         Codec::Hevc => hevc(&raw)?,
+        #[cfg(windows)]
+        Codec::Av2 => return None,
         Codec::Av1 => return None,
     };
     Some([&au[..start], &escape(&new), &au[stop..]].concat())

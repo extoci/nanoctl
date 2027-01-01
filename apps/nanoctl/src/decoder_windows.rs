@@ -47,13 +47,21 @@ const HELD_TOO_LONG: u32 = 8;
 const STEP: i64 = 10_000;
 
 pub use crate::low_delay::Codec;
+#[path = "../../../labs/av2/pipe.rs"]
+mod av2;
+pub fn av2_installed() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(av2::installed)
+}
 
 impl Codec {
     /// The session already removed unsupported and previously failed decoders.
     pub fn negotiate(available: &[String], preference: Option<&str>) -> Self {
         let has = |name: &str| available.iter().any(|c| c.eq_ignore_ascii_case(name));
         let wants = |name: &str| preference.is_some_and(|p| p.eq_ignore_ascii_case(name));
-        if wants("h264") && has("h264") {
+        if wants("av2") && has("av2") {
+            Self::Av2
+        } else if wants("h264") && has("h264") {
             Self::H264
         } else if wants("hevc") && has("hevc") {
             Self::Hevc
@@ -71,6 +79,7 @@ impl Codec {
         static HEVC: OnceLock<bool> = OnceLock::new();
         let probe = match self {
             Self::H264 => return true, // OpenH264 is always available.
+            Self::Av2 => return false,
             Self::Av1 => &AV1,
             Self::Hevc => &HEVC,
         };
@@ -189,17 +198,65 @@ impl Decoder {
 
 /// Whether an Annex B access unit holds a picture that needs no earlier ones.
 fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
-    if codec == Codec::Av1 {
+    if matches!(codec, Codec::Av1 | Codec::Av2) {
         return false; // Only the transport keyframe flag applies.
     }
     au.windows(4).any(|w| {
         w[..3] == [0, 0, 1]
             && match codec {
-                Codec::Av1 => unreachable!(),
+                Codec::Av1 | Codec::Av2 => unreachable!(),
                 Codec::H264 => w[3] & 0x1f == 5,
                 Codec::Hevc => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
             }
     })
+}
+
+fn decode_av2(
+    recycle: &mpsc::SyncSender<Vec<u8>>,
+    packets: mpsc::Receiver<Packet>,
+    out: &mpsc::Sender<Result<SendFrame, String>>,
+) -> Result<()> {
+    use std::io::Read;
+    let mut worker = av2::Pipe::spawn("decode")?;
+    for packet in packets {
+        let Some((&flag, unit)) = packet.au.split_first() else {
+            continue;
+        };
+        anyhow::ensure!(
+            flag <= 1 && !unit.is_empty() && unit.len() <= 32 * 1024 * 1024,
+            "invalid AV2 unit"
+        );
+        worker.start(3, &[unit.len() as u32], unit)?;
+        let w = worker.number()?;
+        let h = worker.number()?;
+        anyhow::ensure!(
+            (16..=8192).contains(&w) && (16..=8192).contains(&h) && (w | h) & 1 == 0,
+            "invalid AV2 dimensions"
+        );
+        let n = (w * h) as usize;
+        let mut y = vec![0; n];
+        let mut uv = vec![0; n / 2];
+        worker.output.read_exact(&mut y)?;
+        worker.output.read_exact(&mut uv)?;
+        worker.finish()?;
+        let picture = Picture::Bytes(ByteFrame::new(
+            w,
+            h,
+            Format::Nv12Video,
+            // The host feeds limited-range BT.601 I420 to the raw plane API.
+            ColorInfo {
+                matrix: rune::native_surface::Matrix::Bt601,
+                ..ColorInfo::default()
+            },
+            [y, uv],
+        ));
+        let timing = packet.done(0, false);
+        let _ = recycle.try_send(packet.au);
+        if out.send(Ok(SendFrame::new(picture, timing))).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn work(
@@ -208,6 +265,12 @@ fn work(
     recycle: mpsc::SyncSender<Vec<u8>>,
     out: mpsc::Sender<Result<SendFrame, String>>,
 ) {
+    if codec == Codec::Av2 {
+        if let Err(error) = decode_av2(&recycle, packets, &out) {
+            let _ = out.send(Err(format!("AV2 decoder failed. {error:#}")));
+        }
+        return;
+    }
     let mut hardware = match Hardware::new(codec) {
         Ok(hardware) => Some(hardware),
         Err(error) if codec != Codec::H264 => {
@@ -323,6 +386,7 @@ impl Hardware {
             let profile = match codec {
                 Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
                 Codec::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+                Codec::Av2 => unreachable!("AV2 uses dav2d"),
                 Codec::Av1 => D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0,
             };
             let video: ID3D11VideoDevice = device.cast()?;
@@ -443,7 +507,7 @@ impl Hardware {
         if self.mark_end {
             // An access unit delimiter belongs to the next picture, so it completes this one.
             packet.au.extend_from_slice(match self.codec {
-                Codec::Av1 => &[],
+                Codec::Av1 | Codec::Av2 => &[],
                 Codec::H264 => &[0, 0, 0, 1, 0x09, 0xf0],
                 Codec::Hevc => &[0, 0, 0, 1, 0x46, 0x01, 0x50],
             });
@@ -567,6 +631,7 @@ fn subtype(codec: Codec) -> windows::core::GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
         Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av2 => unreachable!("AV2 uses dav2d"),
         Codec::Av1 => MFVideoFormat_AV1,
     }
 }

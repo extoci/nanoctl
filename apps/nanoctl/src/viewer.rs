@@ -1586,7 +1586,14 @@ fn picture(v: &Viewer) -> El {
     ));
     const FPS: [Option<u32>; 5] = [None, Some(240), Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
-    const CODEC: [&str; 3] = ["av1", "hevc", "h264"];
+    const CODEC: [&str; 4] = ["av1", "hevc", "h264", "av2"];
+    let formats: &[&str] = &["AV1", "HEVC", "H.264"];
+    #[cfg(windows)]
+    let formats = if crate::decoder::av2_installed() {
+        &["AV1", "HEVC", "H.264", "AV2 Lab"][..]
+    } else {
+        formats
+    };
     body.child(heading("Frames per second"))
         .child(segments(
             "fps",
@@ -1604,7 +1611,7 @@ fn picture(v: &Viewer) -> El {
         .child(heading("Video format"))
         .child(segments(
             "codec",
-            &["AV1", "HEVC", "H.264"],
+            formats,
             CODEC
                 .iter()
                 .position(|codec| *codec == v.active_codec.or(p.codec.as_deref()).unwrap_or("av1")),

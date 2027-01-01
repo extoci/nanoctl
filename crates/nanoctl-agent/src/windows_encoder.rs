@@ -1194,6 +1194,7 @@ fn output_format(codec: VideoCodec, h264_high: bool) -> (windows::core::GUID, u3
         VideoCodec::H264 if h264_high => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32),
         VideoCodec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_Base.0 as u32),
         VideoCodec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+        VideoCodec::Av2 => unreachable!("Vulkan AV2 uses a dedicated backend"),
         VideoCodec::Av1 => (MFVideoFormat_AV1, eAVEncAV1VProfile_Main_420_8.0 as u32),
     }
 }
@@ -1216,6 +1217,7 @@ fn sequence_header(codec: VideoCodec, transform: &IMFTransform) -> Option<Vec<u8
 
 fn extract_sequence_header_blob(codec: VideoCodec, bytes: &[u8]) -> Option<Vec<u8>> {
     match codec {
+        VideoCodec::Av2 => unreachable!("Vulkan AV2 uses a dedicated backend"),
         VideoCodec::Av1 => crate::codec::extract_av1_sequence_header(bytes),
         VideoCodec::H264 | VideoCodec::Hevc => {
             crate::codec::has_parameter_sets(codec, bytes).then(|| bytes.to_vec())
