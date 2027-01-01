@@ -21,6 +21,8 @@ typedef struct {
     uint32_t fps;
     uint32_t codec;
     bool av1_lab;
+    bool target_quality;
+    uint32_t average_qp;
     HANDLE completion;
     bool registered_event;
 } NanoWinNvenc;
@@ -46,8 +48,19 @@ static void rate_control(NanoWinNvenc *h, uint32_t bitrate) {
     if (fps == 0) {
         fps = 60;
     }
-    rc->rateControlMode = h->av1_lab ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
-    rc->averageBitRate = bitrate;
+    if (h->target_quality) {
+        // An average rate would make the driver spend it. Without one, a frame
+        // stops growing at this quality and the bitrate is only a limit. H.264
+        // and HEVC use a scale up to 51, AV1 up to 63.
+        rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        rc->averageBitRate = 0;
+        rc->targetQuality = h->codec == NANO_WIN_CODEC_AV1    ? 25
+                            : h->codec == NANO_WIN_CODEC_HEVC ? 20
+                                                              : 19;
+    } else {
+        rc->rateControlMode = h->av1_lab ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
+        rc->averageBitRate = bitrate;
+    }
     rc->maxBitRate = bitrate;
     rc->vbvBufferSize = bitrate / fps + (bitrate % fps != 0 ? 1u : 0u);
     rc->vbvInitialDelay = rc->vbvBufferSize;
@@ -158,6 +171,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     uint32_t av1_lab,
     uint32_t events,
     uint32_t full_color,
+    uint32_t target_quality,
     char *error,
     size_t len
 ) {
@@ -175,6 +189,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     h->fps = fps == 0 ? 60 : fps;
     h->codec = codec;
     h->av1_lab = codec == NANO_WIN_CODEC_AV1 && av1_lab;
+    h->target_quality = target_quality != 0;
 
     h->library = LoadLibraryW(L"nvEncodeAPI64.dll");
     if (!h->library) {
@@ -492,6 +507,7 @@ int nanoctl_win_nvenc_encode(
         return fail(error, len, "nvEncLockBitstream failed", (int)status);
     }
 
+    h->average_qp = lock.frameAvgQP;
     callback(user, (const uint8_t *)lock.bitstreamBufferPtr, (size_t)lock.bitstreamSizeInBytes);
 
     NVENCSTATUS unlock_status = h->api.nvEncUnlockBitstream(h->session, h->output);
@@ -503,6 +519,10 @@ int nanoctl_win_nvenc_encode(
         return fail(error, len, "nvEncUnmapInputResource failed", (int)unmap_status);
     }
     return 0;
+}
+
+uint32_t nanoctl_win_nvenc_average_qp(const NanoWinNvenc *h) {
+    return h ? h->average_qp : 0;
 }
 
 uint64_t nanoctl_win_nvenc_thread_cycles(void) {

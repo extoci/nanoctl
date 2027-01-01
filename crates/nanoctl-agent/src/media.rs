@@ -1478,6 +1478,11 @@ pub(crate) trait FrameEncoder {
     fn color_convert_ns(&self) -> u64 {
         0
     }
+    /// How coarsely the last frame was compressed, on the codec's own scale.
+    /// Lower is sharper. `None` when the encoder doesn't say.
+    fn average_qp(&self) -> Option<u32> {
+        None
+    }
     /// Returns a spent encoded-frame buffer from the writer so the encoder can
     /// reuse its warm allocation instead of calling the OS heap on every frame.
     fn recycle_output_buffer(&mut self, _buf: Vec<u8>) {}
@@ -3098,6 +3103,10 @@ impl EncoderBackend {
         self.active
             .as_ref()
             .map_or(0, |active| active.encoder.color_convert_ns())
+    }
+
+    fn average_qp(&self) -> Option<u32> {
+        self.active.as_ref()?.encoder.average_qp()
     }
 
     fn new(
@@ -6648,6 +6657,7 @@ fn spawn_video_inner(
                                 profile: encoder.encoder.id(),
                                 is_keyframe: frame_is_idr,
                                 encoded_bytes: frame.bytes.len() as u32,
+                                average_qp: encoder.encoder.average_qp(),
                                 target_kbps: producer_stats.target_kbps.load(Ordering::Relaxed),
                                 target_fps: controller.decision().fps,
                                 width: frame.width,
