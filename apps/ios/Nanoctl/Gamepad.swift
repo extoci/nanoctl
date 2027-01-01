@@ -914,6 +914,8 @@ final class Gamepad {
         let bridge = directBridge
         for (slot, controller) in controllers.enumerated() {
             guard let controller else { continue }
+            // Lights up the player number on controllers that have one.
+            controller.playerIndex = GCControllerPlayerIndex(rawValue: slot) ?? .indexUnset
             controller.handlerQueue = bridge.queue
             controller.extendedGamepad?.valueChangedHandler = { [weak self, weak bridge] _, _ in
                 guard let bridge else { return }
