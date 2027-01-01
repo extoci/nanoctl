@@ -473,6 +473,13 @@ pub fn prepare_av1_access_unit(bytes: &mut Vec<u8>) -> Result<Av1AccessUnit> {
         read = end;
     }
     bytes.truncate(write);
+    if write == first {
+        // Only trailing padding was removed. All validated offsets still apply.
+        return Ok(Av1AccessUnit {
+            first_padding: None,
+            ..info
+        });
+    }
     inspect_av1_access_unit(bytes)
 }
 

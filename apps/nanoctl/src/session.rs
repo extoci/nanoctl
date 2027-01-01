@@ -2521,6 +2521,12 @@ async fn apply_video_action(
                 "video.decoder_input",
                 || serde_json::json!({"frame_id": seq, "bytes": au.len(), "keyframe": key}),
             );
+            #[cfg(windows)]
+            let (result, au) = {
+                let mut au = au;
+                (decoder.decode_owned(&mut au, key, seq), au)
+            };
+            #[cfg(not(windows))]
             let result = decoder.decode(&au, key, seq);
             video.recycle_decoded_frame(au);
             if let Err(error) = result {

@@ -139,6 +139,7 @@ impl SendFrame {
 pub struct Decoder {
     codec: Codec,
     queue: mpsc::SyncSender<Packet>,
+    returned: mpsc::Receiver<Vec<u8>>,
     /// After a dropped frame, later ones refer to a picture we never decoded.
     needs_key: bool,
 }
@@ -146,23 +147,28 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(codec: Codec, out: mpsc::Sender<Result<SendFrame, String>>) -> Self {
         let (queue, packets) = mpsc::sync_channel::<Packet>(BACKLOG);
+        let (recycle, returned) = mpsc::sync_channel(BACKLOG);
         std::thread::Builder::new()
             .name("video-decode".into())
-            .spawn(move || work(codec, packets, out))
+            .spawn(move || work(codec, packets, recycle, out))
             .expect("start the video thread");
         Self {
             codec,
             queue,
+            returned,
             needs_key: false,
         }
     }
 
-    pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
+    /// Move the assembled frame to the worker and return an older buffer for reassembly.
+    pub fn decode_owned(&mut self, au: &mut Vec<u8>, key: bool, seq: u32) -> Result<()> {
         if self.needs_key && !key && !starts_fresh(self.codec, au) {
             return Ok(());
         }
         let packet = Packet {
-            au: crate::low_delay::rewrite(self.codec, au).unwrap_or_else(|| au.to_vec()),
+            au: crate::low_delay::rewrite(self.codec, au).unwrap_or_else(|| {
+                std::mem::replace(au, self.returned.try_recv().unwrap_or_default())
+            }),
             seq,
             key,
             arrived: Instant::now(),
@@ -183,10 +189,13 @@ impl Decoder {
 
 /// Whether an Annex B access unit holds a picture that needs no earlier ones.
 fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
+    if codec == Codec::Av1 {
+        return false; // Only the transport keyframe flag applies.
+    }
     au.windows(4).any(|w| {
         w[..3] == [0, 0, 1]
             && match codec {
-                Codec::Av1 => false, // Only the transport keyframe flag applies.
+                Codec::Av1 => unreachable!(),
                 Codec::H264 => w[3] & 0x1f == 5,
                 Codec::Hevc => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
             }
@@ -196,6 +205,7 @@ fn starts_fresh(codec: Codec, au: &[u8]) -> bool {
 fn work(
     codec: Codec,
     packets: mpsc::Receiver<Packet>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
     out: mpsc::Sender<Result<SendFrame, String>>,
 ) {
     let mut hardware = match Hardware::new(codec) {
@@ -209,13 +219,15 @@ fn work(
     let mut software = None;
     let mut proven = false;
     let mut failures = 0;
-    while let Ok(packet) = packets.recv() {
+    while let Ok(mut packet) = packets.recv() {
         let result = if let Some(decoder) = &mut hardware {
-            decoder.decode(packet)
+            decoder.decode(&mut packet)
         } else {
             decode_software(&mut software, &packet.au)
                 .map(|picture| picture.map(|picture| (picture, packet.done(0, false))))
         };
+        // Media Foundation and OpenH264 have consumed the compressed bytes.
+        let _ = recycle.try_send(packet.au);
         match result {
             Ok(Some((picture, timing))) => {
                 proven = true;
@@ -427,7 +439,7 @@ impl Hardware {
         }
     }
 
-    fn decode(&mut self, mut packet: Packet) -> Result<Option<(Picture, Timing)>> {
+    fn decode(&mut self, packet: &mut Packet) -> Result<Option<(Picture, Timing)>> {
         if self.mark_end {
             // An access unit delimiter belongs to the next picture, so it completes this one.
             packet.au.extend_from_slice(match self.codec {
