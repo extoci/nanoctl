@@ -24,7 +24,7 @@ fetch dec https://code.videolan.org/videolan/dav2d.git 293407c3042636831bc246392
 
 cxx=(c++)
 options=(--buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false)
-libraries=()
+libraries=() # Empty on a Mac, whose old bash then calls it unset. Hence the + below.
 exe=nanoctl-av2-v1
 case "$platform" in
   windows)
@@ -68,7 +68,7 @@ if [ "$platform" = windows ]; then
   libraries=(-L. -lvulkan -static -s)
 fi
 "${cxx[@]}" -std=c++17 -O2 "${includes[@]}" "${sources[@]}" \
-  "$(find build/src -name '*dav2d.a' | head -1)" "${libraries[@]}" -o "av2/$exe"
+  "$(find build/src -name '*dav2d.a' | head -1)" ${libraries[@]+"${libraries[@]}"} -o "av2/$exe"
 cp dec/COPYING av2/dav2d-COPYING.txt
 
 cp av2/* "$out/"
