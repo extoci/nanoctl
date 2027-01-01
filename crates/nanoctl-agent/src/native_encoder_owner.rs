@@ -214,10 +214,79 @@ impl Status {
     }
 }
 
-type Command = Box<dyn FnOnce(&mut dyn FrameEncoder) + Send>;
+// Only one request can be outstanding. Keep both channel rings for the
+// session and move each frame through them without allocating a closure.
+enum Input {
+    Shared(SharedCpuFrame, PixelFormat, bool),
+    Packed(Vec<u8>, (u32, u32), PixelFormat, bool),
+    #[cfg(windows)]
+    Gpu(super::GpuFrameRef, u32, u32),
+    #[cfg(target_os = "macos")]
+    Mac(super::NativeVideoFrame),
+}
+
+struct FrameJob {
+    input: Input,
+    hints: Vec<u8>,
+    #[cfg(any(windows, test))]
+    recycled: [Option<Vec<u8>>; super::MAX_RECYCLED_ENCODED_BUFFERS],
+}
+
+struct Reply {
+    result: Result<Option<EncodedFrame>>,
+    status: Status,
+    hints: Vec<u8>,
+    pixels: Option<Vec<u8>>,
+}
+
+impl FrameJob {
+    fn run(self, encoder: &mut dyn FrameEncoder) -> Reply {
+        #[cfg(any(windows, test))]
+        for buf in self.recycled.into_iter().flatten() {
+            encoder.recycle_output_buffer(buf);
+        }
+        let mut pixels = None;
+        // Release shared inputs before notifying the producer so capture and
+        // resize pools can immediately reuse the surface or pixel allocation.
+        let result = match self.input {
+            Input::Shared(frame, format, has_hints) => encoder
+                .encode_shared_cpu(&frame, format, has_hints.then_some(self.hints.as_slice()))
+                .map(Some),
+            Input::Packed(data, (width, height), format, has_hints) => {
+                let result = RgbaFrame::from_raw(width, height, data.as_slice())
+                    .context("invalid native encoder input")
+                    .and_then(|frame| {
+                        encoder.encode_format_with_constant_mb(
+                            &frame,
+                            format,
+                            has_hints.then_some(self.hints.as_slice()),
+                        )
+                    });
+                pixels = Some(data);
+                result.map(Some)
+            }
+            #[cfg(windows)]
+            Input::Gpu(frame, width, height) => encoder.encode_d3d11(&frame, width, height),
+            #[cfg(target_os = "macos")]
+            Input::Mac(frame) => encoder.encode_native_macos(&frame),
+        };
+        Reply {
+            result,
+            status: Status::read(encoder),
+            hints: self.hints,
+            pixels,
+        }
+    }
+}
+
+enum Command {
+    Control(Box<dyn FnOnce(&mut dyn FrameEncoder) + Send>),
+    Frame(FrameJob),
+}
 
 pub(super) struct NativeOwner {
     commands: Option<mpsc::SyncSender<Command>>,
+    replies: mpsc::Receiver<Reply>,
     finished: mpsc::Receiver<()>,
     reservation: WorkerHandle,
     status: Status,
@@ -248,6 +317,7 @@ impl NativeOwner {
         let reservation = owner.0.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (commands, requests) = mpsc::sync_channel::<Command>(1);
+        let (reply_tx, replies) = mpsc::sync_channel(1);
         let (finished_tx, finished) = mpsc::channel();
         std::thread::Builder::new()
             .name("nanoctl-native-encoder".into())
@@ -260,7 +330,14 @@ impl NativeOwner {
                     Ok(mut encoder) => {
                         if ready_tx.send(Ok(Status::read(&*encoder))).is_ok() {
                             while let Ok(command) = requests.recv() {
-                                command(&mut *encoder);
+                                match command {
+                                    Command::Control(call) => call(&mut *encoder),
+                                    Command::Frame(job) => {
+                                        if reply_tx.send(job.run(&mut *encoder)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                         drop(encoder);
@@ -277,6 +354,7 @@ impl NativeOwner {
             .context("native encoder owner thread could not start")?;
         let mut proxy = Self {
             commands: Some(commands),
+            replies,
             finished,
             reservation,
             status: Status::default(),
@@ -312,6 +390,34 @@ impl NativeOwner {
         }
     }
 
+    fn submit(&mut self, input: Input, hints: Option<&[u8]>) -> Result<Option<EncodedFrame>> {
+        self.constant_mb.clear();
+        if let Some(map) = hints {
+            self.constant_mb.extend_from_slice(map);
+        }
+        self.commands
+            .as_ref()
+            .context("native encoder owner is unavailable")?
+            .try_send(Command::Frame(FrameJob {
+                input,
+                hints: std::mem::take(&mut self.constant_mb),
+                #[cfg(any(windows, test))]
+                recycled: std::mem::take(&mut self.recycled_outputs),
+            }))
+            .map_err(|_| anyhow::anyhow!("native encoder owner cannot accept work"))?;
+        let reply = receive(&self.replies, self.timeout).inspect_err(|_| {
+            // A late reply can never be consumed by a later frame.
+            self.reservation.fail();
+            self.commands.take();
+        })?;
+        self.status = reply.status;
+        self.constant_mb = reply.hints;
+        if let Some(pixels) = reply.pixels {
+            self.pixels = pixels;
+        }
+        reply.result
+    }
+
     fn call<T: Send + 'static>(
         &mut self,
         call: impl FnOnce(&mut dyn FrameEncoder) -> Result<T> + Send + 'static,
@@ -324,14 +430,14 @@ impl NativeOwner {
         #[cfg(any(windows, test))]
         let recycled = std::mem::take(&mut self.recycled_outputs);
         commands
-            .try_send(Box::new(move |encoder| {
+            .try_send(Command::Control(Box::new(move |encoder| {
                 #[cfg(any(windows, test))]
                 for buf in recycled.into_iter().flatten() {
                     encoder.recycle_output_buffer(buf);
                 }
                 let result = call(encoder);
                 let _ = tx.send(Ok((result, Status::read(encoder))));
-            }))
+            })))
             .map_err(|_| anyhow::anyhow!("native encoder owner cannot accept work"))?;
         let (result, status) = self.wait(&rx)?;
         self.status = status;
@@ -421,23 +527,11 @@ impl FrameEncoder for NativeOwner {
         let mut pixels = std::mem::take(&mut self.pixels);
         pixels.clear();
         pixels.extend_from_slice(frame.as_raw());
-        let dimensions = frame.dimensions();
-        let has_constant_mb = constant_mb.is_some();
-        let mut owned_constant_mb = std::mem::take(&mut self.constant_mb);
-        owned_constant_mb.clear();
-        if let Some(constant_mb) = constant_mb {
-            owned_constant_mb.extend_from_slice(constant_mb);
-        }
-        let (result, pixels, constant_mb) = self.call(move |encoder| {
-            let frame = RgbaFrame::from_raw(dimensions.0, dimensions.1, pixels.as_slice())
-                .context("invalid native encoder input")?;
-            let hint = has_constant_mb.then_some(owned_constant_mb.as_slice());
-            let result = encoder.encode_format_with_constant_mb(&frame, format, hint);
-            Ok((result, pixels, owned_constant_mb))
-        })?;
-        self.pixels = pixels;
-        self.constant_mb = constant_mb;
-        result
+        self.submit(
+            Input::Packed(pixels, frame.dimensions(), format, constant_mb.is_some()),
+            constant_mb,
+        )?
+        .context("native encoder returned no CPU frame")
     }
 
     fn encode_shared_cpu(
@@ -446,23 +540,11 @@ impl FrameEncoder for NativeOwner {
         format: PixelFormat,
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
-        // Keep the original backing allocation alive even if the caller times
-        // out. Drop the worker's reference before waking the resizer for reuse.
-        let frame = frame.clone();
-        let mut hints = std::mem::take(&mut self.constant_mb);
-        hints.clear();
-        let has_hints = constant_mb.is_some();
-        if let Some(map) = constant_mb {
-            hints.extend_from_slice(map);
-        }
-        let (result, hints) = self.call(move |encoder| {
-            let result =
-                encoder.encode_shared_cpu(&frame, format, has_hints.then_some(hints.as_slice()));
-            drop(frame);
-            Ok((result, hints))
-        })?;
-        self.constant_mb = hints;
-        result
+        self.submit(
+            Input::Shared(frame.clone(), format, constant_mb.is_some()),
+            constant_mb,
+        )?
+        .context("native encoder returned no CPU frame")
     }
 
     #[cfg(target_os = "macos")]
@@ -470,8 +552,7 @@ impl FrameEncoder for NativeOwner {
         &mut self,
         frame: &super::NativeVideoFrame,
     ) -> Result<Option<EncodedFrame>> {
-        let frame = frame.clone();
-        self.call(move |encoder| encoder.encode_native_macos(&frame))
+        self.submit(Input::Mac(frame.clone()), None)
     }
 
     #[cfg(target_os = "windows")]
@@ -486,8 +567,7 @@ impl FrameEncoder for NativeOwner {
         width: u32,
         height: u32,
     ) -> Result<Option<EncodedFrame>> {
-        let gpu = gpu.clone();
-        self.call(move |encoder| encoder.encode_d3d11(&gpu, width, height))
+        self.submit(Input::Gpu(gpu.clone(), width, height), None)
     }
 
     #[cfg(target_os = "windows")]
