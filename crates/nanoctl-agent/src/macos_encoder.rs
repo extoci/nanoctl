@@ -347,7 +347,6 @@ struct EncoderState {
 struct VtSession {
     session: ffi::VTCompressionSessionRef,
     callback_ref_con: *mut c_void,
-    codec: VideoCodec,
     out_rx: mpsc::Receiver<Result<VtEncoded, String>>,
 }
 
@@ -405,7 +404,6 @@ impl VtSession {
         let session = Self {
             session,
             callback_ref_con,
-            codec,
             out_rx: rx,
         };
         session.configure(bitrate_kbps, max_fps, latency_mode, codec, h264_high)?;
@@ -432,10 +430,6 @@ impl VtSession {
             false,
         )?;
         self.set_number(
-            unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
-            rate_control_bitrate(codec, bitrate_kbps) * 1_000.0,
-        )?;
-        self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_ExpectedFrameRate },
             f64::from(max_fps),
         )?;
@@ -455,18 +449,7 @@ impl VtSession {
             LatencyMode::Quality => 0.85,
         };
         self.set_number(unsafe { ffi::kVTCompressionPropertyKey_Quality }, quality)?;
-        let window_seconds = data_rate_window_seconds();
-        let window_bytes =
-            CFNumber::from_f64(rate_control_bitrate(codec, bitrate_kbps) * 125.0 * window_seconds);
-        let seconds = CFNumber::from_f64(window_seconds);
-        let limits = CFArray::from_values(&[&window_bytes, &seconds]);
-        // SAFETY: key and CFArray value are valid for this call.
-        unsafe {
-            self.set_property(
-                ffi::kVTCompressionPropertyKey_DataRateLimits,
-                limits.as_ptr().cast(),
-            )
-        }?;
+        self.set_bitrate(bitrate_kbps)?;
         // ScreenCaptureKit supplies nonlinear sRGB pixels. sRGB uses BT.709 primaries
         // but a different transfer function. Use BT.709 for the RGB-to-YCbCr matrix.
         // SAFETY: all keys and CVImageBuffer constants are process-lifetime CFStrings.
@@ -560,12 +543,10 @@ impl VtSession {
     fn set_bitrate(&self, target_kbps: u32) -> Result<()> {
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
-            rate_control_bitrate(self.codec, target_kbps) * 1_000.0,
+            f64::from(target_kbps) * 1_000.0,
         )?;
         let window_seconds = data_rate_window_seconds();
-        let window_bytes = CFNumber::from_f64(
-            rate_control_bitrate(self.codec, target_kbps) * 125.0 * window_seconds,
-        );
+        let window_bytes = CFNumber::from_f64(f64::from(target_kbps) * 125.0 * window_seconds);
         let seconds = CFNumber::from_f64(window_seconds);
         let limits = CFArray::from_values(&[&window_bytes, &seconds]);
         // SAFETY: key and CFArray value are valid for this call.
@@ -688,19 +669,6 @@ fn cf_boolean(value: bool) -> ffi::CFTypeRef {
         }
     }
     .cast()
-}
-
-fn rate_control_bitrate(codec: VideoCodec, target_kbps: u32) -> f64 {
-    // VideoToolbox's HEVC encoder has substantial quality headroom over H.264 at
-    // the same numeric target in bandwidth-constrained operation. Give HEVC a
-    // reduced rate-control target so part of that efficiency becomes bandwidth savings.
-    const HEVC_RATE_CONTROL_SCALE: f64 = 0.7;
-    let scale = if codec == VideoCodec::Hevc {
-        HEVC_RATE_CONTROL_SCALE
-    } else {
-        1.0
-    };
-    f64::from(target_kbps) * scale
 }
 
 fn data_rate_window_seconds() -> f64 {
