@@ -58,6 +58,9 @@ pub(crate) const DISPLAY_SYNC: &str = "display-sync";
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
+#[cfg(feature = "media")]
+pub(crate) const CLIPBOARD: &str = "advanced-clipboard";
+
 #[cfg(feature = "web-viewer")]
 pub(crate) const WEB_VIEWER: &str = "web-viewer";
 
@@ -70,6 +73,14 @@ static ELEMENTS: &[Element] = &[
         title: "Open the desktop in a browser",
         description: "Open /viewer at the host HTTPS address on your tailnet. Use a browser with WebTransport and WebCodecs.",
         tradeoff: "Connecting replaces the current session. Clipboard transfers are text only. The host can try a direct path outside Tailscale unless disabled in config.toml.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: CLIPBOARD,
+        title: "Advanced clipboard sharing",
+        description: "Copy and paste pictures and screenshots, not only text. Needs the Mac or Windows app on this version or later.",
+        tradeoff: "Pasting a large picture waits until it has arrived.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]

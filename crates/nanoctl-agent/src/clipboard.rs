@@ -6,9 +6,19 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 #[cfg(feature = "media")]
+use crate::clipboard_image::{self, Image};
+
+#[cfg(feature = "media")]
+enum Set {
+    Text(String),
+    /// Answers once the picture can be pasted.
+    Image(Image, tokio::sync::oneshot::Sender<bool>),
+}
+
+#[cfg(feature = "media")]
 #[derive(Clone)]
 pub struct Backend {
-    sets: mpsc::SyncSender<String>,
+    sets: mpsc::SyncSender<Set>,
     pub changes: watch::Receiver<Option<String>>,
     current: watch::Receiver<Option<String>>,
 }
@@ -65,7 +75,12 @@ impl Backend {
     }
 
     pub fn set(&self, text: String) {
-        let _ = self.sets.try_send(text);
+        let _ = self.sets.try_send(Set::Text(text));
+    }
+
+    pub async fn set_image(&self, image: Image) -> bool {
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.sets.try_send(Set::Image(image, done)).is_ok() && result.await.unwrap_or(false)
     }
 }
 
@@ -91,7 +106,7 @@ fn set_text_with_retry<E>(
     false
 }
 
-fn drain_latest(first: String, receiver: &mpsc::Receiver<String>) -> String {
+fn drain_latest<T>(first: T, receiver: &mpsc::Receiver<T>) -> T {
     let mut latest = first;
     while let Ok(next) = receiver.try_recv() {
         latest = next;
@@ -101,7 +116,7 @@ fn drain_latest(first: String, receiver: &mpsc::Receiver<String>) -> String {
 
 #[cfg(feature = "media")]
 fn start() -> Option<Backend> {
-    let (sets, requests) = mpsc::sync_channel::<String>(16);
+    let (sets, requests) = mpsc::sync_channel::<Set>(16);
     let (changes, receiver) = watch::channel(None);
     let (current, snapshot) = watch::channel(None);
     let (ready, opened) = mpsc::sync_channel(1);
@@ -117,28 +132,60 @@ fn start() -> Option<Backend> {
                 changes.send_replace(state.changed(text, &current));
             }
             let _ = ready.send(true);
+            let images = crate::labs::active().contains(crate::labs::CLIPBOARD);
+            let mut seen = clipboard_image::changes();
             loop {
                 match requests.recv_timeout(Duration::from_millis(350)) {
-                    Ok(first) => {
-                        let text = drain_latest(first, &requests);
-                        if set_text_with_retry(
-                            |value| clipboard.set_text(value.to_owned()),
-                            &text,
-                            SET_RETRY_ATTEMPTS,
-                            SET_RETRY_DELAY,
-                        ) {
-                            current.send_replace(encode(&text));
-                            state.last = Some(text);
-                            changes.send_replace(None);
+                    Ok(first) => match drain_latest(first, &requests) {
+                        Set::Image(image, done) => {
+                            let set = image.write(&mut clipboard).is_ok();
+                            let _ = done.send(set);
+                            if set {
+                                // The viewer has it. Offer it under the id the viewer knows.
+                                clipboard_image::offer(image.pack().ok());
+                                seen = clipboard_image::changes();
+                                state.last = None;
+                                current.send_replace(None);
+                                changes.send_replace(None);
+                            }
                         }
-                    }
+                        Set::Text(text) => {
+                            if set_text_with_retry(
+                                |value| clipboard.set_text(value.to_owned()),
+                                &text,
+                                SET_RETRY_ATTEMPTS,
+                                SET_RETRY_DELAY,
+                            ) {
+                                current.send_replace(encode(&text));
+                                state.last = Some(text);
+                                clipboard_image::offer(None);
+                                changes.send_replace(None);
+                            }
+                        }
+                    },
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if let Ok(text) = clipboard.get_text()
-                    && let Some(message) = state.changed(text, &current)
+                if let Ok(text) = clipboard.get_text() {
+                    if let Some(message) = state.changed(text, &current) {
+                        clipboard_image::offer(None);
+                        changes.send_replace(Some(message));
+                    }
+                } else if images
+                    // One receiver stays with the backend. The others are viewers.
+                    && changes.receiver_count() > 1
+                    && clipboard_image::changes() != seen
                 {
-                    changes.send_replace(Some(message));
+                    seen = clipboard_image::changes();
+                    let copied = Image::read(&mut clipboard).and_then(|image| image.pack().ok());
+                    if let Some(image) = &copied {
+                        // Text copied before this picture is new again when it comes back.
+                        state.last = None;
+                        let message = clipboard_image::announce(&image.id);
+                        current.send_replace(Some(message.clone()));
+                        changes.send_replace(Some(message));
+                    }
+                    clipboard_image::offer(copied);
                 }
             }
         })
@@ -242,7 +289,7 @@ mod tests {
 
     #[test]
     fn coalesces_queued_clipboard_requests_to_latest() {
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
         tx.send("first".into()).unwrap();
         tx.send("second".into()).unwrap();
         tx.send("latest".into()).unwrap();

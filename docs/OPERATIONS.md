@@ -132,6 +132,15 @@ Tailscale uses a relay, unless you turn off [Direct](#direct-connection).
 Run `nanoctl labs disable web-viewer` and `nanoctl labs apply` to remove
 the page and disable browser connections.
 
+### Advanced clipboard sharing
+
+With `advanced-clipboard`, copy and paste also work for pictures and screenshots.
+Use the Mac or Windows app with the same version or later. Pasting into the host
+sends the picture first. To get pictures the other way, turn on **Copy to this
+computer** in the controls. The host keeps them in memory only. They need the
+same control permission as clipboard text. When a program copies text and a
+picture together, such as a spreadsheet, the text wins. Files are not shared.
+
 ### DualSense (Windows, experimental)
 
 With this Lab, games on the host see a real DualSense instead of a DualShock 4,

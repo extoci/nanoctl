@@ -63,6 +63,12 @@ pub enum Action {
     },
     /// Copy the newest recording of another computer into a folder and print its path.
     FetchRecording { base: String, folder: PathBuf },
+    /// Send the picture on this computer's clipboard to another computer's.
+    #[cfg(feature = "media")]
+    PushImage { base: String },
+    /// Get the picture that another computer copied.
+    #[cfg(feature = "media")]
+    PullImage { base: String },
     /// Succeeds when the controller driver is installed.
     Driver,
 }
@@ -154,6 +160,10 @@ pub async fn run(action: Action, config_path: &Path) -> Result<()> {
                 println!("{}", path.display());
             }
         }
+        #[cfg(feature = "media")]
+        Action::PushImage { base } => crate::clipboard_image::push(&base).await?,
+        #[cfg(feature = "media")]
+        Action::PullImage { base } => crate::clipboard_image::pull(&base).await?,
         Action::Driver => {
             #[cfg(all(windows, feature = "media"))]
             vigem_client::Client::connect().context("ViGEmBus unavailable")?;
