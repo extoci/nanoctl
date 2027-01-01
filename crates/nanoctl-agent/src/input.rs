@@ -2966,7 +2966,7 @@ fn display_pixel(value: f64, extent: u32, origin: i32) -> i32 {
 const PIXELS_PER_NOTCH: f64 = 100.0;
 
 /// Browsers, the apps built on them, and Microsoft's modern apps move by any amount.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn scrolls_smoothly(window_class: &str) -> bool {
     window_class.starts_with("Chrome_")
         || matches!(
