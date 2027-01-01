@@ -117,6 +117,7 @@ pub struct Viewer {
     over: Option<bool>,
     records: bool,
     bypasses: bool,
+    av2: bool,
     /// Whether it hands out what it recorded.
     shares: bool,
     log: (Log, f32),
@@ -423,6 +424,7 @@ impl Viewer {
             over: None,
             records: false,
             bypasses: false,
+            av2: false,
             shares: false,
             log: (Log::Off, now),
             report: None,
@@ -631,11 +633,13 @@ impl Viewer {
                     images,
                     records,
                     bypasses,
+                    av2,
                     shares,
                 } => {
                     self.records = records;
                     self.bypasses = bypasses;
                     self.images = images;
+                    self.av2 = av2;
                     self.shares = shares;
                     self.target.os = os;
                     self.displays = displays;
@@ -1650,12 +1654,10 @@ fn picture(v: &Viewer) -> El {
     const FPS: [Option<u32>; 5] = [None, Some(240), Some(120), Some(60), Some(30)];
     const KBPS: [Option<u32>; 4] = [None, Some(20_000), Some(10_000), Some(5_000)];
     const CODEC: [&str; 4] = ["av1", "hevc", "h264", "av2"];
-    let formats: &[&str] = &["AV1", "HEVC", "H.264"];
-    #[cfg(windows)]
-    let formats = if crate::decoder::av2_installed() {
-        &["AV1", "HEVC", "H.264", "AV2 Lab"][..]
+    let formats: &[&str] = if v.av2 || p.codec.as_deref() == Some("av2") {
+        &["AV1", "HEVC", "H.264", "AV2 Lab"]
     } else {
-        formats
+        &["AV1", "HEVC", "H.264"]
     };
     body.child(heading("Frames per second"))
         .child(segments(

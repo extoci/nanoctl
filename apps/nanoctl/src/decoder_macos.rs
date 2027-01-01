@@ -347,6 +347,13 @@ unsafe extern "C" {
 }
 
 const H264: u32 = u32::from_be_bytes(*b"avc1");
+#[path = "av2_macos.rs"]
+mod av2;
+pub fn av2_installed() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(av2::installed)
+}
+
 const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 const AV1: u32 = u32::from_be_bytes(*b"av01");
 
@@ -355,6 +362,8 @@ pub enum Codec {
     H264,
     Hevc,
     Av1,
+    /// Only on request, never picked on its own.
+    Av2,
 }
 impl Codec {
     pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
@@ -368,6 +377,9 @@ impl Codec {
     ) -> Self {
         let has = |name| host.iter().any(|c| c.eq_ignore_ascii_case(name));
         let wants = |name: &str| preference.is_some_and(|p| p.eq_ignore_ascii_case(name));
+        if wants("av2") && has("av2") {
+            return Self::Av2;
+        }
         if wants("h264") && has("h264") {
             return Self::H264;
         }
@@ -389,6 +401,7 @@ impl Codec {
     pub fn hardware(self) -> bool {
         match self {
             Self::Av1 => matches!(av1_hardware(), Ok(true)),
+            Self::Av2 => false,
             Self::H264 => unsafe { VTIsHardwareDecodeSupported(H264) },
             Self::Hevc => unsafe { VTIsHardwareDecodeSupported(HEVC) },
         }
@@ -1098,7 +1111,7 @@ impl ParameterSets {
                 34 => &mut self.pps,
                 _ => return false,
             },
-            Codec::Av1 => return false,
+            Codec::Av1 | Codec::Av2 => return false,
         };
         if slot.as_deref() == Some(nal) {
             return false;
@@ -1120,6 +1133,7 @@ impl ParameterSets {
             Codec::H264 => self.sps.is_some() && self.pps.is_some(),
             Codec::Hevc => self.vps.is_some() && self.sps.is_some() && self.pps.is_some(),
             Codec::Av1 => self.av1_sequence_header.is_some(),
+            Codec::Av2 => true,
         }
     }
 
@@ -1138,6 +1152,7 @@ impl ParameterSets {
             .flatten()
             .collect(),
             Codec::Av1 => self.av1_sequence_header.as_deref().into_iter().collect(),
+            Codec::Av2 => Vec::new(),
         }
     }
 }
@@ -1158,6 +1173,7 @@ fn decoder_specification(codec: Codec) -> CFDictionary<CFString, CFType> {
 
 pub struct Decoder {
     codec: Codec,
+    av2: Option<av2::Worker>,
     session: VTDecompressionSessionRef,
     format: CMFormatDescriptionRef,
     parameters: ParameterSets,
@@ -1174,6 +1190,7 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn new(codec: Codec, sender: mpsc::Sender<Result<SendFrame, String>>) -> Self {
+        let av2 = (codec == Codec::Av2).then(|| av2::Worker::new(sender.clone()));
         let state = Box::new(CallbackState {
             sender,
             generation: AtomicU64::new(1),
@@ -1185,6 +1202,7 @@ impl Decoder {
         let refcon = &*state as *const CallbackState as *mut c_void;
         Self {
             codec,
+            av2,
             session: ptr::null_mut(),
             format: ptr::null_mut(),
             parameters: ParameterSets::default(),
@@ -1225,6 +1243,9 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
+        if let Some(worker) = &mut self.av2 {
+            return worker.decode(au, key, seq);
+        }
         self.poll_error()?;
         let decode_started = Instant::now();
         let scan = if self.codec == Codec::Av1 {
@@ -1627,7 +1648,7 @@ fn is_parameter_nal(codec: Codec, first: u8) -> bool {
     match codec {
         Codec::H264 => matches!(first & 0x1f, 7 | 8),
         Codec::Hevc => matches!((first >> 1) & 0x3f, 32..=34),
-        Codec::Av1 => false,
+        Codec::Av1 | Codec::Av2 => false,
     }
 }
 

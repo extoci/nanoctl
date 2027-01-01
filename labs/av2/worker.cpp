@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
+#ifndef DECODE_ONLY
 #include "solo_av2_api.h"
+#endif
 extern "C" {
 #include <dav2d/dav2d.h>
 }
@@ -19,6 +21,7 @@ static bool valid(uint32_t w, uint32_t h) {
     return w >= 16 && h >= 16 && w <= 8192 && h <= 8192 && !((w | h) & 1);
 }
 
+#ifndef DECODE_ONLY
 static int encode() {
     uint32_t header[4];
     if (!read_bytes(header, sizeof header) || !valid(header[0], header[1])) return 1;
@@ -57,6 +60,8 @@ static int encode() {
     solo_av2_destroy(enc);
     return 0;
 }
+
+#endif
 
 static int decode() {
     Dav2dSettings s;
@@ -100,7 +105,9 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+#ifndef DECODE_ONLY
     if (argc == 2 && !strcmp(argv[1], "encode")) return encode();
+#endif
     if (argc == 2 && !strcmp(argv[1], "decode")) return decode();
     return 1;
 }
