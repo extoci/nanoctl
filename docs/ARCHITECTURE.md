@@ -39,9 +39,7 @@ codec is tried. An unexplained stall retries the same codec once. Healthy
 output restores that retry allowance. A failed transport reconnects over UDP;
 exhausted video recovery reports an error instead of changing to RTP.
 
-## Shared protocol
+## Shared protocol tests
 
-`packages/protocol` retains native host discovery, UDP bootstrap message
-validation, input types, and extended-gamepad golden vectors used by the Rust
-and Swift tests. The old browser app, SDP/ICE signaling, and WebRTC dependencies
-have been removed.
+Rust, Swift and the web viewer check gamepad messages against the same
+[wire examples](../fixtures/gamepad-extended-vectors.json).

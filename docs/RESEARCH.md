@@ -39,23 +39,6 @@ Sources:
 - <https://docs.convex.dev/auth/advanced/custom-jwt>
 - <https://docs.convex.dev/client/nextjs/app-router/>
 
-## TypeScript 7, Bun, and oxc
-
-TypeScript 7.0 is the native compiler and exposes a `tsc` binary but no programmatic compiler API.
-Tools embedding the old API must temporarily run beside TypeScript 6 or earlier. Bun supports
-TypeScript 7 and recommends bundler resolution, preserved modules, strict checking, and explicit Bun
-types. Next currently invokes the legacy compiler API during its production build.
-
-Implication: `@typescript/native` 7.0 is the authoritative application/shared-package `typecheck`
-command. A legacy `typescript` package exists only for Next’s internal build hook and Convex's
-generated-function checker; it does not determine application diagnostics. oxfmt and oxlint replace
-Prettier/ESLint.
-
-Sources:
-
-- <https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/>
-- <https://bun.sh/docs/typescript>
-
 ## WebRTC and NAT traversal
 
 WebRTC encrypts media with SRTP negotiated by DTLS and data channels with SCTP over DTLS. ICE checks

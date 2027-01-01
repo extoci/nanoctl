@@ -1,4 +1,4 @@
-import vectors from "../packages/protocol/test/gamepad-extended-vectors.json";
+import vectors from "../fixtures/gamepad-extended-vectors.json";
 import { expect, test } from "bun:test";
 import { controllers } from "../crates/nanoctl-agent/src/web_viewer/controllers.js";
 import { DualSense } from "../crates/nanoctl-agent/src/web_viewer/dualsense.js";
