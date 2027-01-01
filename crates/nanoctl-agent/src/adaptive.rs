@@ -26,6 +26,8 @@ const LINK_ESTIMATE_HOLD: Duration = Duration::from_secs(10);
 const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
 /// How often viewers send a Ping.
 const PING_INTERVAL: Duration = Duration::from_millis(250);
+/// How long after a cut a fast drain can still prove it wrong.
+const UNDO_CUT_WINDOW: Duration = Duration::from_secs(2);
 /// How long a proven rate keeps single slow Pongs from cutting the bitrate.
 const PROVEN_RATE_HOLD: Duration = Duration::from_secs(10);
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
@@ -167,6 +169,18 @@ struct LinkEstimate {
     updated: Instant,
 }
 
+/// The controller's state before a cut that only a slow Pong caused.
+#[derive(Clone, Copy)]
+struct BeforeCut {
+    at: Instant,
+    rate: f64,
+    link: Option<LinkEstimate>,
+    peak_utilization: f64,
+    last_congestion: Option<Instant>,
+    congestion_rate: Option<f64>,
+    clean_since: Option<Instant>,
+}
+
 pub struct RateController {
     link: Option<LinkEstimate>,
     /// Largest share of the target that video used when the link filled up.
@@ -183,6 +197,8 @@ pub struct RateController {
     last_ping: Option<(Instant, Duration)>,
     /// A rate that the link must be able to carry, see `note_drain`.
     proven_kbps: Option<(Instant, f64)>,
+    /// What to go back to if the last delay cut turns out to be wrong.
+    before_cut: Option<BeforeCut>,
     last_congestion_cut: Option<CongestionCut>,
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
@@ -222,6 +238,7 @@ impl RateController {
             last_delay: None,
             last_ping: None,
             proven_kbps: None,
+            before_cut: None,
             last_congestion_cut: None,
             hold_delay_cut_until: None,
             last_congestion: None,
@@ -633,7 +650,17 @@ impl RateController {
         let loss_cut =
             !empty_video_window && loss > loss_threshold && (sustained_loss || severe_unrecovered);
         let previous_rate = self.rate;
+        let before = BeforeCut {
+            at: sample.at,
+            rate: self.rate,
+            link: self.link,
+            peak_utilization: self.peak_utilization,
+            last_congestion: self.last_congestion,
+            congestion_rate: self.congestion_rate,
+            clean_since: self.clean_since,
+        };
         let delay = self.delay_signal(sample);
+        let undone = self.undo_wrong_cut(sample, loss_cut, delay.congested);
         let delay_congested = delay.congested;
         let response_time = sample
             .rtt
@@ -708,6 +735,14 @@ impl RateController {
             cut.response_time = cut.response_time.max(response_time);
             self.rate = self.rate.min(cut.rate_before * factor);
             self.last_congestion_cut = Some(cut);
+            if loss_cut {
+                self.before_cut = None;
+            } else if self
+                .before_cut
+                .is_none_or(|saved| sample.at.duration_since(saved.at) > UNDO_CUT_WINDOW)
+            {
+                self.before_cut = Some(before);
+            }
             if self.rate < previous_rate {
                 self.last_congestion = Some(sample.at);
                 self.congestion_rate = Some(cut.rate_before);
@@ -836,7 +871,9 @@ impl RateController {
                 && self.reported.bitrate_kbps != self.ceiling)
             || delta >= (self.reported.bitrate_kbps as f64 * 0.1).max(1.0);
         if changed || loss_cut || delay_cut {
-            let reason = if loss_cut {
+            let reason = if undone {
+                "undo"
+            } else if loss_cut {
                 "loss"
             } else if delay_cut && delay.rising {
                 "trend"
@@ -892,6 +929,38 @@ impl RateController {
         } else {
             None
         }
+    }
+
+    /// One slow Pong lowers the bitrate at once, because a real queue grows
+    /// fast. If the delay is then gone sooner than a link at the old rate could
+    /// have sent its queue, there was none: Wi-Fi paused or a computer was busy.
+    fn undo_wrong_cut(&mut self, sample: LinkSample, loss_cut: bool, congested: bool) -> bool {
+        let Some(before) = self.before_cut else {
+            return false;
+        };
+        if loss_cut || sample.at.duration_since(before.at) > UNDO_CUT_WINDOW {
+            self.before_cut = None;
+            return false;
+        }
+        if congested
+            // A link that filled up before really does have a limit.
+            || before.link.is_some()
+            || !self
+                .proven_kbps
+                .is_some_and(|(at, kbps)| at > before.at && kbps >= before.rate)
+        {
+            return false;
+        }
+        self.before_cut = None;
+        self.rate = self.rate.max(before.rate);
+        self.link = before.link;
+        self.peak_utilization = before.peak_utilization;
+        self.last_congestion = before.last_congestion;
+        self.congestion_rate = before.congestion_rate;
+        self.clean_since = before.clean_since;
+        self.last_congestion_cut = None;
+        self.hold_delay_cut_until = None;
+        true
     }
 
     /// Remembers what the link carried when it became congested. The estimate
@@ -2569,6 +2638,9 @@ mod tests {
         /// Taken from a real session: 11 Mbps, 51ms RTT and about 200ms of
         /// router buffer, with the default 100 Mbps ceiling.
         SlowHomeUplink,
+        /// Taken from a real session: a fast link that stops for 50 to 200 ms
+        /// every few seconds, then carries on. Nothing gets lost.
+        WifiStalls,
     }
 
     impl LinkScenario {
@@ -2604,6 +2676,27 @@ mod tests {
                 }
                 Self::Bufferbloat => 2_000.0,
                 Self::SlowHomeUplink => 11_000.0,
+                Self::WifiStalls => {
+                    const STALLS: [(u64, u64); 9] = [
+                        (21_000, 110),
+                        (28_000, 60),
+                        (41_000, 50),
+                        (54_000, 80),
+                        (54_250, 90),
+                        (69_000, 130),
+                        (83_000, 60),
+                        (96_000, 200),
+                        (108_000, 80),
+                    ];
+                    if STALLS
+                        .iter()
+                        .any(|(from, length)| (*from..from + length).contains(&ms))
+                    {
+                        0.001
+                    } else {
+                        300_000.0
+                    }
+                }
                 _ => 40_000.0,
             }
         }
@@ -2611,6 +2704,7 @@ mod tests {
         fn base_rtt_ms(self) -> u64 {
             match self {
                 Self::CleanGigabitLan => 1,
+                Self::WifiStalls => 5,
                 Self::CellularContention | Self::CellularFluctuating => 60,
                 Self::Bufferbloat => 80,
                 Self::SlowHomeUplink => 51,
@@ -2623,14 +2717,14 @@ mod tests {
                 Self::CleanGigabitLan => 50_000,
                 Self::WifiTransientLoss | Self::CellularFluctuating => 30_000,
                 Self::Bufferbloat => 8_000,
-                Self::SlowHomeUplink => 100_000,
+                Self::SlowHomeUplink | Self::WifiStalls => 100_000,
                 _ => 20_000,
             }
         }
 
         fn initial_rate_kbps(self) -> Option<u32> {
             match self {
-                Self::CleanGigabitLan | Self::SlowHomeUplink => None,
+                Self::CleanGigabitLan | Self::SlowHomeUplink | Self::WifiStalls => None,
                 Self::WifiTransientLoss => Some(24_000),
                 Self::CellularFluctuating => Some(4_000),
                 Self::Bufferbloat => Some(2_000),
@@ -2649,6 +2743,7 @@ mod tests {
         fn duration_ms(self) -> u64 {
             match self {
                 Self::SlowHomeUplink => 300_000,
+                Self::WifiStalls => 120_000,
                 _ => 60_000,
             }
         }
@@ -2656,6 +2751,7 @@ mod tests {
         fn buffer_kbits(self) -> f64 {
             match self {
                 Self::SlowHomeUplink => 2_200.0,
+                Self::WifiStalls => 40_000.0,
                 _ => 3_200.0,
             }
         }
@@ -2793,6 +2889,25 @@ mod tests {
         assert!(over_50 < 0.06, "queue too often: {over_50}");
         assert!(metrics.total_lost < 150, "lost {}", metrics.total_lost);
         assert!(mean > 9_500.0, "wasted bandwidth: {mean}");
+    }
+
+    #[test]
+    fn short_wifi_stalls_do_not_hold_the_bitrate_down() {
+        let metrics = closed_loop_video(LinkScenario::WifiStalls, Workload::Gaming);
+        let after_start: Vec<u32> = metrics
+            .timeline
+            .iter()
+            .filter(|sample| sample.0 >= 15_000)
+            .map(|sample| sample.1)
+            .collect();
+        let mean =
+            after_start.iter().map(|kbps| f64::from(*kbps)).sum::<f64>() / after_start.len() as f64;
+        let full = after_start.iter().filter(|kbps| **kbps >= 99_000).count() as f64
+            / after_start.len() as f64;
+        // Without the undo: mean 95,300 kbps, at full bitrate 61% of the time.
+        assert!(mean > 97_000.0, "wasted bandwidth: {mean}");
+        assert!(full > 0.75, "at full bitrate only {full}");
+        assert_eq!(metrics.total_lost, 0);
     }
 
     #[test]
