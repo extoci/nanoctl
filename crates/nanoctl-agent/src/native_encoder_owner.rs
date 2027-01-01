@@ -279,8 +279,10 @@ impl FrameJob {
     }
 }
 
+type Control = Box<dyn FnOnce(&mut dyn FrameEncoder) + Send>;
+
 enum Command {
-    Control(Box<dyn FnOnce(&mut dyn FrameEncoder) + Send>),
+    Control(Control),
     Frame(FrameJob),
 }
 
