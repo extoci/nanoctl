@@ -1033,9 +1033,23 @@ pub fn small(label: impl Into<String>, primary: bool) -> El {
         .focus_ring(2., 2., Color::srgb(0x8fcaff))
         .child(
             text(label)
-                .font(TextStyle::new(14., 500.).tracking(-0.14))
+                // Digits of one width, so a counting label doesn't shake.
+                .font(
+                    TextStyle::new(14., 500.)
+                        .tracking(-0.14)
+                        .features("'tnum' 1"),
+                )
                 .color(Color::srgb(if primary { 0x16110e } else { 0xf5f5f4 })),
         )
+}
+
+/// The update button while it runs. It fits "Downloading 100%" from the start, so nothing around it
+/// moves as the number grows or the step changes.
+pub fn updating(update: &crate::update::Update) -> El {
+    small(update.label(), false)
+        .key("updating")
+        .w(150.)
+        .disabled(true)
 }
 
 fn dashes(width: f32, height: f32) -> Shape {
@@ -1095,11 +1109,7 @@ fn field(w: f32, s: &State) -> El {
 /// Only there when there is something to install.
 fn update_pill(s: &State) -> Option<El> {
     if s.update.busy() {
-        return Some(
-            small(s.update.label(), false)
-                .key("updating")
-                .disabled(true),
-        );
+        return Some(updating(&s.update));
     }
     s.update.ready.as_ref().map(|version| {
         small("Update", true)

@@ -809,7 +809,7 @@ fn version(wide: f32, s: &State) -> El {
         None => "Checks for updates by itself.".to_owned(),
     };
     let button = if u.busy() {
-        home::small(u.label(), false).key("updating").disabled(true)
+        home::updating(u)
     } else if u.ready.is_some() {
         home::small("Update", true)
             .key("update")
