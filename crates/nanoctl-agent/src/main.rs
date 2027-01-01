@@ -157,7 +157,6 @@ mod tls;
 #[cfg(all(windows, feature = "media"))]
 mod tray;
 mod udp_transport;
-mod update;
 #[allow(dead_code)]
 mod update_progress;
 #[cfg(feature = "media")]
@@ -493,39 +492,6 @@ enum Command {
     /// Open the nanoctl window.
     #[command(display_order = 3)]
     Open,
-    /// Verify a signed update manifest and print the artifact for this executable.
-    #[command(hide = true)]
-    VerifyUpdate {
-        manifest: PathBuf,
-        /// Base64-encoded 32-byte Ed25519 public key.
-        #[arg(long)]
-        public_key: String,
-    },
-    /// Verify and download an update into a private staging directory.
-    #[command(hide = true)]
-    StageUpdate {
-        manifest: PathBuf,
-        /// Base64-encoded 32-byte Ed25519 public key.
-        #[arg(long)]
-        public_key: String,
-        /// Print a machine-readable staging result.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Atomically activate a verified staged update (Unix; stop the service first).
-    #[command(hide = true)]
-    ActivateUpdate {
-        manifest: PathBuf,
-        /// Base64-encoded 32-byte Ed25519 public key.
-        #[arg(long)]
-        public_key: String,
-    },
-    /// Restore the binary retained by the last update activation.
-    #[command(hide = true)]
-    RollbackUpdate,
-    /// Commit a healthy update and delete retained rollback binaries.
-    #[command(hide = true)]
-    CommitUpdate,
 }
 
 #[cfg(test)]
@@ -1011,82 +977,6 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Version => println!("nanoctl {}", env!("CARGO_PKG_VERSION")),
         Command::Open => open_app()?,
-        Command::VerifyUpdate {
-            manifest,
-            public_key,
-        } => {
-            let bytes = std::fs::read(&manifest)
-                .with_context(|| format!("cannot read {}", manifest.display()))?;
-            let artifact = update::verify_for_current_target(
-                &bytes,
-                &public_key,
-                env!("CARGO_PKG_VERSION"),
-                update::unix_time_now()?,
-            )?;
-            println!("{}", serde_json::to_string_pretty(&artifact)?);
-        }
-        Command::StageUpdate {
-            manifest,
-            public_key,
-            json,
-        } => {
-            let bytes = std::fs::read(&manifest)
-                .with_context(|| format!("cannot read {}", manifest.display()))?;
-            let artifact = update::verify_for_current_target(
-                &bytes,
-                &public_key,
-                env!("CARGO_PKG_VERSION"),
-                update::unix_time_now()?,
-            )?;
-            let client = reqwest::Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::limited(3))
-                .build()
-                .context("cannot initialize update client")?;
-            let path =
-                update::stage_artifact(&client, &artifact, &update::default_staging_directory()?)
-                    .await?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "path": path,
-                        "artifact": artifact,
-                    }))?
-                );
-            } else {
-                println!("Verified update staged at {}", path.display());
-            }
-        }
-        Command::ActivateUpdate {
-            manifest,
-            public_key,
-        } => {
-            let bytes = std::fs::read(&manifest)
-                .with_context(|| format!("cannot read {}", manifest.display()))?;
-            let artifact = update::verify_for_current_target(
-                &bytes,
-                &public_key,
-                env!("CARGO_PKG_VERSION"),
-                update::unix_time_now()?,
-            )?;
-            let installed = update::activate_staged(&artifact)?;
-            println!(
-                "Activated {}. Restart the nanoctl service and run `nanoctl doctor`.",
-                installed.display()
-            );
-        }
-        Command::RollbackUpdate => {
-            let installed = update::rollback_update()?;
-            println!(
-                "Restored {}. Restart the nanoctl service and run `nanoctl doctor`.",
-                installed.display()
-            );
-        }
-        Command::CommitUpdate => {
-            update::commit_update()?;
-            println!("Update committed; retained rollback binaries were removed.");
-        }
     }
     flight_recorder::shutdown();
     Ok(())
@@ -1230,17 +1120,7 @@ mod tests {
         assert!(help.contains("uninstall"));
         assert!(!help.contains("ready-file"));
         assert!(!help.contains("ready-token"));
-        for internal in [
-            "helper",
-            "no-start",
-            "media-smoke",
-            "paths",
-            "verify-update",
-            "stage-update",
-            "activate-update",
-            "rollback-update",
-            "commit-update",
-        ] {
+        for internal in ["helper", "no-start", "media-smoke", "paths"] {
             assert!(!help.contains(internal), "{internal} leaked into help");
         }
 
@@ -1254,10 +1134,6 @@ mod tests {
                 track: None,
             }
         ));
-        assert!(
-            Cli::try_parse_from(["nanoctl", "rollback-update"]).is_ok(),
-            "hidden compatibility command must still parse"
-        );
 
         let run_help = Cli::command()
             .find_subcommand_mut("run")
