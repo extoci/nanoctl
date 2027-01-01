@@ -168,6 +168,8 @@ mod adaptive;
 mod audio;
 #[cfg(feature = "media")]
 mod bench_content;
+#[cfg(any(all(windows, feature = "media"), test))]
+mod capture_gate;
 #[cfg(any(feature = "media", test))]
 mod clipboard;
 #[cfg(feature = "udp")]

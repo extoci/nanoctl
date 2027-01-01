@@ -1042,6 +1042,19 @@ impl DamagePacer {
         due.max(now)
     }
 
+    /// A new capture is refused before this moment.
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    pub fn accepts_from(&self) -> Option<Instant> {
+        let early = Self::early(self.fps);
+        self.slot
+            .and_then(|slot| slot.checked_sub(early + Self::capture_tolerance(self.fps)))
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn capture_tolerance(fps: u16) -> Duration {
+        Duration::from_millis(2).min(Self::early(fps) / 10)
+    }
+
     pub fn on_frame(&mut self, now: Instant, changed: bool, forced_keyframe: bool) -> PaceAction {
         self.on_frame_inner(now, changed, forced_keyframe, Duration::ZERO)
     }
@@ -1056,7 +1069,7 @@ impl DamagePacer {
         if !changed {
             return self.on_frame(now, changed, forced_keyframe);
         }
-        let tolerance = Duration::from_millis(2).min(Self::early(self.fps) / 10);
+        let tolerance = Self::capture_tolerance(self.fps);
         self.on_frame_inner(now, changed, forced_keyframe, tolerance)
     }
 

@@ -286,6 +286,10 @@ struct Duplication {
     /// automatically recreated if monitor dimensions change.
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
+    /// Capture only when the encoder can use a frame.
+    on_demand: bool,
+    /// The last captured frame has not been given back to Windows yet.
+    holding: bool,
     damage_copy: bool,
     split_copy: bool,
     spare: Option<Vec<u8>>,
@@ -634,6 +638,8 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        on_demand: crate::labs::active().contains(crate::labs::CAPTURE_ON_DEMAND),
+                        holding: false,
                         spare: None,
                         damage_copy: gpu_requested
                             && (crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY)
@@ -672,6 +678,9 @@ impl Duplication {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         unsafe {
+            if std::mem::take(&mut self.holding) {
+                let _ = self.duplication.ReleaseFrame();
+            }
             if let Err(error) =
                 self.duplication
                     .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
@@ -928,8 +937,13 @@ impl Duplication {
                 None,
             )))
         })();
-        unsafe {
-            let _ = self.duplication.ReleaseFrame();
+        // Windows copies every later change into a released frame. Holding it until the next
+        // capture makes that one copy instead.
+        self.holding = self.on_demand && matches!(result, Ok(Some(_)));
+        if !self.holding {
+            unsafe {
+                let _ = self.duplication.ReleaseFrame();
+            }
         }
         result
     }
@@ -1367,6 +1381,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     let mut quiet = QuietRebuild::default();
     let mut foreground = ForegroundChange::default();
     let mut next_sample = previous_loop;
+    let mut captured_at = None;
     loop {
         let Some(latest) = slot.upgrade() else {
             return;
@@ -1419,6 +1434,9 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 && unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) } == h_monitor;
             foreground.observe(loop_started, window.0 as usize, on_display);
         }
+        if dup.as_ref().is_some_and(|active| active.on_demand) {
+            latest.gate.wait(captured_at);
+        }
         let acquire_started = Instant::now();
         let (acquired, emit_gen) = {
             let active = dup.as_mut().expect("duplication checked above");
@@ -1428,6 +1446,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
             Ok(Some((frame, dirty, gpu, mapped))) => {
+                captured_at = Some(Instant::now());
                 foreground.clear();
                 quiet.record_frame();
                 recovery_budget.record_healthy_capture();

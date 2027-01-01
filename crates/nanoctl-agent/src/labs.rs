@@ -48,6 +48,9 @@ pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 pub(crate) const DUALSENSE: &str = "dualsense";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const CAPTURE_ON_DEMAND: &str = "capture-on-demand";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DISPLAY_SYNC: &str = "display-sync";
 
 #[cfg(feature = "media")]
@@ -73,6 +76,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: CAPTURE_ON_DEMAND,
+        title: "Capture only the frames that get sent",
+        description: "Wait for the next frame to be due before copying the screen, so games above the stream's frame rate lose less GPU time.",
+        tradeoff: "A frame can go out up to 1 ms later. Games at or below the stream's frame rate gain nothing.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

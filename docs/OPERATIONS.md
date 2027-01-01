@@ -293,6 +293,18 @@ pixel bytes. Both are zero when the GPU capture path is inactive. Expect
 similar counts in full-screen games and fewer copied bytes when changes
 stay in one area. Use game frame times to check the impact on play.
 
+#### Capture only the frames that get sent
+
+A game can draw hundreds of frames a second for a 60 fps stream. Without this, capture
+copies nearly all of them and most are never sent. The `capture-on-demand` Element waits until
+the encoder can take another frame, then copies the newest picture. Between captures it holds the
+last frame, so Windows merges the updates in between instead of copying each one.
+
+Use a game that runs well above the stream's frame rate and record the same scene with **Log
+everything**, first with the Element off. In the host samples, `frames_captured` should fall close
+to `frames_encoded`. Compare `capture_us` and the game's own frame rate, and check that the age of
+captured frames in `video.desktop_update` does not rise.
+
 #### Time frames to the viewer's screen
 
 Frames that arrive just after a screen refresh wait for the next one, and two
