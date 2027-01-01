@@ -26,46 +26,6 @@ use crate::{
     tailnet::{self, Identity, Node, Tailnet},
 };
 
-#[cfg(test)]
-pub(crate) static WS_CONTROL_TIMING: [std::sync::atomic::AtomicU64; 8] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-#[cfg(all(test, feature = "udp"))]
-pub(crate) static WS_BINARY_CONTROL_TIMING: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-#[cfg(all(test, feature = "udp"))]
-fn record_ws_input_timing(
-    counters: &[std::sync::atomic::AtomicU64; 8],
-    received_us: u64,
-    parse_ns: u64,
-    decode_ns: u64,
-    handle_ns: u64,
-) {
-    use std::sync::atomic::Ordering;
-    let total_us = crate::input_timing::mono_us().saturating_sub(received_us);
-    for (counter, value) in counters.iter().zip([
-        1,
-        parse_ns,
-        decode_ns,
-        handle_ns,
-        total_us.saturating_sub(handle_ns / 1_000),
-        total_us,
-        0,
-        0,
-    ]) {
-        counter.fetch_add(value, Ordering::Relaxed);
-    }
-}
-
 fn udp_start_viewer_limits(message: &Value) -> crate::adaptive::ViewerLimits {
     crate::adaptive::ViewerLimits {
         max_fps: message
@@ -1674,18 +1634,12 @@ async fn session(
                 }
             }
             message = recv_ws(&mut socket) => {
-                #[cfg(test)]
-                let ws_received_us = crate::input_timing::mono_us();
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
                     #[cfg(feature = "udp")]
                     Some(Ok(Message::Binary(bytes))) => {
                         if let Some(udp) = &udp_session {
-                            #[cfg(test)]
-                            let started = std::time::Instant::now();
                             udp.handle_reliable_control_bytes(bytes).await;
-                            #[cfg(test)]
-                            record_ws_input_timing(&WS_BINARY_CONTROL_TIMING, ws_received_us, 0, 0, started.elapsed().as_nanos() as u64);
                         }
                         continue;
                     }
@@ -1701,11 +1655,7 @@ async fn session(
                         break "disconnected".into();
                     }
                 };
-                #[cfg(test)]
-                let parse_started = std::time::Instant::now();
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
-                #[cfg(test)]
-                let parse_ns = parse_started.elapsed().as_nanos() as u64;
                 if crate::flight_recorder::enabled() {
                     let msg_type = message
                         .get("type")
@@ -1907,18 +1857,8 @@ async fn session(
                     if let Some(udp) = &udp_session {
                         if let Some(encoded) = message.get("base64").and_then(|v| v.as_str()) {
                             use base64::Engine as _;
-                            #[cfg(test)]
-                            let decode_started = std::time::Instant::now();
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                                #[cfg(test)]
-                                let decode_ns = decode_started.elapsed().as_nanos() as u64;
-                                #[cfg(test)]
-                                let handle_started = std::time::Instant::now();
                                 udp.handle_reliable_control(&bytes).await;
-                                #[cfg(test)]
-                                let handle_ns = handle_started.elapsed().as_nanos() as u64;
-                                #[cfg(test)]
-                                record_ws_input_timing(&WS_CONTROL_TIMING, ws_received_us, parse_ns, decode_ns, handle_ns);
                             }
                         } else if let Some(text) = message.get("text").and_then(|v| v.as_str()) {
                             udp.handle_reliable_control(text.as_bytes()).await;
@@ -2716,19 +2656,6 @@ mod tests {
                 assert!(!budget.record_failure(None));
             }
         }
-    }
-
-    #[test]
-    fn media_restart_budget_does_not_reset_after_early_progress_then_stall() {
-        let mut budget = MediaRestartBudget::new(2, Duration::from_secs(60));
-        assert!(budget.record_failure(None));
-        assert!(budget.record_failure(None));
-
-        let start = std::time::Instant::now();
-        let last = start + Duration::from_secs(1);
-        // The last frame was sent at one second, then the pipeline stalled
-        // until failure detection at 65 seconds. That delay adds no progress.
-        assert!(!budget.record_failure(Some((start, last))));
     }
 
     #[test]

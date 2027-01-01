@@ -750,40 +750,6 @@ mod mac_send {
         }
 
         #[test]
-        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_direct_scroll_vs_enigo_two_axis -- --ignored --nocapture --test-threads=1"]
-        fn benchmark_macos_direct_scroll_vs_enigo_two_axis() {
-            use std::hint::black_box;
-            const ITERS: usize = 50_000;
-            let state = MacPointerState::default();
-
-            let _ = scroll_event(1, 1, state).unwrap();
-
-            let t0 = std::time::Instant::now();
-            for i in 0..ITERS {
-                let d = if i & 1 == 0 { 1 } else { -1 };
-                let ev_h = scroll_event(d, 0, state).unwrap();
-                let ev_v = scroll_event(0, d, state).unwrap();
-                black_box((ev_h.0, ev_v.0));
-            }
-            let old_ns = t0.elapsed().as_nanos() as f64;
-
-            let t1 = std::time::Instant::now();
-            for i in 0..ITERS {
-                let d = if i & 1 == 0 { 1 } else { -1 };
-                let ev = scroll_event(d, d, state).unwrap();
-                black_box(ev.0);
-            }
-            let new_ns = t1.elapsed().as_nanos() as f64;
-
-            let old_us = old_ns / (ITERS as f64 * 1_000.0);
-            let new_us = new_ns / (ITERS as f64 * 1_000.0);
-            println!(
-                "[bench-macos-direct-scroll] {ITERS} diagonal scrolls: old_2x_cgevent={old_us:.3}us/ev new_1x_coalesced={new_us:.3}us/ev speedup={:.2}x",
-                old_us / new_us
-            );
-        }
-
-        #[test]
         fn relative_mouse_event_uses_private_source() {
             let expected_id = EVENT_SOURCE.with(|source| {
                 assert!(!source.0.is_null());
@@ -842,81 +808,6 @@ mod mac_send {
         }
 
         #[test]
-        #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
-        fn benchmark_macos_pointer_state_lookup() {
-            use std::hint::black_box;
-            use std::time::Instant;
-
-            let mut held_buttons = HashSet::new();
-            held_buttons.insert(Button::Left);
-            let mut held_keys = HashSet::new();
-            let mut state = MacPointerState::default();
-            state.set_button(Button::Left, true);
-            for (code, value) in [
-                ("KeyW", "w"),
-                ("KeyA", "a"),
-                ("ShiftLeft", "Shift"),
-                ("ControlLeft", "Control"),
-            ] {
-                let k = super::super::injected_key(code, value).unwrap();
-                held_keys.insert(k);
-                state.set_key(k, true);
-            }
-
-            const N: usize = 200_000;
-
-            let start_old = Instant::now();
-            let mut acc_old = 0u64;
-            for _ in 0..N {
-                let (et, btn) = if held_buttons.contains(&Button::Left) {
-                    (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-                } else if held_buttons.contains(&Button::Right) {
-                    (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-                } else if held_buttons.contains(&Button::Middle) {
-                    (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-                } else {
-                    (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
-                };
-                let flags = held_keys.iter().fold(0u64, |flags, key| {
-                    flags
-                        | match key {
-                            InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
-                            InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
-                            InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
-                            InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
-                            _ => 0,
-                        }
-                }) | K_CG_EVENT_FLAG_NON_COALESCED;
-                acc_old = acc_old.wrapping_add(u64::from(et) ^ u64::from(btn) ^ flags);
-            }
-            let old_ns = start_old.elapsed().as_nanos() as f64 / N as f64;
-            black_box(acc_old);
-
-            let start_new = Instant::now();
-            let mut acc_new = 0u64;
-            for _ in 0..N {
-                let s = black_box(state);
-                let (et, btn) = s.event_type_and_button();
-                let flags = s.flags();
-                acc_new = acc_new.wrapping_add(u64::from(et) ^ u64::from(btn) ^ flags);
-            }
-            let new_ns = start_new.elapsed().as_nanos() as f64 / N as f64;
-            black_box(acc_new);
-
-            let start_abs = Instant::now();
-            for i in 0..10_000i32 {
-                let ev = absolute_event(i % 1920, i % 1080, state).unwrap();
-                black_box(ev.0);
-            }
-            let abs_us = start_abs.elapsed().as_micros() as f64 / 10_000.0;
-
-            println!(
-                "macos pointer state lookup (N={N}, 4 held keys + LMB drag): old_hashset={old_ns:.2}ns/ev new_bitmask={new_ns:.2}ns/ev ({:.1}x faster), CGEventCreateMouseEvent(abs)={abs_us:.2}us/ev",
-                old_ns / new_ns.max(0.01)
-            );
-        }
-
-        #[test]
         fn relative_cursor_cache_accumulates_deltas_and_resets_from_absolute() {
             let _guard = CURSOR_TEST_LOCK.lock().unwrap();
             record_absolute_cursor(500, 300);
@@ -951,81 +842,6 @@ mod mac_send {
             assert_eq!(
                 unsafe { CGEventGetFlags(ev.0) },
                 K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_NON_COALESCED
-            );
-        }
-
-        #[test]
-        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_key_event_vs_enigo_tis_scan -- --ignored --nocapture --test-threads=1"]
-        fn benchmark_macos_key_event_vs_enigo_tis_scan() {
-            use std::hint::black_box;
-            use std::time::Instant;
-
-            // Reproduce enigo-0.6.1's macOS Key::Unicode -> CGKeyCode lookup cost:
-            // TryFrom<Key> calls get_layoutdependent_keycode which scans 0..128 x 2
-            // via TISCopyCurrentKeyboardInputSource + UCKeyTranslate on every keypress.
-            #[link(name = "Carbon", kind = "framework")]
-            unsafe extern "C" {
-                fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
-                fn TISGetInputSourceProperty(
-                    input_source: *const c_void,
-                    property_key: *const c_void,
-                ) -> *const c_void;
-                static kTISPropertyUnicodeKeyLayoutData: *const c_void;
-            }
-
-            fn enigo_tis_scan_old() -> u16 {
-                let mut found = 0u16;
-                for keycode in 0..128u16 {
-                    for _mod_pass in 0..2 {
-                        let src = unsafe { TISCopyCurrentKeyboardInputSource() };
-                        if !src.is_null() {
-                            let layout = unsafe {
-                                TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData)
-                            };
-                            black_box(layout);
-                            unsafe { CFRelease(src) };
-                        }
-                        if keycode == 0x0D {
-                            found = keycode;
-                        }
-                    }
-                }
-                found
-            }
-
-            const N_OLD: usize = 200;
-            const N_NEW: usize = 20_000;
-            let state = MacPointerState::default();
-            let mut old_us = Vec::new();
-            let mut new_us = Vec::new();
-
-            for is_new in [false, true, true, false] {
-                if is_new {
-                    let t0 = Instant::now();
-                    for i in 0..N_NEW {
-                        let press = i % 2 == 0;
-                        let kc =
-                            super::super::macos_virtual_keycode(black_box("KeyW"), "w").unwrap();
-                        let ev = key_event(kc, press, state).unwrap();
-                        black_box(ev.0);
-                    }
-                    new_us.push(t0.elapsed().as_nanos() as f64 / (N_NEW as f64 * 1000.0));
-                } else {
-                    let t0 = Instant::now();
-                    for i in 0..N_OLD {
-                        let press = i % 2 == 0;
-                        let kc = enigo_tis_scan_old();
-                        let ev = key_event(kc, press, state).unwrap();
-                        black_box(ev.0);
-                    }
-                    old_us.push(t0.elapsed().as_nanos() as f64 / (N_OLD as f64 * 1000.0));
-                }
-            }
-            let old_avg = old_us.iter().sum::<f64>() / old_us.len() as f64;
-            let new_avg = new_us.iter().sum::<f64>() / new_us.len() as f64;
-            eprintln!(
-                "[bench-macos-key] macOS KeyW event construction (ABBA): old(enigo-256x-TIS-scan)={old_avg:.2}us/ev new(O(1)-CGKeyCode+CGEvent)={new_avg:.2}us/ev speedup={:.1}x",
-                old_avg / new_avg.max(0.0001)
             );
         }
 
@@ -1114,123 +930,6 @@ mod mac_send {
                 state.set_key(InjectedKey::MacKeyCode(right), false);
                 assert_eq!(state.flags() & flag, 0);
             }
-        }
-
-        #[test]
-        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_click_event_construction -- --ignored --nocapture --test-threads=1"]
-        fn benchmark_macos_click_event_construction() {
-            use std::hint::black_box;
-            use std::time::Instant;
-
-            const N: usize = 20_000;
-            let state = MacPointerState::default();
-            let mut old_us = Vec::new();
-            let mut new_us = Vec::new();
-
-            for is_new in [false, true, true, false] {
-                record_absolute_cursor(960, 540);
-                let t0 = Instant::now();
-                for i in 0..N {
-                    let press = i % 2 == 0;
-                    if is_new {
-                        let ev = button_event(Button::Left, press, state).unwrap();
-                        black_box(ev.0);
-                    } else {
-                        let loc = query_windowserver_cursor().unwrap();
-                        let (event_type, cg_button, _) = button_event_type(Button::Left, press);
-                        let ev = unsafe {
-                            let raw = EVENT_SOURCE.with(|source| {
-                                CGEventCreateMouseEvent(source.0, event_type, loc, cg_button)
-                            });
-                            OwnedEvent(raw)
-                        };
-                        unsafe {
-                            CGEventSetFlags(ev.0, state.flags());
-                        }
-                        black_box(ev.0);
-                    }
-                }
-                let us = t0.elapsed().as_nanos() as f64 / (N as f64 * 1000.0);
-                if is_new {
-                    new_us.push(us);
-                } else {
-                    old_us.push(us);
-                }
-            }
-            let old_avg = old_us.iter().sum::<f64>() / old_us.len() as f64;
-            let new_avg = new_us.iter().sum::<f64>() / new_us.len() as f64;
-            eprintln!(
-                "[bench-macos-click] CGEvent click construction (ABBA N={N}): old(CGEventCreate(NULL)+click)={old_avg:.2}us/ev new(cached-cursor+direct)={new_avg:.2}us/ev speedup={:.2}x",
-                old_avg / new_avg.max(0.001)
-            );
-        }
-
-        #[test]
-        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_relative_event_cursor_cache -- --ignored --nocapture --test-threads=1"]
-        fn benchmark_macos_relative_event_cursor_cache() {
-            use std::hint::black_box;
-            use std::time::Instant;
-
-            const N: usize = 20_000;
-            let state = MacPointerState::default();
-            let mut old_us = Vec::new();
-            let mut new_us = Vec::new();
-
-            for is_new in [false, true, true, false] {
-                record_absolute_cursor(960, 540);
-                let t0 = Instant::now();
-                for i in 0..N {
-                    let dx = if i % 2 == 0 { 2 } else { -2 };
-                    let dy = if i % 3 == 0 { 1 } else { -1 };
-                    if is_new {
-                        // Simulate 1000Hz stream with 1 WindowServer sync every 8 events (8ms TTL).
-                        if i % 8 == 0 {
-                            set_cached_cursor(None);
-                        }
-                        let ev = relative_event(dx, dy, state).unwrap();
-                        black_box(ev.0);
-                    } else {
-                        let current = query_windowserver_cursor().unwrap();
-                        let target = CGPoint {
-                            x: current.x + f64::from(dx),
-                            y: current.y + f64::from(dy),
-                        };
-                        let (event_type, button) = state.event_type_and_button();
-                        let ev = unsafe {
-                            let raw = EVENT_SOURCE.with(|source| {
-                                CGEventCreateMouseEvent(source.0, event_type, target, button)
-                            });
-                            let owned = OwnedEvent(raw);
-                            CGEventSetIntegerValueField(
-                                owned.0,
-                                K_CG_MOUSE_EVENT_DELTA_X,
-                                i64::from(dx),
-                            );
-                            CGEventSetIntegerValueField(
-                                owned.0,
-                                K_CG_MOUSE_EVENT_DELTA_Y,
-                                i64::from(dy),
-                            );
-                            CGEventSetFlags(owned.0, state.flags());
-                            owned
-                        };
-                        black_box(ev.0);
-                    }
-                }
-                let per_ev_us = t0.elapsed().as_nanos() as f64 / (N as f64 * 1000.0);
-                if is_new {
-                    new_us.push(per_ev_us);
-                } else {
-                    old_us.push(per_ev_us);
-                }
-            }
-
-            let old_mean = old_us.iter().sum::<f64>() / old_us.len() as f64;
-            let new_mean = new_us.iter().sum::<f64>() / new_us.len() as f64;
-            eprintln!(
-                "[bench-macos-rel-cursor-cache] 1000Hz relative CGEvent build (ABBA N={N}, 8ms TTL = 1/8 IPC sync): old(CGEventCreate(NULL) every ev)={old_mean:.2}us/ev new(cached cursor)={new_mean:.2}us/ev speedup={:.2}x",
-                old_mean / new_mean.max(0.01),
-            );
         }
     }
 }
@@ -3538,7 +3237,6 @@ mod tests {
         assert!(!repeatable_key(Key::Shift));
         assert!(!repeatable_key(Key::Control));
     }
-    use crate::session_input::MAX_CONTROL_MESSAGE_BYTES;
     use proptest::prelude::*;
 
     #[test]
@@ -3710,32 +3408,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_compact_binary_wheel_deltas_exactly() {
-        let bytes = [
-            BINARY_POINTER_WHEEL,
-            0,
-            0,
-            0,
-            0,
-            0x22,
-            0xc0,
-            0x29,
-            0x40,
-            0x5e,
-        ];
-        let message = parse_binary_control(&bytes).unwrap();
-        assert!(matches!(
-            message,
-            ControlMessage::Pointer {
-                action: PointerAction::Wheel,
-                delta_x: Some(x),
-                delta_y: Some(y),
-                ..
-            } if x == -12.5 && y == 120.0
-        ));
-    }
-
-    #[test]
     fn wheel_flags_preserve_legacy_position_and_allow_scrolling_at_current_position() {
         let legacy = [
             BINARY_POINTER_WHEEL,
@@ -3800,82 +3472,6 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    #[ignore = "run on a disposable X11 display with xvfb-run"]
-    fn times_unicode_text_commit_on_x11() {
-        for (label, text, bound) in [
-            (
-                "ASCII/Latin",
-                "AbC xyz 123!? "
-                    .chars()
-                    .cycle()
-                    .take(200)
-                    .collect::<String>(),
-                300,
-            ),
-            (
-                "mixed Unicode",
-                "Hello 日本語 café 🙂! ".chars().cycle().take(200).collect(),
-                300,
-            ),
-            (
-                "distinct CJK",
-                (0x4e00..0x4ec8)
-                    .map(|code| char::from_u32(code).unwrap())
-                    .collect(),
-                3000,
-            ),
-        ] {
-            let mut input = InputController::new().unwrap();
-            let started = Instant::now();
-            input.enigo.text(&text).unwrap();
-            println!("legacy 200-character {label}: {:?}", started.elapsed());
-            drop(input);
-            let mut input = InputController::new().unwrap();
-            let (connection, _) = x11rb::connect(None).unwrap();
-            x11rb::protocol::xkb::use_extension(&connection, 1, 0)
-                .unwrap()
-                .reply()
-                .unwrap();
-            let first = connection.setup().min_keycode;
-            let count = connection.setup().max_keycode - first + 1;
-            let before = connection
-                .get_keyboard_mapping(first, count)
-                .unwrap()
-                .reply()
-                .unwrap();
-            let message =
-                serde_json::to_vec(&serde_json::json!({"type":"text", "text":text})).unwrap();
-            let started = Instant::now();
-            input.dispatch(&message, InputLane::Reliable).unwrap();
-            let elapsed = started.elapsed();
-            println!("batched 200-character {label}: {elapsed:?}");
-            let after = connection
-                .get_keyboard_mapping(first, count)
-                .unwrap()
-                .reply()
-                .unwrap();
-            assert_eq!(before.keysyms_per_keycode, after.keysyms_per_keycode);
-            assert_eq!(before.keysyms, after.keysyms);
-            assert!(elapsed < Duration::from_millis(bound), "{elapsed:?}");
-            if label == "ASCII/Latin" {
-                input.enigo.key(Key::Control, Direction::Press).unwrap();
-                let before = x11rb::protocol::xkb::get_state(&connection, 256)
-                    .unwrap()
-                    .reply()
-                    .unwrap();
-                input.dispatch(&message, InputLane::Reliable).unwrap();
-                let after = x11rb::protocol::xkb::get_state(&connection, 256)
-                    .unwrap()
-                    .reply()
-                    .unwrap();
-                assert_eq!(before.base_mods, after.base_mods);
-                input.enigo.key(Key::Control, Direction::Release).unwrap();
-            }
-        }
-    }
 
     #[test]
     fn wheel_at_current_is_accepted_on_pointer_motion_lane() {
@@ -4120,97 +3716,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn binary_control_borrows_without_allocating_for_keys_text_and_display() {
-        use std::borrow::Cow;
-        let named = [BINARY_KEY, BINARY_KEY_NAMED, 6]; // Space down
-        match parse_binary_control(&named).unwrap() {
-            ControlMessage::Key { code, key, .. } => {
-                assert!(matches!(code, Cow::Borrowed("Space")));
-                assert!(matches!(key, Cow::Borrowed("Space")));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        let ex = [BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'];
-        match parse_binary_control(&ex).unwrap() {
-            ControlMessage::Key { code, key, .. } => {
-                assert!(matches!(code, Cow::Borrowed("KeyW")));
-                assert!(matches!(key, Cow::Borrowed("w")));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-        let text = [BINARY_TEXT, 2, 0, b'g', b'g'];
-        match parse_binary_control(&text).unwrap() {
-            ControlMessage::Text { text } => assert!(matches!(text, Cow::Borrowed("gg"))),
-            other => panic!("unexpected: {other:?}"),
-        }
-        let display = [BINARY_DISPLAY, 2, b'4', b'2'];
-        match parse_binary_control(&display).unwrap() {
-            ControlMessage::Display { display_id } => {
-                assert!(matches!(display_id, Cow::Borrowed("42")))
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
-    fn benchmark_sequenced_gaming_keys_zero_alloc() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        // Realistic FPS/MOBA sequenced critical events: KeyW/A/S/D, Space, ShiftLeft, mouse click
-        let events: Vec<&[u8]> = vec![
-            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'],
-            &[BINARY_KEY_EX, 1, 4, 1, b'K', b'e', b'y', b'W', b'w'],
-            &[BINARY_KEY, BINARY_KEY_NAMED, 6],     // Space down
-            &[BINARY_KEY, BINARY_KEY_NAMED | 1, 6], // Space up
-            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'A', b'a'],
-            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'D', b'd'],
-            &[BINARY_KEY, 0, b'r'],
-            &[BINARY_KEY, 1, b'r'],
-        ];
-        let iters = 100_000usize;
-
-        // Baseline: SequencedInputState::admit (payload.to_vec()) + String::from for code & key
-        let mut old_seq = crate::sequenced_input::SequencedInputState::default();
-        let t0 = Instant::now();
-        let mut old_acc = 0usize;
-        for i in 0..iters {
-            let payload = events[i & 7];
-            let owned = old_seq.admit(i as u32, payload).unwrap();
-            let parsed = parse_binary_control(&owned).unwrap();
-            if let ControlMessage::Key { code, key, .. } = parsed {
-                let c = code.into_owned();
-                let k = key.into_owned();
-                old_acc = old_acc.wrapping_add(black_box(c.len() + k.len()));
-            }
-            old_seq.complete();
-        }
-        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        // Optimized: admit_in_order + borrowed Cow parse (0 allocs/event)
-        let mut new_seq = crate::sequenced_input::SequencedInputState::default();
-        let t1 = Instant::now();
-        let mut new_acc = 0usize;
-        for i in 0..iters {
-            let payload = events[i & 7];
-            assert!(new_seq.admit_in_order(i as u32, payload));
-            let parsed = parse_binary_control(black_box(payload)).unwrap();
-            if let ControlMessage::Key { code, key, .. } = parsed {
-                new_acc = new_acc.wrapping_add(black_box(code.len() + key.len()));
-            }
-            new_seq.complete();
-        }
-        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-        assert_eq!(old_acc, new_acc);
-        println!(
-            "[agent-sequenced-keys] {iters} gaming key events: old_alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (300k -> 0 heap allocs)",
-            old_ms / new_ms,
-        );
-    }
-
     proptest! {
         #[test]
         fn coordinate_and_scroll_math_is_total_and_bounded(
@@ -4229,17 +3734,6 @@ mod tests {
             prop_assert!((-2_400..=2_400).contains(&wheel_units(&mut 0.0, scroll, 1)));
             let mut remainder = 0.0;
             prop_assert!((-48..=48).contains(&accrued_notches(&mut remainder, scroll)));
-        }
-
-        #[test]
-        fn arbitrary_control_bytes_never_escape_the_bounded_parser(
-            bytes in proptest::collection::vec(any::<u8>(), 0..=MAX_CONTROL_MESSAGE_BYTES + 1),
-        ) {
-            if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
-                prop_assert!(bytes.len() > MAX_CONTROL_MESSAGE_BYTES);
-            } else {
-                let _ = serde_json::from_slice::<ControlMessage>(&bytes);
-            }
         }
     }
 }

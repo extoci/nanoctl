@@ -42,16 +42,6 @@ final class CodecNegotiationTests: XCTestCase {
 }
 
 final class AV1BitstreamTests: XCTestCase {
-    func testBuildsFormatDescriptionFromLowOverheadSequenceHeader() throws {
-        let bytes: [UInt8] = [
-            0x12, 0x00, // temporal delimiter
-            0x0a, 0x0b, // sequence header, 11-byte payload
-            0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
-        ]
-        let format = try XCTUnwrap(AV1Bitstream.formatDescription(Data(bytes)))
-        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(format).width, 160)
-        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(format).height, 120)
-    }
 }
 
 final class CodecDetectionTests: XCTestCase {

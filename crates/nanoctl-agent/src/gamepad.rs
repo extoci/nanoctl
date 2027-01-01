@@ -1890,39 +1890,6 @@ mod tests {
             assert_eq!(updates.lock().unwrap().as_slice(), &[report, report]);
         }
 
-        #[cfg(debug_assertions)]
-        #[test]
-        fn mock_pad_delivers_queued_feedback_once() {
-            let path = std::env::temp_dir().join(format!(
-                "nanoctl-mock-pad-{}-{}.log",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            let out = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .unwrap();
-            let mut pad = MockPad {
-                slot: 2,
-                out,
-                feedback: Vec::new(),
-            };
-            let feedback = FeedbackMessage::Led {
-                slot: 2,
-                red: 1,
-                green: 2,
-                blue: 3,
-            };
-            pad.queue_feedback(feedback.clone());
-            assert_eq!(pad.poll_feedback(), vec![feedback]);
-            assert!(pad.poll_feedback().is_empty());
-            let _ = std::fs::remove_file(path);
-        }
-
         #[test]
         fn neutralize_idles_pads_but_keeps_them_attached() {
             let updates = Arc::new(Mutex::new(Vec::new()));
@@ -2850,82 +2817,6 @@ mod tests {
         assert_eq!(
             Snapshot::parse_binary(&bad_buttons, false).unwrap_err(),
             "invalid gamepad slot or buttons"
-        );
-    }
-
-    #[test]
-    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
-    fn benchmark_250hz_agent_parse_binary_zero_alloc() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        // 64 realistic 250Hz 2-DualSense sparse packets
-        let packets: Vec<Vec<u8>> = (0..64u8)
-            .map(|i| {
-                let mut pkt = vec![i, 0b0011];
-                for slot in 0..2u8 {
-                    // fields: buttons + lt + rt + lx + ly + rx + ry + ds4 = 0xff
-                    pkt.push(0xff);
-                    // 1-byte varint buttons (non-zero, valid)
-                    pkt.push((i.wrapping_add(slot * 17) & 0x3f) | 1);
-                    pkt.push(i.wrapping_mul(3).wrapping_add(1).max(1));
-                    pkt.push(255u8.saturating_sub(i.wrapping_mul(2)).max(1));
-                    for a in 0..4i16 {
-                        let val = ((i as i16 + 1) * 300 + a * 500 + (slot as i16) * 200)
-                            .wrapping_sub(10_000);
-                        let val = if val == 0 { 1 } else { val };
-                        pkt.extend_from_slice(&val.to_le_bytes());
-                    }
-                    pkt.push(0x01 | ((i & 3) << 1));
-                }
-                pkt
-            })
-            .collect();
-
-        let iters = 100_000usize;
-
-        // Baseline: building WireSnapshot { pads: Vec, dual_shock4: Vec } + TryFrom
-        let t0 = Instant::now();
-        let mut old_acc = 0u64;
-        for i in 0..iters {
-            let data = &packets[i & 63];
-            let parsed = Snapshot::parse_binary(data, true).unwrap();
-            let mut pads = Vec::with_capacity(2);
-            let mut ds4 = Vec::with_capacity(2);
-            for (slot, pad) in parsed.0.iter().enumerate() {
-                if let Some(p) = pad {
-                    pads.push(WirePad(
-                        slot, p.state.0, p.state.1, p.state.2, p.state.3, p.state.4, p.state.5,
-                        p.state.6,
-                    ));
-                    if let Some(b) = p.ds4 {
-                        ds4.push(WireDs4Pad { slot, buttons: b });
-                    }
-                }
-            }
-            let snap = Snapshot::try_from(WireSnapshot {
-                pads,
-                dual_shock4: ds4,
-            })
-            .unwrap();
-            old_acc = old_acc.wrapping_add(black_box(snap.0[0].unwrap().state.3 as u64));
-        }
-        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        // Optimized: direct zero-alloc Snapshot::parse_binary
-        let t1 = Instant::now();
-        let mut new_acc = 0u64;
-        for i in 0..iters {
-            let data = &packets[i & 63];
-            let snap = Snapshot::parse_binary(black_box(data), true).unwrap();
-            new_acc = new_acc.wrapping_add(black_box(snap.0[0].unwrap().state.3 as u64));
-        }
-        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-        assert_eq!(old_acc, new_acc);
-        println!(
-            "[agent-gamepad-parse] {iters} 250Hz 2-DualSense packets: old_2alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (200k -> 0 heap allocs)",
-            old_ms / new_ms,
         );
     }
 }

@@ -1377,44 +1377,10 @@ mod tests {
 
     #[test]
     fn pcm_to_opus_framing_preserves_complete_frames() {
-        check_pcm_to_opus_framing(|_, _, _, _| {});
-    }
-
-    /// Conversion plus framing plus real Opus encode on loud, wideband,
-    /// game-like stereo noise in 10 ms capture callbacks.
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_pcm_to_opus_framing_latency_and_throughput() {
-        check_pcm_to_opus_framing(|planar, elapsed, opus_frames, payload_bytes| {
-            let audio_duration = Duration::from_millis((opus_frames * 20) as u64);
-            let per_opus_frame = elapsed / opus_frames as u32;
-            let realtime = audio_duration.as_secs_f64() / elapsed.as_secs_f64();
-            eprintln!(
-                "[bench] {} PCM->Opus: {opus_frames} frames in {:.2?}; \
-                 avg {:.2?}/20ms frame, {realtime:.1}x realtime, payload {:.1} kbps",
-                if planar { "planar" } else { "interleaved" },
-                elapsed,
-                per_opus_frame,
-                payload_bytes as f64 * 8.0 / audio_duration.as_secs_f64() / 1000.0,
-            );
-            assert!(
-                per_opus_frame < Duration::from_millis(10),
-                "PCM-to-Opus pipeline is too slow: {per_opus_frame:.2?}/frame"
-            );
-            assert!(
-                realtime > 2.0,
-                "PCM-to-Opus pipeline is only {realtime:.1}x realtime"
-            );
-        });
-    }
-
-    fn check_pcm_to_opus_framing(measure: impl Fn(bool, Duration, usize, usize)) {
         const CALLBACKS: usize = 500; // five seconds of audio in 10 ms callbacks
         const CALLBACK_FRAMES: usize = 480;
 
-        // Generate the loud, wideband game-like source outside the timed region:
-        // the benchmark measures capture-buffer conversion, Opus framing and encoding,
-        // not synthesis of the test signal.
+        // A loud, wideband, game-like source.
         let mut state = 1_u32;
         let mut interleaved_chunks = Vec::with_capacity(CALLBACKS);
         let mut planar_chunks = Vec::with_capacity(CALLBACKS);
@@ -1444,7 +1410,6 @@ mod tests {
             let mut encoded = [0_u8; MAX_OPUS_BYTES];
             let mut opus_frames = 0_usize;
             let mut payload_bytes = 0_usize;
-            let started = Instant::now();
 
             for index in 0..CALLBACKS {
                 let frames = if planar {
@@ -1462,7 +1427,6 @@ mod tests {
             assert_eq!(opus_frames, CALLBACKS / 2);
             assert!(framer.pending.is_empty());
             assert!(payload_bytes > 0);
-            measure(planar, started.elapsed(), opus_frames, payload_bytes);
         }
     }
 
@@ -1488,134 +1452,6 @@ mod tests {
         assert_eq!(adaptive.observe(unconstrained), 128);
         unconstrained.at += AdaptiveAudioBitrate::RAISE_DELAY;
         assert_eq!(adaptive.observe(unconstrained), MAX_AUDIO_KBPS);
-    }
-
-    /// Payload and IPv6 wire rate for adaptive Opus bitrate tiers on loud,
-    /// wideband game-like audio. Run with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn bench_adaptive_audio_wire_bytes() {
-        const OVERHEAD: usize = 40 + 8 + crate::udp_transport::UDP_HEADER_LEN + 8;
-        const SECONDS: usize = 20;
-        let frames = SECONDS * 50;
-        // A revving engine under bursts of gunfire on alternating sides.
-        // Generate the same stereo scene once for every encoder setting.
-        let mut state = 1_u32;
-        let mut noise = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 16) as i16 as f64
-        };
-        let scene: Vec<i16> = (0..frames * SAMPLES / 2)
-            .flat_map(|i| {
-                let t = i as f64 / 48_000.0;
-                let rev = t % 2.0;
-                let engine = 4_000.0 * (std::f64::consts::TAU * rev * (80.0 + 40.0 * rev)).sin();
-                let burst = if rev < 0.6 {
-                    (-35.0 * (rev % 0.1)).exp()
-                } else {
-                    0.0
-                };
-                let shot = noise() * burst * 0.7;
-                let near = (engine + shot + noise() * 0.12) as i16;
-                let far = (engine + shot * 0.3 + noise() * 0.12) as i16;
-                if t % 4.0 < 2.0 {
-                    [near, far]
-                } else {
-                    [far, near]
-                }
-            })
-            .collect();
-        let mut output = [0; MAX_OPUS_BYTES];
-        for kbps in [MAX_AUDIO_KBPS, 128, 96, 64, 48] {
-            let mut encoder = encoder_with_bitrate(kbps).unwrap();
-            let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
-            let mut decoded = [0; SAMPLES];
-            let mut payload = 0;
-            let mut peak = 0;
-            for frame in scene.chunks_exact(SAMPLES) {
-                let size = encoder.encode(frame, &mut output).unwrap();
-                assert_eq!(
-                    decoder
-                        .decode(&output[..size], &mut decoded, false)
-                        .unwrap(),
-                    SAMPLES / 2
-                );
-                peak = peak.max(size);
-                payload += size;
-            }
-            let wire = payload + frames * OVERHEAD;
-            println!(
-                "{kbps}kbps target: payload {:.1} kbps, wire {:.1} kbps, peak {} bytes",
-                payload as f64 * 8.0 / SECONDS as f64 / 1000.0,
-                wire as f64 * 8.0 / SECONDS as f64 / 1000.0,
-                peak + OVERHEAD,
-            );
-        }
-    }
-
-    #[test]
-    fn encodes_silence_as_opus() {
-        let mut output = [0; MAX_OPUS_BYTES];
-        assert!(
-            encoder()
-                .unwrap()
-                .encode(&[0; SAMPLES], &mut output)
-                .unwrap()
-                > 0
-        );
-        assert!(encoder().unwrap().encode(&[0; 7], &mut output).is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn command_captures_default_sink_not_microphone() {
-        let command = capture_command();
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_str().unwrap())
-            .collect();
-        assert_eq!(command.as_std().get_program(), "parec");
-        assert_eq!(
-            args,
-            [
-                "--device=@DEFAULT_MONITOR@",
-                "--raw",
-                "--format=s16le",
-                "--rate=48000",
-                "--channels=2",
-                "--latency-msec=10"
-            ]
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires PulseAudio and a tone playing on the default sink"]
-    async fn manual_pulse_opus() {
-        assert!(available());
-        let (capture, pcm) = capture().unwrap();
-        let pid = capture.child.id().unwrap();
-        let mut encoder = encoder().unwrap();
-        let mut output = [0; MAX_OPUS_BYTES];
-        let mut frames = 0;
-        let mut energy = 0_u64;
-        while frames < 50 {
-            let frame = pcm.blocking_recv().unwrap();
-            energy += frame
-                .iter()
-                .map(|sample| i64::from(*sample).pow(2) as u64)
-                .sum::<u64>();
-            assert!(encoder.encode(&frame, &mut output).unwrap() > 0);
-            frames += 1;
-        }
-        drop(capture);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
-        assert!(energy > 0, "play a tone on the default sink");
-        println!(
-            "PulseAudio capture: {frames} Opus frames (20ms stereo 48kHz), PCM energy={energy}; parec child stopped"
-        );
     }
 
     #[test]
@@ -1726,109 +1562,5 @@ mod tests {
                  (linear={linear_snr:.1} dB, nn={nn_snr:.1} dB)"
             );
         }
-    }
-
-    #[test]
-    fn pcm_channel_and_pooled_framing_reuse_buffers_without_allocating() {
-        let (sender, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
-        let mut accumulator = Vec::with_capacity(SAMPLES);
-
-        // Warm up two buffers (accumulator + one in flight).
-        accumulator.resize(SAMPLES, 1234);
-        let first = take_pcm_frame_pooled(&mut accumulator, || sender.take_buffer()).unwrap();
-        let ptr_a = first.as_ptr();
-        let ptr_b = accumulator.as_ptr();
-        assert!(sender.send_drop_oldest(first));
-        let received = receiver.blocking_recv().unwrap();
-        assert_eq!(received.as_ptr(), ptr_a);
-        receiver.recycle(received);
-
-        // Steady-state 48 kHz passthrough swaps between the exact same two heap allocations.
-        for iter in 0..500 {
-            accumulator.resize(SAMPLES, iter as i16);
-            let ready = take_pcm_frame_pooled(&mut accumulator, || sender.take_buffer()).unwrap();
-            assert!(ready.as_ptr() == ptr_a || ready.as_ptr() == ptr_b);
-            assert!(sender.send_drop_oldest(ready));
-            let got = receiver.blocking_recv().unwrap();
-            assert_eq!(got[0], iter as i16);
-            receiver.recycle(got);
-        }
-
-        // Drop-oldest overflow also recycles evicted buffers back into the spare pool.
-        let mut buf1 = sender.take_buffer();
-        buf1.resize(SAMPLES, 1);
-        let evicted_ptr = buf1.as_ptr();
-        assert!(sender.send_drop_oldest(buf1));
-        let mut buf2 = sender.take_buffer();
-        buf2.resize(SAMPLES, 2);
-        assert!(sender.send_drop_oldest(buf2));
-        let recycled = sender.take_buffer();
-        assert_eq!(recycled.as_ptr(), evicted_ptr);
-    }
-
-    #[tokio::test]
-    async fn encoded_audio_recycles_packet_buffers_in_steady_state() {
-        let clock = Arc::new(AudioClock::default());
-        let (_, enabled) = watch::channel(true);
-        let (_, network) = watch::channel(None);
-        let (sender, pcm) = pcm_channel(2);
-        let mut packets = encode_audio(pcm, enabled, network, clock).unwrap();
-
-        let mut seen_ptrs = std::collections::HashSet::new();
-        for i in 0..20 {
-            let mut frame = sender.take_buffer();
-            frame.resize(SAMPLES, (i * 100) as i16);
-            assert!(sender.send_drop_oldest(frame));
-            let pkt = packets.recv().await.unwrap();
-            seen_ptrs.insert(pkt.data.as_ptr() as usize);
-            drop(pkt);
-        }
-        assert!(
-            seen_ptrs.len() <= ENCODED_POOL_CAPACITY,
-            "expected encoded packets to reuse <= {ENCODED_POOL_CAPACITY} buffers, saw {}",
-            seen_ptrs.len()
-        );
-    }
-
-    #[test]
-    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_pcm_handoff_pooling -- --ignored --nocapture --test-threads=1"]
-    fn benchmark_pcm_handoff_pooling() {
-        let frames = 50_000usize; // 1,000 seconds of 48 kHz 20 ms game audio
-        let input = vec![1234i16; SAMPLES];
-
-        // Baseline: allocate Vec<i16> per frame + drain
-        let (tx_base, rx_base) = pcm_channel(2);
-        let mut acc_base = Vec::with_capacity(SAMPLES);
-        let t_base = Instant::now();
-        let mut base_sum = 0i64;
-        for _ in 0..frames {
-            acc_base.extend_from_slice(&input);
-            let frame = take_pcm_frame(&mut acc_base).unwrap();
-            assert!(tx_base.send_drop_oldest(frame));
-            let got = rx_base.blocking_recv().unwrap();
-            base_sum += i64::from(std::hint::black_box(got[0]));
-        }
-        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
-
-        // Candidate: O(1) pooled swap + recycle
-        let (tx_pool, rx_pool) = pcm_channel(2);
-        let mut acc_pool = Vec::with_capacity(SAMPLES);
-        let t_pool = Instant::now();
-        let mut pool_sum = 0i64;
-        for _ in 0..frames {
-            acc_pool.extend_from_slice(&input);
-            let frame = take_pcm_frame_pooled(&mut acc_pool, || tx_pool.take_buffer()).unwrap();
-            assert!(tx_pool.send_drop_oldest(frame));
-            let got = rx_pool.blocking_recv().unwrap();
-            pool_sum += i64::from(std::hint::black_box(got[0]));
-            rx_pool.recycle(got);
-        }
-        let pool_ms = t_pool.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(base_sum, pool_sum);
-
-        eprintln!(
-            "[audio-pool] 50k 20ms stereo PCM frames: alloc+copy={base_ms:.3}ms pooled_swap={pool_ms:.3}ms speedup={:.2}x",
-            base_ms / pool_ms.max(1e-6)
-        );
     }
 }

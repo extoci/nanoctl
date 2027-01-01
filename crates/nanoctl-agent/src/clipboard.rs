@@ -296,19 +296,4 @@ mod tests {
         let first = rx.recv().unwrap();
         assert_eq!(drain_latest(first, &rx), "latest");
     }
-
-    #[cfg(feature = "media")]
-    #[test]
-    #[ignore = "requires a desktop clipboard; DISPLAY=:0 cargo test --features media manual_x_clipboard -- --ignored --nocapture"]
-    fn manual_x_clipboard() {
-        let mut clipboard = arboard::Clipboard::new().unwrap();
-        let previous = clipboard.get_text().ok();
-        let text = format!("nanoctl clipboard check {}", std::process::id());
-        clipboard.set_text(text.clone()).unwrap();
-        assert_eq!(clipboard.get_text().unwrap(), text);
-        println!("arboard X clipboard text write/read succeeded");
-        if let Some(previous) = previous {
-            clipboard.set_text(previous).unwrap();
-        }
-    }
 }

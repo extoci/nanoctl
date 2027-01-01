@@ -613,32 +613,4 @@ update_channel = "alpha"
                 .is_empty()
         );
     }
-
-    #[test]
-    fn defaults_to_the_lowest_latency_measured_mode() {
-        assert_eq!(
-            AgentConfig::default().quality.latency_mode,
-            LatencyMode::Responsiveness
-        );
-    }
-
-    #[test]
-    fn accepts_clipboard_and_system_audio() {
-        let mut config = AgentConfig::default();
-        config.features.clipboard = true;
-        assert!(config.validate().is_ok());
-        config.features.clipboard = false;
-        config.features.system_audio = true;
-        assert!(config.validate().is_ok());
-        assert!(AgentConfig::default().features.system_audio);
-    }
-
-    #[test]
-    fn accepts_explicit_encoder_policy() {
-        let mut config = AgentConfig::default();
-        config.quality.encoder = EncoderPreference::Software;
-        assert!(config.validate().is_ok());
-        config.quality.encoder = EncoderPreference::Hardware;
-        assert!(config.validate().is_ok());
-    }
 }

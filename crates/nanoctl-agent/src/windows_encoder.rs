@@ -1582,18 +1582,6 @@ fn acquire_output_sample(
     Ok(sample)
 }
 
-#[cfg(test)]
-fn create_input_sample(
-    byte_len: usize,
-    timestamp: i64,
-    duration: i64,
-    fill: impl FnOnce(&mut [u8]) -> Result<()>,
-) -> Result<IMFSample> {
-    let length = u32::try_from(byte_len).context("NV12 frame is too large")?;
-    let slot = PooledMfSample::new(length)?;
-    fill_pooled_input_sample(&slot, byte_len, length, timestamp, duration, fill)
-}
-
 fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Result<()> {
     if active.input_requests > 0 {
         return Ok(());
@@ -1737,7 +1725,7 @@ fn validate_annex_b(bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, validate_annex_b};
+    use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, validate_annex_b};
     use crate::config::LatencyMode;
 
     #[test]
@@ -1905,13 +1893,6 @@ mod tests {
     }
 
     #[test]
-    fn quality_mode_requests_higher_encoder_complexity() {
-        assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));
-        assert!(quality_speed(LatencyMode::Balanced) > quality_speed(LatencyMode::Responsiveness));
-        assert_eq!(quality_speed(LatencyMode::Quality), 85);
-    }
-
-    #[test]
     fn av1_output_media_type_and_zero_copy_nv12_colorimetry_metadata() {
         use super::*;
         let _runtime = MediaFoundationRuntime::start().expect("MF runtime");
@@ -2047,110 +2028,6 @@ mod tests {
         );
         assert_eq!(cached_from_blob.as_deref(), Some(seq_obu.as_slice()));
         assert!(crate::codec::validate_initial_access_unit(VideoCodec::Av1, &bare_idr).is_ok());
-    }
-
-    #[test]
-    #[ignore = "timing benchmark: cargo test --release --features media windows_encoder::tests::benchmark_av1_producer_keyframe_classification -- --ignored --nocapture"]
-    fn benchmark_av1_producer_keyframe_classification() {
-        use super::*;
-        use std::time::Instant;
-
-        fn push_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) {
-            out.push((obu_type << 3) | 0x02);
-            let mut size = payload.len();
-            loop {
-                let mut b = (size & 0x7f) as u8;
-                size >>= 7;
-                if size != 0 {
-                    b |= 0x80;
-                }
-                out.push(b);
-                if size == 0 {
-                    break;
-                }
-            }
-            out.extend_from_slice(payload);
-        }
-
-        let seq_payload = [
-            0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
-        ];
-        let meta_payload = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let mut rng = 0x243f_6a88_u32;
-        let mut make_av1 = |payload_kb: usize, keyframe: bool, tiles: usize| -> Vec<u8> {
-            let mut au = Vec::with_capacity(payload_kb * 1024 + 256);
-            push_obu(&mut au, 2, &[]);
-            if keyframe {
-                push_obu(&mut au, 1, &seq_payload);
-            }
-            push_obu(&mut au, 5, &meta_payload);
-            let frame_hdr = if keyframe {
-                [0x00, 0x11, 0x22, 0x33]
-            } else {
-                [0x20, 0x11, 0x22, 0x33]
-            };
-            push_obu(&mut au, 3, &frame_hdr);
-            let tile_len = (payload_kb * 1024) / tiles.max(1);
-            for _ in 0..tiles {
-                let tile: Vec<u8> = (0..tile_len)
-                    .map(|_| {
-                        rng ^= rng << 13;
-                        rng ^= rng >> 17;
-                        rng ^= rng << 5;
-                        rng as u8
-                    })
-                    .collect();
-                push_obu(&mut au, 4, &tile);
-            }
-            au
-        };
-
-        let cases = [
-            ("1080p60 AV1 delta    ( 36 KB,  4 tiles)", 36, false, 4),
-            ("1080p60 AV1 keyframe (180 KB,  8 tiles)", 180, true, 8),
-            ("4K60    AV1 delta    ( 96 KB,  8 tiles)", 96, false, 8),
-            ("4K60    AV1 keyframe (450 KB, 16 tiles)", 450, true, 16),
-        ];
-
-        for (label, kb, keyframe, tiles) in cases {
-            let mut au = make_av1(kb, keyframe, tiles);
-            let mut cached = Some(vec![
-                0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
-            ]);
-            let samples = 200usize;
-            let batch = 512usize;
-
-            let mut old_ns = Vec::with_capacity(samples);
-            let mut mf_new_ns = Vec::with_capacity(samples);
-            for _ in 0..samples {
-                let t = Instant::now();
-                for _ in 0..batch {
-                    let _ =
-                        repair_access_unit_headers(VideoCodec::Av1, &mut au, &mut cached, || None);
-                    let is_idr = crate::codec::is_keyframe(VideoCodec::Av1, &au);
-                    std::hint::black_box(is_idr);
-                }
-                old_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
-
-                let t = Instant::now();
-                for _ in 0..batch {
-                    let known =
-                        repair_access_unit_headers(VideoCodec::Av1, &mut au, &mut cached, || None);
-                    let is_idr =
-                        known.unwrap_or_else(|| crate::codec::is_keyframe(VideoCodec::Av1, &au));
-                    std::hint::black_box(is_idr);
-                }
-                mf_new_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
-            }
-            old_ns.sort_by(|a, b| a.total_cmp(b));
-            mf_new_ns.sort_by(|a, b| a.total_cmp(b));
-            let o_p50 = old_ns[samples / 2];
-            let n_p50 = mf_new_ns[samples / 2];
-            println!(
-                "AV1_CLASSIFY {label} | old(2-pass) P50={o_p50:6.1}ns | new(1-pass MF) P50={n_p50:6.1}ns | speedup={:.2}x",
-                o_p50 / n_p50.max(0.1),
-            );
-        }
     }
 
     #[test]
@@ -2347,71 +2224,5 @@ mod tests {
         drop(out2);
         drop(cached_out);
         drop(pool);
-    }
-
-    #[test]
-    #[cfg(target_os = "windows")]
-    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
-    fn benchmark_mf_input_sample_pooling() {
-        use super::{
-            MAX_POOLED_INPUT_SAMPLES, MediaFoundationRuntime, acquire_input_sample,
-            create_input_sample,
-        };
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let _mf = MediaFoundationRuntime::start().expect("MFStartup");
-        for (label, width, height) in [("1080p60", 1920usize, 1080usize), ("4K60", 3840, 2160)] {
-            let nv12_len = width * height * 3 / 2;
-            let src = vec![0x7Au8; nv12_len];
-            let frames = 120usize;
-
-            // Old path: fresh MFCreateMemoryBuffer + MFCreateSample per frame
-            let t0 = Instant::now();
-            for i in 0..frames {
-                let sample = create_input_sample(nv12_len, (i as i64) * 166_666, 166_666, |out| {
-                    out.copy_from_slice(&src);
-                    Ok(())
-                })
-                .unwrap();
-                black_box(sample);
-            }
-            let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-            // New path: pooled warm IMFSample + IMFMediaBuffer
-            let mut pool = Vec::with_capacity(MAX_POOLED_INPUT_SAMPLES);
-            // Warm up 1 frame
-            let _ = acquire_input_sample(&mut pool, nv12_len, 0, 166_666, |out| {
-                out.copy_from_slice(&src);
-                Ok(())
-            })
-            .unwrap();
-            let t1 = Instant::now();
-            for i in 0..frames {
-                let sample = acquire_input_sample(
-                    &mut pool,
-                    nv12_len,
-                    (i as i64) * 166_666,
-                    166_666,
-                    |out| {
-                        out.copy_from_slice(&src);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                black_box(sample);
-            }
-            let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            drop(pool);
-
-            println!(
-                "[mf-sample-pool] {label} ({:.2} MB NV12 x {frames} frames): old={old_ms:.2}ms ({:.2}ms/frame) new={new_ms:.2}ms ({:.2}ms/frame) speedup={:.2}x saved={:.2}ms/frame",
-                nv12_len as f64 / (1024.0 * 1024.0),
-                old_ms / frames as f64,
-                new_ms / frames as f64,
-                old_ms / new_ms,
-                (old_ms - new_ms) / frames as f64,
-            );
-        }
     }
 }

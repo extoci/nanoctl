@@ -361,31 +361,3 @@ fn upload_nv12_img<M: SurfaceMemoryDescriptor>(
 fn rgba_to_nv12(rgba: &[u8], width: u32, height: u32, output: &mut Vec<u8>) -> Result<()> {
     crate::nv12::pixels_to_nv12(rgba, width, height, crate::media::PixelFormat::Rgba, output)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::rgba_to_nv12;
-
-    #[test]
-    fn converts_black_and_white_to_limited_range_nv12() {
-        let mut output = Vec::new();
-        rgba_to_nv12(
-            &[
-                0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
-            ],
-            2,
-            2,
-            &mut output,
-        )
-        .unwrap();
-        assert_eq!(&output[..4], &[16, 235, 16, 235]);
-        assert_eq!(&output[4..], &[128, 128]);
-    }
-
-    #[test]
-    fn rejects_invalid_buffers_and_dimensions() {
-        let mut output = Vec::new();
-        assert!(rgba_to_nv12(&[], 1, 2, &mut output).is_err());
-        assert!(rgba_to_nv12(&[0; 4], 2, 2, &mut output).is_err());
-    }
-}

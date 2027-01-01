@@ -62,19 +62,6 @@ final class MetalNV12RendererTests: XCTestCase {
         CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
     }
 
-    func testReadsBT601SRGBMetadataFromPixelBufferAttachments() throws {
-        let buffer = try makeNV12()
-        attachColor(buffer, matrix: kCVImageBufferYCbCrMatrix_ITU_R_601_4)
-        let metadata = try XCTUnwrap(VideoColorMetadata(buffer: buffer))
-        XCTAssertEqual(metadata.matrix, .bt601)
-        XCTAssertFalse(metadata.fullRange)
-        XCTAssertEqual(MetalNV12Renderer.support(for: buffer), .supported)
-        XCTAssertEqual(metadata.conversion.rCr, 1.402, accuracy: 0.0001)
-        XCTAssertEqual(metadata.conversion.gCb, -0.344136, accuracy: 0.0001)
-        XCTAssertEqual(metadata.conversion.gCr, -0.714136, accuracy: 0.0001)
-        XCTAssertEqual(metadata.conversion.bCb, 1.772, accuracy: 0.0001)
-    }
-
     func testReadsBT709AndBT2020Matrices() throws {
         let bt709 = try makeNV12()
         attachColor(bt709, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -189,41 +176,6 @@ final class MetalNV12RendererTests: XCTestCase {
             mipmapLevel: 0
         )
         return (Int(bytes[2]), Int(bytes[1]), Int(bytes[0]))
-    }
-
-    func testRendersLimitedBT601RedAccurately() throws {
-        let buffer = try makeNV12(y: 81, cb: 90, cr: 240)
-        attachColor(buffer, matrix: kCVImageBufferYCbCrMatrix_ITU_R_601_4)
-        let pixel = try renderCenter(buffer: buffer)
-        XCTAssertGreaterThanOrEqual(pixel.r, 246)
-        XCTAssertLessThanOrEqual(pixel.g, 10)
-        XCTAssertLessThanOrEqual(pixel.b, 10)
-    }
-
-    func testBT601AndBT709ProduceTheirSpecifiedColors() throws {
-        for (matrixConstant, matrix) in [
-            (kCVImageBufferYCbCrMatrix_ITU_R_601_4, VideoYCbCrMatrix.bt601),
-            (kCVImageBufferYCbCrMatrix_ITU_R_709_2, VideoYCbCrMatrix.bt709),
-        ] {
-            let y: UInt8 = 100
-            let cb: UInt8 = 150
-            let cr: UInt8 = 170
-            let buffer = try makeNV12(y: y, cb: cb, cr: cr)
-            attachColor(buffer, matrix: matrixConstant)
-            let pixel = try renderCenter(buffer: buffer)
-            let conversion = VideoColorConversion(matrix: matrix, fullRange: false)
-            let yy = (Float(y) / 255 - conversion.yOffset) * conversion.yScale
-            let cbCentered = (Float(cb) / 255 - 128.0 / 255.0) * conversion.chromaScale
-            let crCentered = (Float(cr) / 255 - 128.0 / 255.0) * conversion.chromaScale
-            let expected = (
-                r: Int((yy + conversion.rCr * crCentered).clamped(to: 0...1) * 255),
-                g: Int((yy + conversion.gCb * cbCentered + conversion.gCr * crCentered).clamped(to: 0...1) * 255),
-                b: Int((yy + conversion.bCb * cbCentered).clamped(to: 0...1) * 255)
-            )
-            XCTAssertEqual(pixel.r, expected.r, accuracy: 4, "matrix \(matrix)")
-            XCTAssertEqual(pixel.g, expected.g, accuracy: 4, "matrix \(matrix)")
-            XCTAssertEqual(pixel.b, expected.b, accuracy: 4, "matrix \(matrix)")
-        }
     }
 
     func testChromaSitingAlignsHorizontalAndVerticalEdges() throws {

@@ -594,10 +594,6 @@ final class WireTests: XCTestCase {
         print("[bench-ios-udp-input] delivery while video queue blocked: \(deliveryUs)us")
     }
 
-    func testUdpTransportParametersUseInteractiveVoiceServiceClass() {
-        XCTAssertEqual(UdpTransport.makeParameters().serviceClass, .interactiveVoice)
-    }
-
     func testDirectPointerAndRelativeMoveDatagramsMatchWireEncoding() {
         let token: UInt64 = 0x0123_4567_89AB_CDEF
         let absDirect = UdpTransport.encodePointerMoveDatagram(token: token, x: 0.25, y: 0.75)

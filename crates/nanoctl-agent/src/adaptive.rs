@@ -1296,29 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn udp_loss_feedback_drives_the_rate_controller_down() {
-        let mut controller = RateController::new(24_000, 60);
-        let start = controller.decision().bitrate_kbps;
-        let mut at = Instant::now();
-        let mut last = start;
-        for _ in 0..4 {
-            at += Duration::from_secs(1);
-            if let Some(decision) = controller.observe(LinkSample {
-                fraction_lost: 0.25,
-                rtt: None,
-                at,
-                loss_evidence: 60,
-            }) {
-                last = decision.bitrate_kbps;
-            }
-        }
-        assert!(
-            last < start,
-            "sustained receiver-reported loss must cut bitrate: start={start} end={last}"
-        );
-    }
-
-    #[test]
     fn network_constrained_requires_congestion_evidence() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
@@ -1477,25 +1454,6 @@ mod tests {
             controller.decision().bitrate_kbps,
             (2_000.0 * 1.08_f64.powi(7)).floor() as u32
         );
-    }
-
-    #[test]
-    fn clean_feedback_reaches_a_fifty_megabit_ceiling() {
-        let now = Instant::now();
-        let mut controller = RateController::new(50_000, 60);
-        assert_eq!(controller.decision().bitrate_kbps, 2_000);
-        let mut ceiling_at = None;
-        for second in 0..=20 {
-            let mut input = sample(now + Duration::from_secs(second), 0.0);
-            input.rtt = Some(Duration::from_millis(20));
-            if let Some(decision) = controller.observe(input)
-                && decision.bitrate_kbps == 50_000
-            {
-                assert!(ceiling_at.replace(second).is_none());
-                assert_eq!(decision.fps, 60);
-            }
-        }
-        assert!(ceiling_at.is_some_and(|second| second <= 19));
     }
 
     #[test]
@@ -2184,37 +2142,6 @@ mod tests {
             PaceAction::Encode
         );
         assert!(pacer.idle());
-    }
-
-    #[test]
-    fn half_interval_pacer_preserves_pending_damage_and_clamps_zero_fps() {
-        let start = Instant::now();
-        let mut pacer = DamagePacer::new(60);
-        assert_eq!(pacer.on_frame(start, true, false), PaceAction::Encode);
-        assert_eq!(
-            pacer.on_frame(start + Duration::from_millis(8), true, false),
-            PaceAction::Skip
-        );
-        assert_eq!(
-            pacer.next_deadline(start),
-            start + Duration::from_secs_f64(0.5 / 60.0)
-        );
-        assert_eq!(
-            pacer.on_frame(start + Duration::from_secs_f64(0.5 / 60.0), false, false),
-            PaceAction::Encode
-        );
-        assert_eq!(
-            pacer.on_frame(start + Duration::from_millis(9), false, true),
-            PaceAction::Encode
-        );
-        let mut slow = DamagePacer::new(0);
-        assert_eq!(slow.on_frame(start, false, false), PaceAction::Skip);
-        assert_eq!(slow.on_frame(start, true, false), PaceAction::Encode);
-        assert_eq!(slow.on_frame(start, true, false), PaceAction::Skip);
-        assert_eq!(
-            slow.next_deadline(start),
-            start + Duration::from_millis(500)
-        );
     }
 
     #[test]

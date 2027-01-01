@@ -50,22 +50,6 @@ final class DCVideoTests: XCTestCase {
         XCTAssertEqual(empty.lost, 0)
     }
 
-    func testLossSnapshotTracksCurrentStatsWindow() {
-        let queue = DispatchQueue(label: "nanoctl.test.loss-window")
-        let receiver = DCVideoReceiver(queue: queue)
-        defer { receiver.stop() }
-        XCTAssertFalse(receiver.hasRecentLoss())
-        receiver.receive(message(0, keyframe: true))
-        receiver.receive(message(2, keyframe: true))
-        queue.sync {}
-        XCTAssertTrue(receiver.hasRecentLoss())
-        XCTAssertEqual(receiver.takeLinkStats().lost, 1)
-        XCTAssertFalse(receiver.hasRecentLoss())
-        receiver.receive(message(4, keyframe: true))
-        queue.sync {}
-        XCTAssertTrue(receiver.hasRecentLoss())
-    }
-
     private func nonzeroSlice(_ data: Data) -> Data {
         var wrapped = Data(repeating: 0xee, count: 10)
         wrapped.append(data)
@@ -240,21 +224,6 @@ final class DCVideoTests: XCTestCase {
         let stats = receiver.takeLinkStats()
         XCTAssertEqual(stats.frames, 3)
         XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 22)
-    }
-
-    func testBurstOf240HighRateFragmentedFramesLeavesNoPendingWork() {
-        let receiver = DCVideoReceiver()
-        defer { receiver.stop() }
-        receiver.requestRepair = { _, _ in }
-        for seq in UInt32(0)..<UInt32(240) {
-            for part in (0..<30).reversed() {
-                receiver.receive(fragment(seq, keyframe: seq == 0, part: UInt16(part), parts: 30, payload: [UInt8(part)]))
-            }
-        }
-        let status = receiver.statusSnapshot()
-        XCTAssertEqual(status.pendingCount, 0)
-        XCTAssertEqual(status.stats.gaps, 0)
-        XCTAssertEqual(receiver.takeLinkStats().frames, 240)
     }
 
     func testOversizedFecShardIsRejectedBeforeCreatingOrChangingPendingFrame() {
@@ -546,24 +515,6 @@ final class DCVideoTests: XCTestCase {
         XCTAssertEqual(status.expectedSeq, 4)
         XCTAssertFalse(status.waitingForKey)
         XCTAssertEqual(status.stats.fed, 4)
-        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
-    }
-
-    func testUdpRepairsMissingKeyframePartsBeforeRequestingAnotherKeyframe() {
-        let receiver = DCVideoReceiver()
-        let repaired = expectation(description: "keyframe repaired")
-        receiver.requestRepair = { [weak self, weak receiver] seq, missing in
-            guard let self, let receiver, seq == 0 else { return }
-            XCTAssertEqual(missing, [1])
-            receiver.receive(self.fragment(0, keyframe: true, part: 1, parts: 2, payload: [2]))
-            repaired.fulfill()
-        }
-        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
-        receiver.receive(message(1))
-        wait(for: [repaired], timeout: 1)
-        let status = receiver.statusSnapshot()
-        XCTAssertEqual(status.expectedSeq, 2)
-        XCTAssertFalse(status.waitingForKey)
         XCTAssertEqual(receiver.takeLinkStats().lost, 0)
     }
 

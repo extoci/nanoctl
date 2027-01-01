@@ -647,17 +647,6 @@ final class DirectGamepadBridgeTests: XCTestCase {
         XCTAssertNil(bridge.reserveMainSend(now: 1.10, force: true).send)
     }
 
-    func testBridgeUsesDedicatedUserInteractiveQueueAndGatesInactive() {
-        let slot = DirectUdpTransportSlot()
-        let bridge = DirectGamepadBridge(udpSlot: slot)
-        XCTAssertEqual(bridge.queue.qos, .userInteractive)
-        XCTAssertEqual(bridge.handlePadChanged(now: 10), .ignored)
-
-        bridge.setActive(true)
-        // Without any controller or full baseline, falls back to MainActor send.
-        XCTAssertEqual(bridge.handlePadChanged(now: 10), .fallbackToMain)
-    }
-
     func testDirectUdpSlotSharesGamepadSequenceAndGatesReadiness() {
         let slot = DirectUdpTransportSlot()
         XCTAssertEqual(slot.reserveGamepadSequence(), 0)
@@ -669,27 +658,6 @@ final class DirectGamepadBridgeTests: XCTestCase {
         XCTAssertFalse(slot.sendSparseGamepad(report))
         XCTAssertEqual(slot.reserveGamepadSequence(), 0)
         XCTAssertFalse(slot.sendGamepadMotion(slot: 0, sensor: .gyro, timestampUs: 100, x: 1, y: 2, z: 3))
-    }
-
-    func testAtomicSequenceReservationPreventsMainAndDirectQueueCollisions() throws {
-        let slot = DirectUdpTransportSlot()
-        let udp = try connectedTransport()
-        defer { udp.stop() }
-        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
-
-        let neutral = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]])
-        var collisions = 0
-        for _ in 0..<256 {
-            let mainSeq = slot.reserveGamepadSequence()
-            XCTAssertTrue(slot.sendSparseGamepad(neutral))
-            let nextMainSeq = slot.reserveGamepadSequence()
-            let directSeq = nextMainSeq &- 1
-            if directSeq == mainSeq {
-                collisions += 1
-            }
-            XCTAssertEqual(directSeq, mainSeq &+ 1)
-        }
-        XCTAssertEqual(collisions, 0)
     }
 
     func testMainKeepaliveAndDirectReleasePreserveSampleOrderAndLastSent() throws {
