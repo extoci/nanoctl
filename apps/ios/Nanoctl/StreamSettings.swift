@@ -14,46 +14,29 @@ func streamFrameRateOptions(displayMaximum: Int) -> [Int] {
 }
 
 enum StreamPreset: String, CaseIterable {
-    case performance
-    case balanced
     case quality
+    case balanced
     case custom
 
     var label: String {
         switch self {
-        case .performance: return "Performance"
-        case .balanced: return "Balanced"
         case .quality: return "Quality"
+        case .balanced: return "Balanced · 60 fps"
         case .custom: return "Custom"
         }
     }
 
-    /// Nil means the host maximum. Performance buys fluidity first, balanced
-    /// saves bandwidth without dropping below 60fps, and quality removes both
-    /// viewer-imposed ceilings.
-    var caps: (maxFps: Int?, maxBitrateKbps: Int?)? {
-        switch self {
-        case .performance: return (nil, 20_000)
-        case .balanced: return (60, 10_000)
-        case .quality: return (nil, nil)
-        case .custom: return nil
-        }
+    var maxFps: Int? {
+        self == .balanced ? 60 : nil
     }
 
     static func infer(maxFps: Int?, maxBitrateKbps: Int?) -> StreamPreset {
-        for preset in [StreamPreset.performance, .balanced, .quality] {
-            if let caps = preset.caps,
-               caps.maxFps == maxFps,
-               caps.maxBitrateKbps == maxBitrateKbps {
-                return preset
-            }
-        }
-        return .custom
+        guard maxBitrateKbps == nil else { return .custom }
+        return allCases.first { $0 != .custom && $0.maxFps == maxFps } ?? .custom
     }
 
     static func selectablePresets(current: StreamPreset) -> [StreamPreset] {
-        let standard: [StreamPreset] = [.performance, .balanced, .quality]
-        return current == .custom ? standard + [.custom] : standard
+        allCases.filter { $0 != .custom || current == .custom }
     }
 }
 

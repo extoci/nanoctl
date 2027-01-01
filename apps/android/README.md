@@ -24,8 +24,8 @@ the computer again to reconnect.
   The panel lists each connected controller by player slot.
 - Picture, frame limit, bitrate and resolution apply live. Switching codec
   reconnects. The TV remembers your choices for each PC.
-- Quality leaves bitrate up to the host. Performance caps it at 20 Mbps.
-  Balanced caps it at 10 Mbps and 60 fps. The TV refresh rate still applies.
+- Quality matches the TV refresh rate. Balanced allows up to 60 fps. Both
+  use the host’s bitrate limit. Choose **Bitrate** to set a lower limit.
 - Display and audio output choices depend on the host. **Log everything**
   controls recording on a compatible PC. The recording stays on the PC.
 - Rumble appears when Android exposes a controller vibrator. DualSense

@@ -44,17 +44,16 @@ final class StreamSettingsTests: XCTestCase {
     }
 
     func testInfersOnlyExactPresetCaps() {
-        XCTAssertEqual(StreamPreset.infer(maxFps: nil, maxBitrateKbps: 20_000), .performance)
-        XCTAssertEqual(StreamPreset.infer(maxFps: 60, maxBitrateKbps: 10_000), .balanced)
+        XCTAssertEqual(StreamPreset.infer(maxFps: nil, maxBitrateKbps: 20_000), .custom)
+        XCTAssertEqual(StreamPreset.infer(maxFps: 60, maxBitrateKbps: 10_000), .custom)
         XCTAssertEqual(StreamPreset.infer(maxFps: nil, maxBitrateKbps: nil), .quality)
         XCTAssertEqual(StreamPreset.infer(maxFps: 30, maxBitrateKbps: nil), .custom)
-        XCTAssertEqual(StreamPreset.infer(maxFps: 60, maxBitrateKbps: nil), .custom)
+        XCTAssertEqual(StreamPreset.infer(maxFps: 60, maxBitrateKbps: nil), .balanced)
     }
 
     func testSelectablePresetsOmitsCustomUnlessActive() {
-        XCTAssertEqual(StreamPreset.selectablePresets(current: .performance), [.performance, .balanced, .quality])
-        XCTAssertEqual(StreamPreset.selectablePresets(current: .balanced), [.performance, .balanced, .quality])
-        XCTAssertEqual(StreamPreset.selectablePresets(current: .quality), [.performance, .balanced, .quality])
-        XCTAssertEqual(StreamPreset.selectablePresets(current: .custom), [.performance, .balanced, .quality, .custom])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .balanced), [.quality, .balanced])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .quality), [.quality, .balanced])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .custom), [.quality, .balanced, .custom])
     }
 }

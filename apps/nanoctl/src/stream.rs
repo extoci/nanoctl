@@ -141,11 +141,9 @@ pub struct Picture {
     pub unlimited: bool,
 }
 
-/// The phone app's presets.
-pub const PRESETS: [(&str, Option<u32>, Option<u32>); 3] = [
-    ("Quality", None, None),
-    ("Performance", None, Some(20_000)),
-    ("Balanced", Some(60), Some(10_000)),
+pub const PRESETS: [(&str, &str, Option<u32>); 2] = [
+    ("Quality", "Match display", None),
+    ("Balanced", "Up to 60 fps", Some(60)),
 ];
 
 /// Convert view points to even video dimensions. Ignore minimized windows.
@@ -181,12 +179,12 @@ impl Picture {
     }
 
     pub fn preset(&self) -> &'static str {
-        if self.full_resolution || self.resolution.is_some() {
+        if self.full_resolution || self.resolution.is_some() || self.kbps.is_some() {
             return "Custom";
         }
         PRESETS
             .iter()
-            .find(|(_, fps, kbps)| (*fps, *kbps) == (self.fps, self.kbps))
+            .find(|(_, _, fps)| *fps == self.fps)
             .map_or("Custom", |(name, ..)| name)
     }
 }

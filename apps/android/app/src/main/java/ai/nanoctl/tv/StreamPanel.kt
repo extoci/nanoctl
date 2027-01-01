@@ -141,24 +141,13 @@ class StreamPanel(context: Context, private val prefs: SharedPreferences,
             list.addView(ui.text("P${slot + 1}   ·   $model", 14, muted = true), ui.row(24))
         }
         item("Resume") { close() }
-        val selected = when {
-            prefs.getInt(key("height"), 0) != 0 -> null
-            picture.kbps == 10000 && prefs.getInt(key("fps"), 0) == 60 -> "10000"
-            prefs.getInt(key("fps"), 0) != 0 -> null
-            picture.kbps == 20000 -> "20000"
-            picture.kbps == null -> "0"
-            else -> null
+        val presets = mapOf("0" to "Quality", "60" to "Balanced · 60 fps")
+        val selected = prefs.getInt(key("fps"), 0).toString().takeIf {
+            prefs.getInt(key("height"), 0) == 0 && picture.kbps == null && it in presets
         }
-        val preset = when (selected) {
-            "10000" -> "Balanced"
-            "20000" -> "Performance"
-            "0" -> "Quality"
-            else -> "Custom"
-        }
-        item("Picture", preset) {
-            choices("Picture", mapOf("0" to "Quality", "20000" to "Performance · 20 Mbps",
-                "10000" to "Balanced · 60 fps, 10 Mbps"), selected) {
-                prefs.edit().putInt(key("kbps"), it.toInt()).putInt(key("fps"), if (it == "10000") 60 else 0)
+        item("Picture", selected?.let { presets[it] } ?: "Custom") {
+            choices("Picture", presets, selected) {
+                prefs.edit().remove(key("kbps")).putInt(key("fps"), it.toInt())
                     .remove(key("height")).apply()
                 session.quality(picture)
             }
