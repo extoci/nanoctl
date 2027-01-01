@@ -861,7 +861,9 @@ async fn debug_report(
             let node = state.node.read().await.clone();
             (
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                crate::diagnostics::viewer_report(&state.config, node).await,
+                crate::privacy::Scrubber::for_tailnet(&*state.tailnet)
+                    .await
+                    .text(&crate::diagnostics::viewer_report(&state.config, node).await),
             )
                 .into_response()
         }

@@ -529,8 +529,16 @@ impl tracing::field::Visit for TracingVisitor {
         if field.name() == "message" {
             self.message = rendered;
         } else {
-            self.fields
-                .insert(field.name().to_owned(), serde_json::Value::String(rendered));
+            // Many numbers arrive as text. Keep them as numbers, so a reader can compare them.
+            let value = rendered
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map_or_else(
+                    || serde_json::Value::String(rendered),
+                    serde_json::Value::Number,
+                );
+            self.fields.insert(field.name().to_owned(), value);
         }
     }
 
@@ -543,6 +551,11 @@ impl tracing::field::Visit for TracingVisitor {
                 serde_json::Value::String(value.to_owned()),
             );
         }
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.fields
+            .insert(field.name().to_owned(), serde_json::json!(value));
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {

@@ -220,6 +220,7 @@ mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
+mod privacy;
 mod recording;
 #[cfg(all(windows, feature = "media"))]
 mod remote_cursor;

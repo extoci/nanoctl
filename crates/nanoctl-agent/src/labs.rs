@@ -1,4 +1,6 @@
 //! Host-only Elements. Read the applied selection once, before the agent starts.
+//!
+//! Adding one? Follow "Add an Element" in docs/OPERATIONS.md. It includes what to log.
 use std::{
     collections::BTreeSet,
     fs,

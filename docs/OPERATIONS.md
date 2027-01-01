@@ -383,7 +383,21 @@ Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable
 ID and a short title. Describe the change and its tradeoff. List conflicting
 IDs on both Elements. Check `crate::labs::active().contains(ID)` during setup
 and select the implementation there. Keep Labs checks out of the hot path.
-The agent includes applied IDs in diagnostics and flight recorder headers.
+The agent includes applied IDs in diagnostics, recording headers and `dump.summary`.
+
+Every Lab ships with a way to see whether it worked, because its first real test is a recording
+with **Log everything**:
+
+- Log decisions with `tracing::debug!` and named fields, like `gap_us = 4200`. While recording, every
+  `nanoctl` log line from debug level up becomes a `log.*` event. There is nothing to register.
+- Add running totals to the one-second samples. See [Basic session history](#basic-session-history).
+- For one event per frame, call `flight_recorder::record_json` on the host or `recorder::note` in the
+  app. Both do nothing unless a recording runs, and neither waits for the disk.
+- Add a short section above that says what to record and which numbers should change.
+- Never log what people type, copy, see or hear. Names, addresses and logins are fine in a log line:
+  `privacy.rs` replaces them when a report or recording is handed over.
+
+Before you ask for a test, record once and check that your events are in the file.
 
 ## Debugging
 
@@ -401,8 +415,8 @@ diagnostics when connected with control permission.
 
 Use **Copy debug report** during a session. The desktop app and iOS include
 their own recent samples and request the host report. If the host is unreachable,
-you still get the local side. Reports can include names, IPs, logins and paths.
-Share them privately. The host writes the final window to its existing rotating
+you still get the local side. Device names, addresses and logins are replaced, as in
+[recordings](#record-everything). The host writes the final window to its existing rotating
 diagnostic log at disconnect so a later `nanoctl debug` can see it.
 
 Look for `host.video` and `viewer.video` rows. Each endpoint keeps 60 samples
@@ -467,8 +481,10 @@ only) and `viewer_cpu_percent` is the app that
 watches. The summary has the averages. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
 newest five are kept.
 
-The file has no pixels, audio, typed text, clipboard contents or credentials. It
-does have device names, IP addresses and logins, so do not post it publicly.
+The file has no pixels, audio, typed text, clipboard contents or credentials. Names of devices and
+people, addresses and logins are replaced by words like `this-host`, `device-2` or `public-ip-3`. The
+same one always gets the same word within a file. nanoctl knows the names in your tailnet, so a name
+that only appears inside another program's error message can remain.
 
 `input.gamepad_sent` on the viewer and `input.event` on the host share `gamepad_seq`, the number
 of a controller report. It repeats after 256 reports. Together they show how long input took to

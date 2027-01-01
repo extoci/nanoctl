@@ -760,8 +760,7 @@ impl Viewer {
 
     fn ours(&self) -> String {
         recorder::report(&format!(
-            "Computer: {} ({})\nStream: {}\nSettings: {:?}",
-            self.target.name,
+            "Connected to: {}\nStream: {}\nSettings: {:?}",
             self.target.os,
             self.stats.as_deref().unwrap_or("no numbers yet"),
             self.choices,

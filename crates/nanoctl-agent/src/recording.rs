@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::privacy::Scrubber;
 use crate::{config::AgentConfig, log_file, tailnet::Tailnet};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -391,7 +392,8 @@ async fn finish(paths: &Paths, config: &AgentConfig, tailnet: &Arc<dyn Tailnet>,
     }
     let node = tailnet.status().await.unwrap_or_default();
     let report = crate::diagnostics::viewer_report(config, node).await;
-    let result = dump(paths, id, ended_ms, report).await;
+    let scrubber = Scrubber::for_tailnet(&**tailnet).await;
+    let result = dump(paths, id, ended_ms, report, scrubber).await;
     let answer = match &result {
         Ok(path) => {
             tracing::info!(target: "nanoctl::status", path = %path.display(), "Recording saved");
@@ -410,12 +412,18 @@ async fn finish(paths: &Paths, config: &AgentConfig, tailnet: &Arc<dyn Tailnet>,
     }
 }
 
-async fn dump(paths: &Paths, id: RecordingId, ended_ms: u64, report: String) -> Result<PathBuf> {
+async fn dump(
+    paths: &Paths,
+    id: RecordingId,
+    ended_ms: u64,
+    report: String,
+    scrubber: Scrubber,
+) -> Result<PathBuf> {
     let host = crate::flight_recorder::files();
     let phone = paths.phone_log(id);
     let output = paths.dump(id);
     tokio::task::spawn_blocking(move || {
-        write_dump(&output, id, ended_ms, &host, &phone, &report).map(|()| output)
+        write_dump(&output, id, ended_ms, &host, &phone, &report, scrubber).map(|()| output)
     })
     .await?
 }
@@ -560,7 +568,9 @@ impl Switch {
                 crate::diagnostics::REPORT_LOG_LINES,
             )
             .await;
-            let path = dump(&self.paths, self.id, ended_ms, report).await?;
+            let tailnet = crate::tailnet::real(&config.tailnet);
+            let scrubber = Scrubber::for_tailnet(&*tailnet).await;
+            let path = dump(&self.paths, self.id, ended_ms, report, scrubber).await?;
             self.paths.clean(self.id);
             path
         };
@@ -568,7 +578,6 @@ impl Switch {
             "\nRecording saved. Give this file to your coding agent:\n{}",
             path.display()
         );
-        println!("It contains device names, IP addresses and logins. Do not post it publicly.");
         Ok(())
     }
 
@@ -798,6 +807,14 @@ struct Line {
     value: Value,
 }
 
+impl Line {
+    fn scrub(&mut self, scrubber: &mut Scrubber) {
+        if scrubber.event(&mut self.value) {
+            self.text = self.value.to_string();
+        }
+    }
+}
+
 impl Iterator for Lines<'_> {
     type Item = Line;
 
@@ -853,6 +870,7 @@ fn write_dump(
     host_files: &[PathBuf],
     phone_file: &Path,
     report: &str,
+    mut scrubber: Scrubber,
 ) -> Result<()> {
     let phone_files = [phone_file.to_path_buf()];
     let mut host = Lines::new(host_files, id..=ended_ms, false).peekable();
@@ -871,11 +889,13 @@ fn write_dump(
                 (None, None) => break,
             };
             if host_first {
-                let line = host.next().unwrap();
+                let mut line = host.next().unwrap();
+                line.scrub(&mut scrubber);
                 summary.host(line.host_ms, &line.value);
                 write_with_time(&mut writer, line.host_ms, &line.text)?;
             } else {
-                let line = phone.next().unwrap();
+                let mut line = phone.next().unwrap();
+                line.scrub(&mut scrubber);
                 if line.value["event"] == "viewer.recording_end" {
                     summary.viewer.receipt(&line.value);
                     continue;
@@ -894,13 +914,13 @@ fn write_dump(
             "event": "dump.header", "read_me": README, "version": env!("CARGO_PKG_VERSION"),
             "started_ms": id, "ended_ms": ended_ms, "has_phone_events": summary.phone_events > 0,
             "has_viewer_events": summary.phone_events > 0, "schema_version": 2,
-            "privacy": "Private: may contain names, addresses, logins and file paths.",
+            "privacy": "Device names, addresses and logins are replaced. One replacement always means the same one.",
         }))?;
         header(summary.summary(ended_ms))?;
         for second in summary.seconds() {
             header(second)?;
         }
-        header(json!({"event": "dump.report", "markdown": report}))?;
+        header(json!({"event": "dump.report", "markdown": scrubber.text(report)}))?;
         writer.flush()?;
         writer.get_mut().finish()?;
         drop(writer);
@@ -1000,6 +1020,7 @@ struct Summary {
     phone_events: u64,
     host_sample: Value,
     viewer_sample: Value,
+    labs: Value,
 }
 
 impl Summary {
@@ -1019,6 +1040,7 @@ impl Summary {
             phone_events: 0,
             host_sample: Value::Null,
             viewer_sample: Value::Null,
+            labs: Value::Null,
         }
     }
 
@@ -1051,6 +1073,7 @@ impl Summary {
         self.host_events += 1;
         self.count("host", value);
         match value["event"].as_str().unwrap_or_default() {
+            "flight.header" => self.labs = value["build"]["labs"].clone(),
             "video.frame" => {
                 self.sample("host_capture_wait_us", &value["capture_wait_us"]);
                 self.sample("host_frame_queue_us", &value["queue_us"]);
@@ -1180,6 +1203,7 @@ impl Summary {
         };
         json!({
             "event": "dump.summary",
+            "labs": self.labs,
             "average_cpu_percent": {
                 "host": average(|s| s.host_cpu_percent),
                 "host_computer": average(|s| s.computer_cpu_percent),
@@ -1284,6 +1308,7 @@ mod tests {
             &[host_file],
             &paths.phone_log(id),
             "# report",
+            Scrubber::default(),
         )
         .unwrap();
         let lines: Vec<Value> = log_file::read_to_string(&output)

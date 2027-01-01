@@ -261,7 +261,8 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
     let doctor = crate::platform::doctor(config).await;
     let mut report = format_report(config, config_path, lines, doctor).await;
     let _ = writeln!(report, "\n## Tailscale path\n");
-    match crate::tailnet::real(&config.tailnet).paths().await {
+    let tailnet = crate::tailnet::real(&config.tailnet);
+    match tailnet.paths().await {
         Ok(paths) if paths.is_empty() => {
             let _ = writeln!(report, "No active devices.");
         }
@@ -274,7 +275,9 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
             let _ = writeln!(report, "Unknown: {error:#}");
         }
     }
-    report
+    crate::privacy::Scrubber::for_tailnet(&*tailnet)
+        .await
+        .text(&report)
 }
 
 pub async fn viewer_report(config: &AgentConfig, node: crate::tailnet::Node) -> String {
@@ -292,7 +295,7 @@ async fn format_report(
     let _ = writeln!(out, "# nanoctl debug report\n");
     let _ = writeln!(
         out,
-        "Generated {}. Contains tailnet names, IPs and logins; review before sharing publicly.\n",
+        "Generated {}. Device names, addresses and logins are replaced.\n",
         now()
     );
     let _ = writeln!(out, "## Host\n");
