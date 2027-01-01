@@ -116,11 +116,35 @@ max_width = 1920
   Assert ((Get-Content -LiteralPath (Join-Path $oldRoot "update.json") -Raw) -match '"done"') "installer reports that it is done"
   Remove-Item Env:NANOCTL_UPDATE
 
+  Write-Host "== Sign-in screen Lab"
+  function Get-SignInAgent {
+    Get-CimInstance Win32_Process -Filter "Name = 'nanoctl.exe'" | Where-Object { $_.CommandLine -match "sign-in-agent" }
+  }
+  Assert ((Invoke-Nanoctl $newExe @("labs", "enable", "sign-in-screen")) -eq 0) "Lab is chosen"
+  Assert ((Invoke-Nanoctl $newExe @("labs", "apply")) -eq 0) "Lab is applied"
+  for ($attempt = 0; $attempt -lt 150 -and (Get-Service nanoctl-sign-in -ErrorAction SilentlyContinue).Status -ne "Running"; $attempt++) { Start-Sleep -Milliseconds 200 }
+  $service = Get-CimInstance Win32_Service -Filter "Name = 'nanoctl-sign-in'"
+  Assert ($service.State -eq "Running" -and $service.StartMode -eq "Auto" -and $service.StartName -eq "LocalSystem") "service runs as the system and starts with Windows"
+  Start-Sleep -Seconds 2
+  Assert (-not (Get-SignInAgent)) "nothing extra runs while somebody is signed in"
+  # Leaves the user signed in, but puts the sign-in screen on the computer's own display.
+  & "$env:SystemRoot\System32\tsdiscon.exe" | Out-Host
+  for ($attempt = 0; $attempt -lt 150 -and -not (Get-SignInAgent); $attempt++) { Start-Sleep -Milliseconds 200 }
+  $agent = Get-SignInAgent
+  Assert ($agent) "agent starts at the sign-in screen"
+  Assert ((Invoke-CimMethod -InputObject $agent -MethodName GetOwnerSid).Sid -eq "S-1-5-18") "it runs as the system"
+  Start-Sleep -Seconds 5
+  Assert ((Get-SignInAgent).ProcessId -eq $agent.ProcessId) "it keeps running"
+  Assert ((Invoke-Nanoctl $new @("install", "--yes")) -eq 0) "an update works meanwhile"
+  for ($attempt = 0; $attempt -lt 150 -and -not (Get-SignInAgent); $attempt++) { Start-Sleep -Milliseconds 200 }
+  Assert (Get-SignInAgent) "agent is back at the sign-in screen after the update"
+
   Write-Host "== Uninstall"
   Assert ((Invoke-Nanoctl $newExe @("uninstall", "--yes")) -eq 0) "uninstalled"
   for ($attempt = 0; $attempt -lt 100 -and (Test-Path -LiteralPath $newRoot); $attempt++) { Start-Sleep -Milliseconds 200 }
   Assert (-not (Test-Path -LiteralPath $newRoot)) "Program Files folder is gone"
   Assert (-not (Get-ScheduledTask -TaskName "nanoctl Agent" -ErrorAction SilentlyContinue)) "task is gone"
+  Assert (-not (Get-Service nanoctl-sign-in -ErrorAction SilentlyContinue)) "sign-in service is gone"
   Assert ((Get-UserPath) -notcontains $newRoot) "PATH entry is gone"
   Assert (-not (Test-Path "HKLM:\$entry")) "Installed Apps entry is gone"
   Assert (Test-Path -LiteralPath $config) "settings are kept"

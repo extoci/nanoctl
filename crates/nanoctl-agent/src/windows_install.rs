@@ -1299,6 +1299,10 @@ $xml = Export-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\'
     }
 
     async fn stop_managed_agents(paths: &[PathBuf]) -> Result<()> {
+        #[cfg(feature = "media")]
+        if let Err(error) = crate::sign_in::pause() {
+            tracing::warn!("the sign-in service did not stop: {error:#}");
+        }
         if let Err(error) = crate::service_control::request_stop().await {
             tracing::warn!(%error, "graceful service stop failed; falling back to task/process stop");
         }
@@ -2052,6 +2056,10 @@ Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -Xml $xml -Force
             data_root.join("nanoctl.exe"),
         ])
         .await?;
+        #[cfg(feature = "media")]
+        if let Err(error) = crate::sign_in::remove() {
+            eprintln!("Warning: the sign-in service is still there: {error:#}");
+        }
         remove_shortcut();
         unregister_agent_task()?;
 
