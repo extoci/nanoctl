@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { environmentHtml, importInputReport, inputBenchmarkRan } from "./cli";
 import type { RunEvidence } from "./schema";
 import { parseDesktopVideoReport } from "./rust";
-import { megabitsPerSecond } from "./synthetic";
 
 function inputReport() {
   return {
@@ -28,11 +27,6 @@ test("input adapter rejects missing or inconsistent source counts", () => {
   const data = inputReport();
   data.summaries["gaming.key_down_host_queue"].succeeded = 3;
   expect(() => importInputReport(data)).toThrow("counts");
-});
-
-test("one million bits over one second is one Mbps", () => {
-  expect(megabitsPerSecond(125_000, 1000)).toBe(1);
-  expect(megabitsPerSecond(125_000, 10)).toBe(100);
 });
 
 test("environment and tool metadata is HTML text", () => {

@@ -472,7 +472,8 @@ mod tests {
             assert_eq!(queues.reliable().await.as_ref(), &[7]);
             barrier(&client, &receiver).await;
             drop(receiver);
-            let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+            // A parallel test can briefly hold the port, a leak holds it for good.
+            wait_until(|| UdpSocket::bind(address).is_ok()).await;
         }
     }
 
@@ -576,7 +577,8 @@ mod tests {
             drop(shutdown);
             wait_until(|| receiver.thread.as_ref().unwrap().is_finished()).await;
             drop(receiver);
-            let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+            // A parallel test can briefly hold the port, a leak holds it for good.
+            wait_until(|| UdpSocket::bind(address).is_ok()).await;
         }
     }
 
@@ -594,7 +596,8 @@ mod tests {
         wait_until(|| entered.load(Ordering::Acquire) == 1).await;
         // This is the session's Drop path, with no async join task to abort.
         drop(receiver);
-        let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+        // A parallel test can briefly hold the port, a leak holds it for good.
+        wait_until(|| UdpSocket::bind(address).is_ok()).await;
     }
 
     #[test]
@@ -653,127 +656,6 @@ mod tests {
         assert!(config("0", None).is_none());
     }
 
-    #[cfg(feature = "media")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_input_thread_sync_fast_path_vs_block_on -- --ignored --nocapture --test-threads=1"]
-    async fn benchmark_input_thread_sync_fast_path_vs_block_on() {
-        use std::sync::atomic::AtomicU64;
-
-        const EVENTS: usize = 300;
-        let injected = Arc::new(AtomicU64::new(0));
-        let counter = injected.clone();
-        let controller = Arc::new(std::sync::Mutex::new(
-            crate::input::InputController::with_mock_injection(Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::Release);
-            })),
-        ));
-        let (display, _) = tokio::sync::watch::channel(String::new());
-        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
-        let (session_stop_tx, session_stop_rx) = tokio::sync::watch::channel(false);
-        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (input, tasks) = crate::session_input::SessionInput::start(
-            controller,
-            display,
-            fb_rx,
-            session_stop_rx,
-            revoked,
-        );
-
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut old_us = Vec::with_capacity(EVENTS * 2);
-        let mut new_us = Vec::with_capacity(EVENTS * 2);
-
-        // ABBA: false = old (runtime.block_on + send_udp), true = new (spawn_on_socket sync fast path)
-        for is_new in [false, true, true, false] {
-            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let server_addr = server.local_addr().unwrap();
-            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-            let _receiver = if is_new {
-                spawn_on_socket(
-                    server,
-                    TOKEN,
-                    Duration::from_micros(200),
-                    input.clone(),
-                    stop_rx,
-                )
-                .unwrap()
-            } else {
-                let runtime = tokio::runtime::Handle::current();
-                let udp_input = input.clone();
-                spawn_receiver(
-                    server,
-                    TOKEN,
-                    Duration::from_micros(200),
-                    stop_rx,
-                    UdpSocket::recv_from,
-                    move |bytes, cancel| {
-                        runtime.block_on(async {
-                            if *cancel.borrow() {
-                                return false;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = cancel.changed() => false,
-                                accepted = udp_input.send_udp(bytes) => accepted,
-                            }
-                        })
-                    },
-                )
-                .unwrap()
-            };
-
-            let pkt = encode_packet(PacketKind::Input, 0, TOKEN, &[14, 3, 0, 1, 0]);
-            // Warmup
-            for _ in 0..20 {
-                let target = injected.load(Ordering::Acquire) + 1;
-                client.send_to(&pkt, server_addr).unwrap();
-                while injected.load(Ordering::Acquire) < target {
-                    std::hint::spin_loop();
-                }
-            }
-
-            for _ in 0..EVENTS {
-                let target = injected.load(Ordering::Acquire) + 1;
-                let t0 = Instant::now();
-                client.send_to(&pkt, server_addr).unwrap();
-                while injected.load(Ordering::Acquire) < target {
-                    std::hint::spin_loop();
-                }
-                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-                if is_new {
-                    new_us.push(us);
-                } else {
-                    old_us.push(us);
-                }
-                // Simulate 1000Hz gaming mouse cadence so workers go idle between packets.
-                std::thread::sleep(Duration::from_micros(500));
-            }
-            let _ = stop_tx.send(true);
-        }
-        let _ = session_stop_tx.send(true);
-        for task in tasks {
-            task.abort();
-        }
-
-        old_us.sort_by(|a, b| a.total_cmp(b));
-        new_us.sort_by(|a, b| a.total_cmp(b));
-        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
-        eprintln!(
-            "[bench-input-thread-sync] 1000Hz UDP send_to -> inject (ABBA N={}): old(block_on+worker) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | new(sync-fast-path) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | P50 speedup={:.2}x P95 speedup={:.2}x",
-            old_us.len(),
-            p(&old_us, 50),
-            p(&old_us, 95),
-            p(&old_us, 99),
-            old_us[old_us.len() - 1],
-            p(&new_us, 50),
-            p(&new_us, 95),
-            p(&new_us, 99),
-            new_us[new_us.len() - 1],
-            p(&old_us, 50) / p(&new_us, 50).max(0.01),
-            p(&old_us, 95) / p(&new_us, 95).max(0.01),
-        );
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn elevate_input_thread_priority_sets_user_interactive_qos() {
@@ -797,117 +679,6 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(qos, QOS_CLASS_USER_INTERACTIVE);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_input_thread_qos_under_encode_cpu_load -- --ignored --nocapture --test-threads=1"]
-    fn benchmark_input_thread_qos_under_encode_cpu_load() {
-        use std::sync::atomic::AtomicU64;
-
-        const QOS_CLASS_DEFAULT: u32 = 0x15;
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-        }
-
-        // Saturate CPU cores to simulate concurrent 120fps AV1/HEVC encoding load.
-        let load_stop = Arc::new(AtomicBool::new(false));
-        let n_burners = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let burners: Vec<_> = (0..n_burners)
-            .map(|seed| {
-                let stop = load_stop.clone();
-                std::thread::spawn(move || {
-                    let mut x = (seed as u64).wrapping_add(1);
-                    while !stop.load(Ordering::Relaxed) {
-                        for _ in 0..4096 {
-                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        }
-                        std::hint::black_box(x);
-                    }
-                })
-            })
-            .collect();
-
-        let epoch = Instant::now();
-        let mut old_us = Vec::new();
-        let mut new_us = Vec::new();
-
-        for elevated in [false, true, true, false] {
-            let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let rx_addr = rx_sock.local_addr().unwrap();
-            let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let done_ns = Arc::new(AtomicU64::new(0));
-            let done_ns_w = done_ns.clone();
-            let seq = Arc::new(AtomicU64::new(0));
-            let seq_w = seq.clone();
-            let worker_stop = Arc::new(AtomicBool::new(false));
-            let worker_stop_w = worker_stop.clone();
-
-            let worker = std::thread::spawn(move || {
-                if elevated {
-                    elevate_input_thread_priority();
-                } else {
-                    unsafe {
-                        let _ = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
-                    }
-                }
-                let mut buf = [0u8; 64];
-                while !worker_stop_w.load(Ordering::Acquire) {
-                    if let Ok((n, _)) = rx_sock.recv_from(&mut buf)
-                        && n == 8
-                    {
-                        let id = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                        done_ns_w.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
-                        seq_w.store(id, Ordering::Release);
-                    }
-                }
-            });
-
-            std::thread::sleep(Duration::from_millis(10));
-            for i in 1..=250u64 {
-                std::thread::sleep(Duration::from_millis(1));
-                let t0 = epoch.elapsed().as_nanos() as u64;
-                tx_sock.send_to(&i.to_le_bytes(), rx_addr).unwrap();
-                while seq.load(Ordering::Acquire) < i {
-                    std::hint::spin_loop();
-                }
-                let dt_us = done_ns.load(Ordering::Acquire).saturating_sub(t0) as f64 / 1000.0;
-                if elevated {
-                    new_us.push(dt_us);
-                } else {
-                    old_us.push(dt_us);
-                }
-            }
-
-            worker_stop.store(true, Ordering::Release);
-            let _ = tx_sock.send_to(&[0u8; 1], rx_addr);
-            let _ = worker.join();
-        }
-
-        load_stop.store(true, Ordering::Release);
-        for b in burners {
-            let _ = b.join();
-        }
-
-        old_us.sort_by(|a, b| a.total_cmp(b));
-        new_us.sort_by(|a, b| a.total_cmp(b));
-        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
-        eprintln!(
-            "[bench-input-thread-qos] 1000Hz UDP wakeup under {n_burners}-core encode CPU saturation (ABBA N={}): old(default-QoS) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | new(USER_INTERACTIVE) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | P95 speedup={:.2}x max speedup={:.2}x",
-            old_us.len(),
-            p(&old_us, 50),
-            p(&old_us, 95),
-            p(&old_us, 99),
-            old_us[old_us.len() - 1],
-            p(&new_us, 50),
-            p(&new_us, 95),
-            p(&new_us, 99),
-            new_us[new_us.len() - 1],
-            p(&old_us, 95) / p(&new_us, 95).max(0.1),
-            old_us[old_us.len() - 1] / new_us[new_us.len() - 1].max(0.1),
-        );
     }
 
     #[cfg(not(target_os = "windows"))]

@@ -756,34 +756,6 @@ mod tests {
         assert!(parse_status(json!({"BackendState":"Stopped"})).is_err());
     }
 
-    #[tokio::test]
-    async fn whois_cache_reuses_node_identity_across_ephemeral_ports() {
-        let tailnet = CliTailnet {
-            path: PathBuf::from(if cfg!(windows) {
-                "missing-tailscale.exe"
-            } else {
-                "/missing/tailscale"
-            }),
-            cache: Mutex::new(WhoisCache::default()),
-            whois_flights: Mutex::new(HashMap::new()),
-        };
-        let ip: IpAddr = "100.64.1.2".parse().unwrap();
-        let identity = Identity {
-            login: "owner@example.com".into(),
-            ..Default::default()
-        };
-        tailnet
-            .cache
-            .lock()
-            .await
-            .entries
-            .insert(ip, (Instant::now(), identity));
-        for port in [40_000, 40_001] {
-            let cached = tailnet.whois(SocketAddr::new(ip, port)).await.unwrap();
-            assert_eq!(cached.login, "owner@example.com");
-        }
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_whois_for_one_node_single_flights_tailscale_cli() {

@@ -441,20 +441,6 @@ mod tests {
         assert!(rewrite(Codec::Av1, bytes).is_none());
     }
 
-    /// Rewrite a real file for another parser to read: `IN=a.h265 OUT=b.h265`.
-    #[test]
-    #[ignore]
-    fn rewrite_a_file() {
-        let input = std::env::var("IN").unwrap();
-        let codec = if input.ends_with("265") {
-            Codec::Hevc
-        } else {
-            Codec::H264
-        };
-        let new = rewrite(codec, &std::fs::read(&input).unwrap()).expect("nothing to change");
-        std::fs::write(std::env::var("OUT").unwrap(), new).unwrap();
-    }
-
     #[test]
     fn nonsense_is_left_alone() {
         for codec in [Codec::H264, Codec::Hevc] {

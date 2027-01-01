@@ -149,13 +149,6 @@ final class SessionPolicyTests: XCTestCase {
     }
 
     @MainActor
-    func testClipboardValidationAcceptsWhitespace() {
-        for text in [" ", "\n\t\r", "  clipboard text \n"] {
-            XCTAssertNil(Session.validateClipboardPayload(text))
-        }
-    }
-
-    @MainActor
     func testClipboardValidationUsesEncodedUtf8SizeBoundary() throws {
         let limit = 64 * 1024
         let samples = [

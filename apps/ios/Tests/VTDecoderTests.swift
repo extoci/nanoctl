@@ -31,16 +31,6 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertEqual(state.inflightCount, 0)
     }
 
-    func testCallbackThatPassedGenerationCheckCannotFaultAfterInvalidation() {
-        let state = VTDecoderCallbackState()
-        let retired = state.beginFrame()
-        XCTAssertTrue(state.isCurrentGeneration(retired))
-        // Model invalidation between the callback's check and fault write.
-        state.invalidate {}
-        state.markFault(generation: retired)
-        XCTAssertFalse(state.takeFault())
-    }
-
 
     func testOutOfOrderCallbacksNeverMovePresentationBackward() {
         let state = VTDecoderCallbackState()

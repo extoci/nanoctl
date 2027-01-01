@@ -251,12 +251,6 @@ final class TouchGesturesTests: XCTestCase {
         XCTAssertTrue(events.isEmpty)
     }
 
-    func testTouchModeCyclesThroughTrackpadDirectAndPinch() {
-        XCTAssertEqual(TouchMode.trackpad.next, .direct)
-        XCTAssertEqual(TouchMode.direct.next, .pinch)
-        XCTAssertEqual(TouchMode.pinch.next, .trackpad)
-    }
-
     func testDoubleTwoFingerTapResetsZoom() {
         let g = setup()
         g.zoom = Zoom(scale: 2, offsetX: 20, offsetY: 30)

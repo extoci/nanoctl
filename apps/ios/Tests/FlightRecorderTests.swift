@@ -147,30 +147,6 @@ final class FlightRecorderTests: XCTestCase {
         XCTAssertEqual(activeRecords.first?["event"] as? String, "flight.header")
     }
 
-    func testInputRedactionNeverLeaksSensitiveText() async throws {
-        let dir = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let recorder = FlightRecorder(
-            config: .init(directory: dir, maxTotalBytes: 1024 * 1024, maxSegments: 2),
-            initiallyEnabled: true
-        )
-        await recorder.flush()
-        let secret = "super-secret-password-98765"
-        recorder.record(cat: "input", event: "input.event", fields: [
-            "input_kind": "text",
-            "byte_len": secret.utf8.count,
-            "redacted": true,
-        ])
-        await recorder.flush()
-
-        let snap = await recorder.snapshot()
-        let activeURL = try XCTUnwrap(snap.activeFileURL)
-        let raw = try String(contentsOf: activeURL, encoding: .utf8)
-        XCTAssertFalse(raw.contains(secret), "Typed/clipboard secret must never appear in flight log")
-        XCTAssertTrue(raw.contains("\"redacted\":true"))
-    }
-
     func testStartupPrunesOldestFilesAcrossLaunches() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

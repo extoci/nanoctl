@@ -610,20 +610,6 @@ mod tests {
     use super::CGRect;
 
     #[test]
-    #[ignore = "opt-in ScreenCaptureKit lookup latency measurement"]
-    fn benchmark_shareable_content_lookup() {
-        for index in 0..4 {
-            let started = std::time::Instant::now();
-            let result = super::find_display_once(objc2_core_graphics::CGMainDisplayID());
-            println!(
-                "shareable-content lookup index={index} ms={:.3} ok={}",
-                started.elapsed().as_secs_f64() * 1000.0,
-                result.is_ok()
-            );
-        }
-    }
-
-    #[test]
     fn capture_queue_depth_accepts_only_documented_range() {
         for depth in 3..=8 {
             assert_eq!(

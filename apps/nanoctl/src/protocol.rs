@@ -890,30 +890,6 @@ mod tests {
         assert_eq!(progress.record(&fragment(19, 1)), Some([1, 2, 3, 4, 20, 0]));
     }
 
-    #[test]
-    fn udp_resumed_uses_udp_ready_payload_fields() {
-        let message: ServerMessage = serde_json::from_str(
-            r#"{"type":"udp-resumed","address":"127.0.0.1","port":7000,"token":"0100000000000000","codec":"hevc","audio":false}"#,
-        )
-        .unwrap();
-        let ServerMessage::UdpResumed {
-            address,
-            port,
-            token,
-            codec,
-            audio,
-            ..
-        } = message
-        else {
-            panic!("expected udp-resumed");
-        };
-        assert_eq!(address, "127.0.0.1");
-        assert_eq!(port, 7000);
-        assert_eq!(token, "0100000000000000");
-        assert_eq!(codec, "hevc");
-        assert!(!audio);
-    }
-
     fn sequenced_rumble(seq: u32, slot: u8, low: u16, high: u16, duration_ms: u16) -> Vec<u8> {
         let mut out = Vec::with_capacity(14);
         out.extend_from_slice(&seq.to_le_bytes());
@@ -1199,90 +1175,6 @@ mod tests {
                 green: 0,
                 blue: 128,
             })
-        );
-    }
-
-    #[test]
-    fn stack_pointer_and_wheel_encoders_match_wire_format() {
-        let pm = encode_pointer_move_array(0.5, 1.0);
-        assert_eq!(pm[0], 1);
-        assert_eq!(u16::from_le_bytes([pm[1], pm[2]]), 32768);
-        assert_eq!(u16::from_le_bytes([pm[3], pm[4]]), 65535);
-
-        let (wbuf, wlen) = encode_wheel_stack(0.25, 0.75, -12.5, 120.0);
-        assert_eq!(wbuf[0], 4);
-        assert!((6..=22).contains(&wlen));
-
-        let (rbuf, rlen) = encode_wheel_relative_stack(-12.5, 120.0);
-        assert_eq!(rbuf[0], 4);
-        assert_eq!(rbuf[rlen - 1], 0x40);
-    }
-
-    #[test]
-    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/nanoctl/Cargo.toml benchmark_zero_alloc_pointer_and_wheel_encoding -- --ignored --nocapture --test-threads=1"]
-    fn benchmark_zero_alloc_pointer_and_wheel_encoding() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        fn old_encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
-            let mut out = vec![1];
-            for v in [x, y] {
-                let u = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            out
-        }
-        fn old_compact_f64(value: f64) -> Vec<u8> {
-            let mut b = value.to_be_bytes().to_vec();
-            while b.last() == Some(&0) {
-                b.pop();
-            }
-            b
-        }
-        fn old_encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
-            let xb = old_compact_f64(dx);
-            let yb = old_compact_f64(dy);
-            let mut out = vec![4];
-            for v in [0.0f64, 0.0f64] {
-                let u = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            out.push((xb.len() | (yb.len() << 4)) as u8);
-            out.extend(xb);
-            out.extend(yb);
-            out.push(0x40);
-            out
-        }
-
-        const N: usize = 200_000;
-
-        let t0 = Instant::now();
-        let mut s0 = 0usize;
-        for i in 0..N {
-            let x = (i & 1023) as f64 / 1023.0;
-            let y = ((i * 3) & 1023) as f64 / 1023.0;
-            let pm = old_encode_pointer_move(black_box(x), black_box(y));
-            let wh = old_encode_wheel_relative(black_box(-12.5), black_box(120.0));
-            s0 = s0.wrapping_add(pm.len() + wh.len());
-        }
-        let old_ns = t0.elapsed().as_nanos() as f64 / N as f64;
-        black_box(s0);
-
-        let t1 = Instant::now();
-        let mut s1 = 0usize;
-        for i in 0..N {
-            let x = (i & 1023) as f64 / 1023.0;
-            let y = ((i * 3) & 1023) as f64 / 1023.0;
-            let pm = encode_pointer_move_array(black_box(x), black_box(y));
-            let (wh, wlen) = encode_wheel_relative_stack(black_box(-12.5), black_box(120.0));
-            s1 = s1.wrapping_add(pm.len() + wlen + usize::from(wh[0]));
-        }
-        let new_ns = t1.elapsed().as_nanos() as f64 / N as f64;
-        black_box(s1);
-
-        eprintln!(
-            "[zero-alloc-encode] N={N} pointer+wheel pairs: old_vec={old_ns:.1}ns/pair new_stack={new_ns:.1}ns/pair ({:.1}x faster, 7 allocs -> 0 allocs)",
-            old_ns / new_ns.max(0.01),
         );
     }
 

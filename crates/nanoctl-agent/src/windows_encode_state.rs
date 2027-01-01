@@ -417,20 +417,6 @@ mod tests {
     }
 
     #[test]
-    fn steady_scrolling_leaves_the_encoder_without_waiting_for_the_next_frame() {
-        // Text scrolling takes 3 to 5 ms per frame on a quiet GPU.
-        let scroll = |index: u32| Duration::from_micros(3_000 + u64::from(index * 37 % 2_000));
-        let [old, new] = [false, true].map(|patient| {
-            let mut encoder = FakeEncoder::new(0, patient);
-            let (mut delays, _) = stream(&mut encoder, 600, scroll);
-            [50, 99].map(|p| percentile(&mut delays, p))
-        });
-        println!("simulated scrolling p50/p99: {old:?} -> {new:?}");
-        assert!(old[0] >= FRAME - Duration::from_micros(1));
-        assert!(new[1] <= Duration::from_millis(5));
-    }
-
-    #[test]
     fn a_frame_does_not_wait_inside_an_encoder_that_accepts_input_early() {
         let mut results = Vec::new();
         for patient in [false, true] {

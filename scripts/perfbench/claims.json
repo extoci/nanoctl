@@ -239,7 +239,7 @@
       "value": 0,
       "unit": "ms"
     },
-    "evidence": "The ignored x264 quality-per-bit benchmark exists; portable acceptance values are not embedded in the merge commit.",
+    "evidence": "No portable quantified acceptance evidence is present in the merge commit.",
     "hardwareRequired": false,
     "acceptedEvidenceClasses": ["production-component"],
     "selector": {
@@ -482,7 +482,7 @@
       "value": 0,
       "unit": "ms"
     },
-    "evidence": "iOS VideoReassemblyBenchmarkTests and VideoRenderBenchmarkTests exist, but simulator output cannot verify physical iPhone hardware claims.",
+    "evidence": "No iPhone benchmark exists, and simulator output cannot verify physical iPhone hardware claims.",
     "hardwareRequired": true,
     "acceptedEvidenceClasses": ["production-component"],
     "selector": {
