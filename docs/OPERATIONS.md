@@ -444,6 +444,11 @@ while connected. Turning it off saves the file on the host.
 
 So can the Mac and Windows app: open the controls beside the picture, then **Logs**.
 
+For a stress test, turn on **Bypass limits** under it. The stream then ignores the viewer's screen,
+window size and quality preset: full size, up to 240 fps and 300 Mbps. It still slows down when the
+network or the encoder can't keep up. The normal limits return when the recording ends. The
+recording has an `adaptive.limits_changed` event for each switch.
+
 You don't need to look for the file on the host. In the Mac and Windows app, **Download last
 recording** in **Logs** puts it in your Downloads folder. In the iPhone app, **Get recording** in
 Debug logs downloads one and opens the share sheet. Both need permission to control the host.

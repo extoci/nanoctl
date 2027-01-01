@@ -3154,20 +3154,8 @@ impl EncoderBackend {
             if !hardware.codecs.contains(&self.settings.codec) {
                 continue;
             }
-            let settings = self.settings;
-            let dimensions = self.dimensions;
-            match native_encoder_owner::NativeOwner::open(hardware.id, move || {
-                (hardware.open)(settings, dimensions)
-            }) {
-                Ok(mut encoder) => {
-                    encoder.set_network_constrained(self.network_constrained);
-                    self.active = Some(ActiveEncoder {
-                        hardware: Some(hardware),
-                        encoder: Box::new(encoder),
-                        needs_initial_idr: true,
-                    });
-                    return Ok(());
-                }
+            match self.open_hardware(hardware) {
+                Ok(()) => return Ok(()),
                 Err(error) => {
                     tracing::debug!(backend = hardware.name, error = %error, "hardware encoder unavailable");
                     invalidate_encoder_probe_cache();
@@ -3226,6 +3214,42 @@ impl EncoderBackend {
             needs_initial_idr: true,
         });
         Ok(())
+    }
+
+    fn open_hardware(&mut self, hardware: &'static HardwareBackend) -> Result<()> {
+        let settings = self.settings;
+        let dimensions = self.dimensions;
+        let mut encoder = native_encoder_owner::NativeOwner::open(hardware.id, move || {
+            (hardware.open)(settings, dimensions)
+        })?;
+        encoder.set_network_constrained(self.network_constrained);
+        self.active = Some(ActiveEncoder {
+            hardware: Some(hardware),
+            encoder: Box::new(encoder),
+            needs_initial_idr: true,
+        });
+        Ok(())
+    }
+
+    /// Encoders fix their frame budget when they open, so a new limit needs a new one. Stays on
+    /// the same backend and keeps the old limit if the hardware can't do more.
+    fn set_max_fps(&mut self, max_fps: u16) -> Result<()> {
+        let old = self.settings.max_fps;
+        if max_fps == old {
+            return Ok(());
+        }
+        let hardware = self.active.take().and_then(|active| active.hardware);
+        self.settings.max_fps = max_fps;
+        let Some(hardware) = hardware else {
+            return self.activate_next(None);
+        };
+        let Err(error) = self.open_hardware(hardware) else {
+            return Ok(());
+        };
+        tracing::warn!(backend = hardware.name, max_fps, %error, "encoder refused the frame rate; keeping the old one");
+        self.settings.max_fps = old;
+        self.open_hardware(hardware)
+            .or_else(|error| self.activate_next(Some(error.context(hardware.name))))
     }
 
     fn force_keyframe(&mut self) {
@@ -5912,7 +5936,8 @@ fn spawn_video_inner(
                 // subscribes. watch::subscribe starts at the current version, so
                 // has_changed alone would silently lose that already-current
                 // value; initialize from it explicitly before building the encoder.
-                let startup_limits = *viewer_limits.borrow_and_update();
+                let mut recording = crate::flight_recorder::enabled();
+                let startup_limits = viewer_limits.borrow_and_update().during(recording);
                 let startup_dimensions =
                     startup_limits.resolve_dimensions(quality.max_width, quality.max_height);
                 let (startup_ceiling, startup_fps_limit) =
@@ -5962,6 +5987,7 @@ fn spawn_video_inner(
                 let recovery_wake = &producer_stream.recovery_wake;
                 recovery_wake.bind(&encoder.latest_frame);
                 let mut bitrate_ceiling = startup_ceiling;
+                let mut bypassing = startup_limits.unlimited;
                 let mut display_selection = display_selection;
                 let display_selection_feedback = display_selection_feedback;
                 let mut fps = startup.fps;
@@ -6197,8 +6223,12 @@ fn spawn_video_inner(
                             }));
                         }
                     }
-                    if viewer_limits.has_changed().unwrap_or(false) {
-                        let limits = *viewer_limits.borrow_and_update();
+                    let was_recording =
+                        std::mem::replace(&mut recording, crate::flight_recorder::enabled());
+                    if viewer_limits.has_changed().unwrap_or(false)
+                        || was_recording != recording && viewer_limits.borrow().unlimited
+                    {
+                        let limits = viewer_limits.borrow_and_update().during(recording);
                         let dimensions =
                             limits.resolve_dimensions(quality.max_width, quality.max_height);
                         forced_keyframe |= dimensions != viewer_dimensions;
@@ -6206,6 +6236,14 @@ fn spawn_video_inner(
                         let (ceiling, max_fps) =
                             limits.resolve(quality.max_bitrate_kbps, quality.max_fps);
                         let decision = controller.set_limits(ceiling, max_fps);
+                        // Only raising the limit needs a new encoder. Lowering it is the pacer's job.
+                        if limits.unlimited || bypassing {
+                            encoder
+                                .encoder
+                                .set_max_fps(max_fps.max(startup_fps_limit))?;
+                            forced_keyframe = true;
+                        }
+                        bypassing = limits.unlimited;
                         bitrate_ceiling = ceiling;
                         let (target_kbps, target_ceiling) = viewport_scaled_rate(
                             decision.bitrate_kbps,

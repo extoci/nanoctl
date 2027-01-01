@@ -33,6 +33,8 @@ pub enum Update {
         sound: bool,
         /// Whether it can log everything while connected.
         records: bool,
+        /// Whether it can ignore the limits while it does.
+        bypasses: bool,
         /// Whether it hands out what it recorded.
         shares: bool,
     },
@@ -125,6 +127,10 @@ pub struct Picture {
     pub full_resolution: bool,
     #[serde(skip)]
     pub viewport: Option<(u32, u32)>,
+    /// Ask for everything the other computer can do, whatever this screen shows. Only for
+    /// stress tests, so it ends with the recording.
+    #[serde(skip)]
+    pub unlimited: bool,
 }
 
 /// The phone app's presets.
@@ -157,7 +163,13 @@ impl Picture {
     #[cfg(any(target_os = "macos", windows, test))]
     fn quality(&self) -> Vec<u8> {
         let (width, height) = self.dimensions().unzip();
-        crate::protocol::encode_quality(self.frame_limit(), self.kbps, width, height)
+        crate::protocol::encode_quality(
+            self.frame_limit(),
+            self.kbps,
+            width,
+            height,
+            self.unlimited,
+        )
     }
 
     pub fn preset(&self) -> &'static str {
@@ -706,6 +718,7 @@ async fn run(
                     "codecs": host.capabilities.codecs});
                 out.send(Update::Host {
                     records,
+                    bypasses: host.capabilities.bypassLimits == Some(true),
                     shares: host.capabilities.savedRecordings == Some(true),
                     displays: host
                         .display_list()
@@ -965,6 +978,7 @@ async fn run(
         ],
         sound: true,
         records: true,
+        bypasses: true,
         shares: true,
     });
     out.send(Update::Outputs(

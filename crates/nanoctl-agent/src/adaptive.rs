@@ -68,8 +68,13 @@ struct DelaySignal {
     draining: bool,
 }
 
+/// The most a stream can ask for while "Bypass limits" is on.
+const BYPASS_FPS: u16 = 240;
+const BYPASS_BITRATE_KBPS: u32 = 300_000;
+
 /// Caps a viewer asked for over the reliable control channel. They can lower the configured
 /// `quality.max_fps` / `quality.max_bitrate_kbps` for one session, never exceed them.
+/// `unlimited` is the exception. It is for stress tests and works only during a recording.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewerLimits {
@@ -79,9 +84,20 @@ pub struct ViewerLimits {
     /// configured encode dimensions for one session, never exceed them.
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
+    #[serde(default)]
+    pub unlimited: bool,
 }
 
 impl ViewerLimits {
+    /// Bypassing the limits needs a recording to go with it.
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    pub fn during(self, recording: bool) -> Self {
+        Self {
+            unlimited: self.unlimited && recording,
+            ..self
+        }
+    }
+
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn parse(data: &[u8]) -> Option<Self> {
         #[derive(serde::Deserialize)]
@@ -104,6 +120,9 @@ impl ViewerLimits {
 
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn resolve_dimensions(self, max_width: u32, max_height: u32) -> (u32, u32) {
+        if self.unlimited {
+            return (max_width, max_height);
+        }
         (
             self.max_width
                 .filter(|cap| *cap >= 2)
@@ -116,6 +135,12 @@ impl ViewerLimits {
 
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn resolve(self, max_bitrate_kbps: u32, max_fps: u16) -> (u32, u16) {
+        if self.unlimited {
+            return (
+                max_bitrate_kbps.max(BYPASS_BITRATE_KBPS),
+                max_fps.max(BYPASS_FPS),
+            );
+        }
         (
             self.max_bitrate_kbps.map_or(max_bitrate_kbps, |cap| {
                 cap.clamp(MIN_BITRATE_KBPS.min(max_bitrate_kbps), max_bitrate_kbps)
@@ -1373,6 +1398,24 @@ mod tests {
         );
         assert!(ViewerLimits::parse(br#"{"type":"key","code":"quality"}"#).is_none());
         assert!(ViewerLimits::parse(br#"{"type":"display","displayId":"1"}"#).is_none());
+    }
+
+    #[test]
+    fn limits_are_bypassed_only_during_a_recording() {
+        let asked = ViewerLimits::parse(
+            br#"{"type":"quality","unlimited":true,"maxFps":60,"maxWidth":1280,"maxHeight":720}"#,
+        )
+        .unwrap();
+        assert_eq!(asked.during(true).resolve(50_000, 120), (300_000, 240));
+        assert_eq!(
+            asked.during(true).resolve_dimensions(3840, 2160),
+            (3840, 2160)
+        );
+        assert_eq!(asked.during(false).resolve(50_000, 120), (50_000, 60));
+        assert_eq!(
+            asked.during(false).resolve_dimensions(3840, 2160),
+            (1280, 720)
+        );
     }
 
     #[test]
