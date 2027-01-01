@@ -118,15 +118,29 @@ pub(crate) fn compare(
 fn similarity(exe: &Path, kind: SceneKind, stream: &[u8]) -> Result<f64> {
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("video.obu"), stream)?;
+    // Raw inputs default to 25 fps. Some FFmpeg versions carry that rate
+    // through SSIM and round multiple 60 Hz frames to the same output DTS.
+    let fps = FPS.to_string();
+    let filter = format!(
+        "[0:v]settb=1/{FPS},setpts=N[a];[1:v]settb=1/{FPS},setpts=N[b];[a][b]ssim=stats_file=scores:shortest=1"
+    );
     let mut child = Command::new(exe)
         .current_dir(dir.path())
-        .args(["-v", "error", "-xerror", "-f", "obu", "-i", "video.obu",
-            "-f", "rawvideo", "-pixel_format", "nv12", "-video_size", "1920x1080",
-            "-i", "pipe:0", "-filter_complex",
-            "[0:v]settb=1/60,setpts=N[a];[1:v]settb=1/60,setpts=N[b];[a][b]ssim=stats_file=scores:shortest=1",
-            "-f", "null", "-"])
+        .args(["-v", "error", "-xerror"])
+        .args(["-f", "obu", "-framerate", &fps, "-i", "video.obu"])
+        .args(["-f", "rawvideo", "-pixel_format", "nv12"])
+        .args([
+            "-video_size",
+            "1920x1080",
+            "-framerate",
+            &fps,
+            "-i",
+            "pipe:0",
+        ])
+        .args(["-filter_complex", &filter, "-r", &fps, "-f", "null", "-"])
         .stdin(Stdio::piped())
-        .spawn().context("could not start FFmpeg for AV1 quality scoring")?;
+        .spawn()
+        .context("could not start FFmpeg for AV1 quality scoring")?;
     let feed = (|| -> Result<()> {
         let mut input = child.stdin.take().unwrap();
         let mut reference = scene(kind);
