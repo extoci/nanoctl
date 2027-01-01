@@ -195,6 +195,7 @@ fn receive<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
 struct Status {
     last_frame_is_keyframe: Option<bool>,
     color_convert_ns: u64,
+    average_qp: Option<u32>,
     adapt_state: Option<(u8, u32)>,
     buffered_frames: usize,
     #[cfg(target_os = "windows")]
@@ -206,6 +207,7 @@ impl Status {
         Self {
             last_frame_is_keyframe: encoder.last_frame_is_keyframe(),
             color_convert_ns: encoder.color_convert_ns(),
+            average_qp: encoder.average_qp(),
             adapt_state: encoder.adapt_state(),
             buffered_frames: encoder.buffered_frames(),
             #[cfg(target_os = "windows")]
@@ -481,6 +483,9 @@ impl FrameEncoder for NativeOwner {
 
     fn color_convert_ns(&self) -> u64 {
         self.status.color_convert_ns
+    }
+    fn average_qp(&self) -> Option<u32> {
+        self.status.average_qp
     }
     fn adapt_state(&self) -> Option<(u8, u32)> {
         self.status.adapt_state

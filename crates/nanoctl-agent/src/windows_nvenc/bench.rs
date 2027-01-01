@@ -34,7 +34,7 @@ pub(crate) fn compare(
             let options = SessionOptions {
                 quality: lab && !events,
                 events: lab && events,
-                full_color: false,
+                ..Default::default()
             };
             let mut encoder = WindowsNvencEncoder::open(
                 VideoCodec::Av1,

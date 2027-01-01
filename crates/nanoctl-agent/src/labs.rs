@@ -35,6 +35,9 @@ pub(crate) const NVENC_AV1: &str = "nvenc-av1";
 pub(crate) const NVENC_EVENTS: &str = "nvenc-events";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const TARGET_QUALITY: &str = "target-quality";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const GENERATED_FRAMES: &str = "generated-frames";
 
 #[cfg(all(windows, feature = "media"))]
@@ -146,6 +149,14 @@ static ELEMENTS: &[Element] = &[
         title: "Stream AV2 with Vulkan",
         description: "Adds AV2 Lab to Video format in the Mac and Windows app. Choose it there. Nothing else uses it. Needs a Vulkan GPU on this PC.",
         tradeoff: "The stream can take several seconds to start. Encoding competes with games for GPU time, and the viewer decodes on its CPU.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: TARGET_QUALITY,
+        title: "Send only what the picture needs",
+        description: "Aim for a sharp picture instead of filling the bitrate. Busy scenes can still use all of it. Easy ones send less, so their frames arrive sooner. Needs an NVIDIA GPU here.",
+        tradeoff: "Still pictures and text can be slightly softer. After a calm scene, the first seconds of a busy one can be too, while the bitrate climbs.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

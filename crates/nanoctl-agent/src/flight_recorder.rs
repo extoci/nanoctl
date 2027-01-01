@@ -220,6 +220,8 @@ pub struct VideoFrameMeta {
     pub profile: &'static str,
     pub is_keyframe: bool,
     pub encoded_bytes: u32,
+    /// On the codec's own scale. Lower is sharper.
+    pub average_qp: Option<u32>,
     pub target_kbps: u32,
     pub target_fps: u16,
     pub width: u32,
@@ -1258,6 +1260,9 @@ fn serialize_record_json(
             map.serialize_entry("profile", m.profile)?;
             map.serialize_entry("is_keyframe", &m.is_keyframe)?;
             map.serialize_entry("encoded_bytes", &m.encoded_bytes)?;
+            if let Some(qp) = m.average_qp {
+                map.serialize_entry("average_qp", &qp)?;
+            }
             map.serialize_entry("target_kbps", &m.target_kbps)?;
             map.serialize_entry("target_fps", &m.target_fps)?;
             map.serialize_entry("width", &m.width)?;
@@ -1860,6 +1865,7 @@ mod tests {
             profile: "main",
             is_keyframe: true,
             encoded_bytes: 18432,
+            average_qp: None,
             target_kbps: 20_000,
             target_fps: 120,
             width: 1920,
@@ -2000,6 +2006,7 @@ mod tests {
                 profile: "high",
                 is_keyframe: i % 60 == 0,
                 encoded_bytes: 12000,
+                average_qp: None,
                 target_kbps: 15_000,
                 target_fps: 120,
                 width: 1920,
@@ -2116,6 +2123,7 @@ mod tests {
                 profile: "nvenc",
                 is_keyframe: false,
                 encoded_bytes: 18_432,
+                average_qp: None,
                 target_kbps: 20_000,
                 target_fps: 60,
                 width: 2560,
@@ -2166,6 +2174,7 @@ mod tests {
                 profile: "nvenc",
                 is_keyframe: false,
                 encoded_bytes: 24_576,
+                average_qp: None,
                 target_kbps: 25_000,
                 target_fps: 60,
                 width: 3840,

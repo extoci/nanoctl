@@ -378,6 +378,22 @@ Record the same scene twice with **Log everything**, first with the Element off.
 the network, so also compare `loss`, `repair_bytes` and `rtt_ms` in the link reports. Test on Wi-Fi
 and on a cable.
 
+#### Send only what the picture needs
+
+NVENC normally fills the bitrate it is given, even when the picture already looks right. Those extra
+bytes take time to send. With the `target-quality` Element, the bitrate becomes a limit. Each frame
+stops growing at a fixed quality, and a busy scene can still use the whole bitrate. It works with
+H.264, HEVC and AV1 on NVIDIA, also together with `nvenc-av1`.
+
+The bitrate target rises only while the stream uses at least half of it. After a calm scene it can be
+lower than the connection allows, and takes a few seconds to climb.
+
+Record the same scene twice with **Log everything**, first with the Element off. In `video.frame`,
+compare `encoded_bytes` with `average_qp`, which says how coarsely a frame was compressed. Lower is
+sharper, and each codec has its own scale. Frames smaller than the limit should keep a steady
+`average_qp`. Then compare `send_us` in `video.transport`, and look at text and dark scenes for
+softness.
+
 #### Draw each frame as soon as it arrives
 
 The Mac app normally draws when its screen refreshes. A decoded frame waits for that, and then for

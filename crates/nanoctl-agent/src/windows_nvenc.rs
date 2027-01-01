@@ -47,9 +47,11 @@ unsafe extern "C" {
         av1_lab: u32,
         events: u32,
         full_color: u32,
+        target_quality: u32,
         error: *mut c_char,
         len: usize,
     ) -> *mut c_void;
+    fn nanoctl_win_nvenc_average_qp(handle: *const c_void) -> u32;
     fn nanoctl_win_nvenc_close(handle: *mut c_void);
     fn nanoctl_win_nvenc_set_bitrate(
         handle: *mut c_void,
@@ -140,6 +142,8 @@ struct SessionOptions {
     events: bool,
     /// 4:4:4 chroma from a BGRA input texture, HEVC only.
     full_color: bool,
+    /// Stop spending bits once the picture looks right.
+    target_quality: bool,
 }
 
 impl SessionOptions {
@@ -190,6 +194,7 @@ impl WindowsNvencEncoder {
                 events: codec == VideoCodec::Av1
                     && crate::labs::active().contains(crate::labs::NVENC_EVENTS),
                 full_color: full_color && codec == VideoCodec::Hevc,
+                target_quality: crate::labs::active().contains(crate::labs::TARGET_QUALITY),
             },
         )
     }
@@ -259,6 +264,7 @@ impl WindowsNvencEncoder {
                     u32::from(options.quality),
                     u32::from(options.events),
                     u32::from(options.full_color),
+                    u32::from(options.target_quality),
                     error.as_mut_ptr(),
                     error.len(),
                 )
@@ -276,6 +282,13 @@ impl WindowsNvencEncoder {
             result = open(self.options);
         }
         if let Err(error) = &result
+            && self.options.target_quality
+        {
+            tracing::warn!(%error, "Target quality Lab unavailable, filling the bitrate");
+            self.options.target_quality = false;
+            result = open(self.options);
+        }
+        if let Err(error) = &result
             && self.options.quality
         {
             tracing::warn!(%error, "NVENC AV1 Lab unavailable, using standard settings");
@@ -290,6 +303,9 @@ impl WindowsNvencEncoder {
             result = open(self.options);
         }
         let (handle, input_texture) = result?;
+        if self.options.target_quality {
+            tracing::info!(codec = self.codec.label(), "NVENC targets picture quality");
+        }
         if self.codec == VideoCodec::Hevc {
             tracing::info!(
                 full_color = self.options.full_color,
@@ -596,6 +612,11 @@ impl FrameEncoder for WindowsNvencEncoder {
             Err(_) => self.gpu_retry.note_failure(Instant::now()),
         }
         result.map(Some)
+    }
+
+    fn average_qp(&self) -> Option<u32> {
+        let session = self.session.as_ref()?;
+        Some(unsafe { nanoctl_win_nvenc_average_qp(session.handle.as_ptr()) })
     }
 
     fn buffered_frames(&self) -> usize {
