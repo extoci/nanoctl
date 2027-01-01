@@ -5,7 +5,7 @@
 <h1 align="center">nanoctl</h1>
 
 <p align="center">
-  Play games and control your PC or Mac from another computer or your iPhone.
+  Play games and control your PC or Mac from another computer, your iPhone or an Android TV.
 </p>
 
 <p align="center">
@@ -34,6 +34,8 @@ the file for your device under **Assets**.
 | Windows 10 or 11 (x64)    | `nanoctl-windows-x64.exe` | Run the installer. It adds nanoctl to Start.                                                 |
 | macOS 14+ (Apple Silicon) | `nanoctl-macos-arm64.dmg` | Open the disk image and drag nanoctl to Applications.                                        |
 | iPhone (iOS 17+)          | `nanoctl-ios.ipa`         | [Sign and sideload the app, or build it with Xcode](apps/ios/README.md#install-and-connect). |
+
+An [Android TV preview](apps/android/README.md) is available for Android 10 and later.
 
 <details>
 <summary>Opening nanoctl on a Mac for the first time</summary>
