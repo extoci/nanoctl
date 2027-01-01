@@ -971,6 +971,7 @@ impl Coverage {
         self.platform = match value["platform"].as_str() {
             Some("windows") => Some("windows"),
             Some("macos") => Some("macos"),
+            Some("web") => Some("web"),
             _ if value["build"]["os"] == "iOS" => Some("ios"),
             _ => self.platform,
         };

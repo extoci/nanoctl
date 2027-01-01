@@ -126,6 +126,10 @@ WebTransport and WebCodecs. Use the host’s own HTTPS listener. Select
 apply. The [viewer](PROTOCOL.md#web-viewer) supports video and input.
 Select **Mute** to stop sound. Use **Send text** and
 **Copy from host** to transfer clipboard text with control permission.
+In full screen, Chromium browsers also send Alt+Tab, Esc and the Windows key to
+the host. Hold Esc to leave. A dropped connection comes back by itself.
+**Controls** also has **Log everything**, as in the apps. The recording then
+includes what the browser saw.
 The host also tries a faster path when
 Tailscale uses a relay, unless you turn off [Direct](#direct-connection).
 

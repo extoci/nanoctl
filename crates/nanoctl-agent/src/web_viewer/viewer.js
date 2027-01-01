@@ -1,7 +1,8 @@
 import { repairFrame } from "./fec.js";
-import { sessionControls } from "./controls.js";
+import { rememberChoices, sessionControls } from "./controls.js";
 import { soundPlayer, supportsSound } from "./audio.js";
 import { enableControllers } from "./controllers.js";
+import { recorder } from "./recorder.js";
 
 const $ = (selector) => document.querySelector(selector);
 const canvas = $("canvas");
@@ -51,10 +52,14 @@ async function probe(id) {
 }
 const view = (data) => new DataView(data.buffer, data.byteOffset, data.byteLength);
 
+// Waits between attempts to get a lost session back, in milliseconds.
+const RETRIES = [500, 1000, 2000, 4000, 8000, 8000, 8000];
+let attempts = 0;
+
 function start(offers, sound) {
   const events = new AbortController();
   let socket, token, active, baseline, candidate, timer, decoder, videoConfig, selected, pads;
-  let host, repairs, updateControls, remoteText, noticeTimer;
+  let host, repairs, updateControls, remoteText, noticeTimer, record, awake;
   const copyText = $("#copy-text");
   const sendText = $("#send-text");
   const notice = $("#notice");
@@ -171,10 +176,50 @@ function start(offers, sound) {
     placeCursor();
   }
 
-  function stop(reason, retry = false) {
+  // A screen that goes dark during a controller game or a film is not wanted.
+  async function stayAwake() {
+    if (stopped || document.hidden || !navigator.wakeLock) return;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (stopped) lock.release();
+      else awake = lock;
+    } catch {
+      // Low battery, for example.
+    }
+  }
+  document.addEventListener("visibilitychange", () => !canvas.hidden && stayAwake(), {
+    signal: events.signal,
+  });
+
+  // Only a connection that broke comes back by itself. Anything else is somebody's choice.
+  function broke(reason) {
+    if (stopped) return;
+    const wait = lastFrame || attempts ? RETRIES[attempts] : undefined;
+    const sized = document.fullscreenElement;
+    stop(reason, false, wait !== undefined && !!sized);
+    if (wait === undefined) return (attempts = 0);
+    attempts++;
+    status.textContent = "Connection lost. Reconnecting…";
+    connect.hidden = codecChoice.disabled = true;
+    disconnect.hidden = false;
+    const again = setTimeout(() => start(offers, sound), wait);
+    disconnect.onclick = () => {
+      clearTimeout(again);
+      attempts = 0;
+      disconnect.hidden = true;
+      disconnect.onclick = null;
+      connect.hidden = codecChoice.disabled = false;
+      status.textContent = "Disconnected.";
+      if (document.fullscreenElement) document.exitFullscreen();
+    };
+  }
+
+  function stop(reason, retry = false, keepFullscreen = false) {
     if (stopped) return;
     stopped = true;
     events.abort();
+    awake?.release();
+    $("#logging").hidden = true;
     layout.disconnect();
     pointerImage.hidden = $("#input").hidden = true;
     canvas.style.cursor = "";
@@ -192,7 +237,7 @@ function start(offers, sound) {
     pending.clear();
     canvas.width = 0;
     if (decoder?.state === "configured") decoder.close();
-    if (document.fullscreenElement) document.exitFullscreen();
+    if (document.fullscreenElement && !keepFullscreen) document.exitFullscreen();
     canvas.hidden = fullscreen.hidden = disconnect.hidden = true;
     $("section").hidden = false;
     status.textContent = reason;
@@ -236,7 +281,7 @@ function start(offers, sound) {
   function failed(path) {
     if (!paths.delete(path) || stopped) return;
     path.transport.close();
-    if (!path.direct) return stop("Could not keep the connection to the host.");
+    if (!path.direct) return broke("Could not keep the connection to the host.");
     candidate = null;
     if (path === active) activate(baseline);
   }
@@ -289,6 +334,7 @@ function start(offers, sound) {
           if (data[0] === wire.pong && data.length === 18) {
             lastPong = performance.now();
             rtt = Math.round(lastPong - view(data).getFloat64(10));
+            record?.note("udp.rtt_sample", { rtt_ms: rtt });
           }
           if (data[0] === wire.audio) player?.receive(data.subarray(10));
           if (data[0] === wire.video || data[0] === wire.fec)
@@ -321,7 +367,7 @@ function start(offers, sound) {
     if (active.direct) {
       if (now - lastPong > 1250) failed(active);
       else if (ticks % 8 === 0) send(baseline, stamp);
-    } else if (now - lastPong > 6000) return stop("The host stopped responding.");
+    } else if (now - lastPong > 6000) return broke("The host stopped responding.");
     if (!acknowledged) packet(wire.hello);
     packet(wire.ping, stamp.subarray(1));
     // A responsive ping does not guarantee that video fits this path.
@@ -337,6 +383,15 @@ function start(offers, sound) {
     view(report).setUint32(4, lost, true);
     view(report).setUint16(8, rtt, true);
     packet(wire.stats, report);
+    record?.note("stream.stats", {
+      codec: selected,
+      path: active.direct ? "direct" : "tailscale",
+      fps: displayed,
+      received,
+      lost,
+      rtt_ms: rtt,
+      hidden: document.hidden,
+    });
     stats.textContent = [
       labels[selected],
       active.direct ? "Direct" : "Tailscale",
@@ -352,6 +407,9 @@ function start(offers, sound) {
   // Keep a short reordering window. Ask for missing fragments before abandoning
   // the reference chain. A complete new keyframe can always skip a gap.
   const pending = new Map();
+  // Frames in the decoder, by timestamp. Only while recording.
+  const decoding = new Map();
+  let lastPart = 0;
   let next = null,
     needKey = true,
     lastRequest = -Infinity;
@@ -407,6 +465,7 @@ function start(offers, sound) {
 
   function video(data, fec) {
     if (data.length < 5) return;
+    lastPart = performance.now();
     const fields = view(data);
     const seq = fields.getUint32(0, true);
     const flags = data[4];
@@ -483,11 +542,24 @@ function start(offers, sound) {
         bytes.set(chunk, at);
         at += chunk.length;
       }
+      const timestamp = Math.round(performance.now() * 1000);
+      if (record?.on()) {
+        if (decoding.size > 64) decoding.clear();
+        decoding.set(timestamp, next);
+        record.note("video.reassembled", {
+          frame_id: next,
+          bytes: ready.size,
+          keyframe: ready.key,
+          parts: ready.parts.length,
+          reassembly_us: Math.round((lastPart - ready.arrived) * 1000),
+          decode_queue: decoder.decodeQueueSize,
+        });
+      }
       try {
         decoder.decode(
           new EncodedVideoChunk({
             type: ready.key ? "key" : "delta",
-            timestamp: Math.round(performance.now() * 1000),
+            timestamp,
             data: bytes,
           }),
         );
@@ -507,7 +579,14 @@ function start(offers, sound) {
         canvas.width = frame.displayWidth;
         canvas.height = frame.displayHeight;
       }
+      const id = decoding.get(frame.timestamp);
+      if (id !== undefined) {
+        decoding.delete(frame.timestamp);
+        const decode_us = Math.round(performance.now() * 1000) - frame.timestamp;
+        record.note("video.decode_complete", { frame_id: id, decode_us });
+      }
       context.drawImage(frame, 0, 0);
+      if (id !== undefined) record.note("video.render_complete", { frame_id: id });
       displayed++;
       lastFrame = performance.now();
       if (canvas.hidden) {
@@ -516,6 +595,8 @@ function start(offers, sound) {
         placeCursor();
         fullscreen.hidden = !document.fullscreenEnabled;
         canvas.focus();
+        attempts = 0;
+        stayAwake();
         if (control) controls();
       }
     }
@@ -547,7 +628,19 @@ function start(offers, sound) {
     }
     const options = { signal: events.signal };
     const locked = () => document.pointerLockElement === canvas;
-    const release = () => reliable(new Uint8Array([7]));
+    // Buttons and keys go both ways at once. The datagram does not wait for a lost packet, and the
+    // socket makes sure that nothing is missing. The host uses whichever is first.
+    let sequence = 0;
+    function critical(data) {
+      if (!host.capabilities.sequencedInput) return reliable(data);
+      const numbered = new Uint8Array(5 + data.length);
+      numbered[0] = 20;
+      view(numbered).setUint32(1, sequence++, true);
+      numbered.set(data, 5);
+      packet(wire.input, numbered);
+      reliable(numbered);
+    }
+    const release = () => critical(new Uint8Array([7]));
     const menu = $("#controls");
     const game = $("#game");
     const speed = $("#speed");
@@ -562,7 +655,12 @@ function start(offers, sound) {
         menu.hidePopover();
         canvas.focus();
         try {
-          await canvas.requestPointerLock();
+          try {
+            // The host's own mouse settings apply. Without this, both computers speed it up.
+            await canvas.requestPointerLock({ unadjustedMovement: true });
+          } catch {
+            await canvas.requestPointerLock();
+          }
           if (stopped && locked()) document.exitPointerLock();
         } catch {
           notify("Game mouse is unavailable in this browser.");
@@ -584,43 +682,56 @@ function start(offers, sound) {
       () => {
         release();
         fractionX = fractionY = 0;
-        if (locked()) notify("Game mouse on. Press Esc to release.");
+        if (locked())
+          notify(
+            "Game mouse on. " + (systemKeys ? "Hold Esc" : "Press Esc") + " to release the mouse.",
+          );
       },
       options,
     );
-    canvas.addEventListener(
-      "pointermove",
-      (event) => {
-        if (!locked())
-          return packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1));
-        fractionX += event.movementX * Number(speed.value);
-        fractionY += event.movementY * Number(speed.value);
-        const delta = (n) => Math.max(-32768, Math.min(32767, Math.trunc(n)));
-        const dx = delta(fractionX),
-          dy = delta(fractionY);
-        fractionX %= 1;
-        fractionY %= 1;
-        if (!dx && !dy) return;
-        const data = new Uint8Array(5);
-        data[0] = 14;
-        view(data).setInt16(1, dx, true);
-        view(data).setInt16(3, dy, true);
-        packet(wire.input, data);
-      },
-      options,
-    );
+    // Browsers hold `pointermove` back until they draw. The raw event arrives at once, but not all
+    // of them fill in its movement. `pointermove` still sends the last position.
+    let rawMovement = false,
+      lastMove = 0;
+    function move(event) {
+      const raw = event.type === "pointerrawupdate";
+      if (locked()) {
+        if (raw) rawMovement ||= !!(event.movementX || event.movementY);
+        if (raw === rawMovement) {
+          fractionX += event.movementX * Number(speed.value);
+          fractionY += event.movementY * Number(speed.value);
+        }
+      }
+      const now = performance.now();
+      if (raw && now - lastMove < 2) return;
+      lastMove = now;
+      if (!locked()) return packet(wire.input, position(event, new Uint8Array([1, 0, 0, 0, 0]), 1));
+      const delta = (n) => Math.max(-32768, Math.min(32767, Math.trunc(n)));
+      const dx = delta(fractionX),
+        dy = delta(fractionY);
+      fractionX %= 1;
+      fractionY %= 1;
+      if (!dx && !dy) return;
+      const data = new Uint8Array(5);
+      data[0] = 14;
+      view(data).setInt16(1, dx, true);
+      view(data).setInt16(3, dy, true);
+      packet(wire.input, data);
+    }
+    canvas.addEventListener("pointerrawupdate", move, options);
+    canvas.addEventListener("pointermove", move, options);
     canvas.addEventListener("contextmenu", (event) => event.preventDefault(), options);
     function pointer(event) {
       event.preventDefault();
       if (event.button < 0 || event.button > 2) return;
       const down = event.type === "pointerdown";
       if (locked())
-        return reliable(new Uint8Array([3, event.button | 64 | (down ? 0 : 128), 0, 0, 0, 0]));
+        return critical(new Uint8Array([3, event.button | 64 | (down ? 0 : 128), 0, 0, 0, 0]));
       if (down) {
         canvas.focus();
         canvas.setPointerCapture(event.pointerId);
       }
-      reliable(
+      critical(
         position(event, new Uint8Array([3, event.button | (down ? 0 : 128), 0, 0, 0, 0]), 2),
       );
     }
@@ -646,7 +757,7 @@ function start(offers, sound) {
       const code = encoder.encode(physical);
       const key = encoder.encode(value);
       if (!key.length || key.length > 255 || code.length > 255) return;
-      reliable(new Uint8Array([13, Number(up), code.length, key.length, ...code, ...key]));
+      critical(new Uint8Array([13, Number(up), code.length, key.length, ...code, ...key]));
     }
     const mac = /^(macos|darwin)$/i.test(host.platform);
     const meta = ["MetaLeft", "Meta"],
@@ -720,7 +831,7 @@ function start(offers, sound) {
   } catch {
     return stop("Could not start the viewer.");
   }
-  socket.onclose = () => stop("Connection closed.");
+  socket.onclose = () => broke("Connection closed.");
   socket.onmessage = (event) => {
     if (stopped || typeof event.data !== "string") return;
     const message = JSON.parse(event.data);
@@ -746,6 +857,16 @@ function start(offers, sound) {
         notify,
         events.signal,
       );
+      if (control && host.capabilities.liveRecording)
+        record = recorder(
+          host,
+          (data) => {
+            if (socket.readyState === WebSocket.OPEN) socket.send(data);
+          },
+          (on) => updateControls({ type: "limits", bypass: on }),
+          notify,
+          events.signal,
+        );
       videoConfig = { ...offer.config };
       try {
         decoder = new VideoDecoder({ output: display, error: decoderFailed });
@@ -770,6 +891,7 @@ function start(offers, sound) {
     } else if (message.type === "end") {
       stop("The host ended the connection.");
     } else if (message.type === "cursor") cursor(message);
+    else if (message.type === "recording") record?.message(message);
     else updateControls?.(message);
   };
 }
@@ -789,10 +911,22 @@ canvas.addEventListener("focus", collapseToolbar);
 document.addEventListener("pointerlockchange", () => {
   document.body.classList.toggle("locked", document.pointerLockElement === canvas);
 });
-document.addEventListener("fullscreenchange", () => {
+// In full screen, Chromium can hand over the keys that the browser or computer normally keeps, such
+// as Esc, Alt+Tab and the Windows key. Holding Esc still leaves.
+let systemKeys = false;
+document.addEventListener("fullscreenchange", async () => {
   collapseToolbar();
   fullscreen.textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
   if (!canvas.hidden) canvas.focus();
+  systemKeys = false;
+  if (!navigator.keyboard?.lock) return;
+  if (!document.fullscreenElement) return navigator.keyboard.unlock();
+  try {
+    await navigator.keyboard.lock();
+    systemKeys = true;
+  } catch {
+    // The shortcut buttons under Controls still work.
+  }
 });
 fullscreen.onclick = async () => {
   try {
@@ -817,6 +951,7 @@ try {
     .sort((a, b) => Number(b.hardware) - Number(a.hardware));
   if (!offers.length) throw Error("This browser and host have no video codec in common.");
   for (const { id } of offers) codecChoice.add(new Option(labels[id], id));
+  rememberChoices();
   codecChoice.parentElement.hidden = offers.length < 2;
   status.textContent = "Connecting will end any other session on this computer.";
   const sound = await supportsSound();
