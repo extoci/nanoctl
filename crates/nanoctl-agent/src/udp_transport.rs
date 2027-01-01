@@ -270,6 +270,10 @@ impl UdpPacer {
     // 60fps frame) and the latency-critical head of a keyframe, while bounding
     // the worst transient queue a congestion-detection miss can create.
     const FRAME_BURST_CAP: f64 = (48 * 1024) as f64;
+    /// The same with the LAN Lab. Fits a typical frame at 100 Mbps and 60 fps.
+    const LAN_BURST_CAP: f64 = (256 * 1024) as f64;
+    /// The best round trip of a path that counts as local.
+    const LAN_RTT_MS: u16 = 8;
     const CONGESTION_MEMORY: Duration = Duration::from_secs(4);
     const CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(2);
     // A game that fills the host delays Pongs by 10 to 20 ms on an idle LAN.
@@ -311,7 +315,7 @@ impl UdpPacer {
         // The Lab can spend up to 20 ms of target video bytes on a delta.
         // Never grant tokens or change the refill rate. Keep keyframes bounded.
         let cap = if self.lan_frame_credit && !keyframe && self.repair_floor == 0.0 {
-            (f64::from(target_kbps) * 2.5).clamp(Self::FRAME_BURST_CAP, 96.0 * 1024.0)
+            (f64::from(target_kbps) * 2.5).clamp(Self::FRAME_BURST_CAP, Self::LAN_BURST_CAP)
         } else {
             Self::FRAME_BURST_CAP
         };
@@ -382,13 +386,15 @@ impl UdpPacer {
             }
             _ => false,
         };
-        // RTT-only reports can revoke extra credit but cannot renew it.
+        // RTT-only reports can revoke extra credit but cannot renew it. The best round trip
+        // tells how far away the viewer is. A single slow one is usually a game that kept the
+        // host from answering, so only the allowance above counts as a full queue.
         if self.lan_frame_credit {
             if lost > 0
-                || !(1..=8).contains(&rtt_ms)
+                || inflated
                 || self
                     .rtt_floor_ms
-                    .is_some_and(|floor| rtt_ms.saturating_sub(floor) >= 2)
+                    .is_none_or(|floor| floor > Self::LAN_RTT_MS)
             {
                 self.lan_until = None;
             } else if received >= 30 && self.congested_until.is_none_or(|until| now >= until) {
@@ -4390,8 +4396,12 @@ mod tests {
         now += Duration::from_millis(17);
         pacer.start_frame(150_000, 35_000, false, now);
         assert_eq!(pacer.tokens, 87_500.0);
-        pacer.note_link_stats(0, 0, 6, now);
-        assert_eq!(pacer.tokens, UdpPacer::FRAME_BURST_CAP);
+        // A busy host answers late. A full queue is much slower.
+        pacer.note_link_stats(0, 0, 20, now);
+        assert_eq!(pacer.tokens, 87_500.0);
+        pacer.note_link_stats(0, 0, 60, now);
+        assert!(pacer.tokens < UdpPacer::FRAME_BURST_CAP);
+        now += UdpPacer::CONGESTION_MEMORY;
         pacer.note_link_stats(60, 0, 4, now);
         now += UdpPacer::CLEAN_FEEDBACK_FRESHNESS;
         pacer.note_link_stats(1, 0, 4, now);
@@ -4408,7 +4418,7 @@ mod tests {
         pacer.note_link_stats(60, 0, 4, now);
         now += Duration::from_millis(17);
         pacer.start_frame(150_000, 50_000, false, now);
-        assert_eq!(pacer.tokens, 96.0 * 1024.0);
+        assert_eq!(pacer.tokens, 125_000.0);
         pacer.note_link_stats(59, 1, 4, now);
         assert!(pacer.tokens < UdpPacer::FRAME_BURST_CAP);
     }
