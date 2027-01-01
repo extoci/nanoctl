@@ -128,8 +128,14 @@ max_width = 1920
   Start-Sleep -Seconds 2
   Assert (-not (Get-SignInAgent)) "nothing extra runs while somebody is signed in"
   # Leaves the user signed in, but puts the sign-in screen on the computer's own display.
+  # CI machines would sign their user straight back in.
+  $winlogon = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+  Get-ItemProperty $winlogon | Select-Object AutoAdminLogon, ForceAutoLogon, AutoLogonCount | Out-Host
+  Set-ItemProperty $winlogon AutoAdminLogon "0"
+  Remove-ItemProperty $winlogon ForceAutoLogon -ErrorAction SilentlyContinue
   & "$env:SystemRoot\System32\qwinsta.exe" | Out-Host
-  & "$env:SystemRoot\System32\tsdiscon.exe" | Out-Host
+  & "$env:SystemRoot\System32\tsdiscon.exe" 2>&1 | Out-Host
+  Write-Host "tsdiscon: $LASTEXITCODE"
   Start-Sleep -Seconds 2
   & "$env:SystemRoot\System32\qwinsta.exe" | Out-Host
   for ($attempt = 0; $attempt -lt 150 -and -not (Get-SignInAgent); $attempt++) { Start-Sleep -Milliseconds 200 }
