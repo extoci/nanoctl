@@ -164,6 +164,32 @@ stayed on the GPU. Compare `capture_to_encode_p95_milliseconds` and the
 game's frame rate. Leave `--psnr` off because it requires CPU access to the
 pixels.
 
+#### Compare AV1 settings on an NVIDIA host
+
+On Windows, run the comparison between sessions so the game and another
+encode do not compete for GPU time. It leaves the host’s Labs unchanged.
+
+```powershell
+nanoctl bench av1
+nanoctl bench av1 --bitrate-kbps 12000 --ffmpeg ffmpeg.exe
+```
+
+Both runs compare standard NVENC with **Clearer motion with NVIDIA AV1**
+at the same bitrate target and host latency setting. The second command
+also uses FFmpeg to compare decoded frames against the original NV12 pixels.
+Use an absolute path if FFmpeg is outside PATH.
+
+The test encodes 180 frames each of gaming and scrolling text at 1080p60,
+skips the first 30 for scoring and reverses the order for the second scene.
+Check actual bitrate alongside SSIM (higher means a closer match), p95 frame
+size and p95 encode time. Timing starts after upload submission and ends when
+the compressed frame is ready. It excludes transport and display.
+
+To try it live, turn on **Settings > Labs > Clearer motion with NVIDIA AV1**
+on the host, apply and reconnect with AV1. Check for `NVENC AV1 session`
+with `lab=true` in the host log. If the driver rejects the settings, streaming
+retries with the standard encoder and the benchmark reports an error.
+
 #### Measure input to display during a game
 
 Use the updated Windows agent and iPhone app. Connect one viewer with

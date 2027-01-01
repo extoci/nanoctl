@@ -20,6 +20,7 @@ typedef struct {
     uint32_t height;
     uint32_t fps;
     uint32_t codec;
+    bool av1_lab;
 } NanoWinNvenc;
 
 typedef void (*NanoWinNvencOutput)(void *, const uint8_t *, size_t);
@@ -37,11 +38,13 @@ static int fail(char *error, size_t len, const char *message, int code) {
     return -1;
 }
 
-static void rate_control(NV_ENC_RC_PARAMS *rc, uint32_t bitrate, uint32_t fps) {
+static void rate_control(NanoWinNvenc *h, uint32_t bitrate) {
+    NV_ENC_RC_PARAMS *rc = &h->config.rcParams;
+    uint32_t fps = h->fps;
     if (fps == 0) {
         fps = 60;
     }
-    rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+    rc->rateControlMode = h->av1_lab ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
     rc->averageBitRate = bitrate;
     rc->maxBitRate = bitrate;
     rc->vbvBufferSize = bitrate / fps + (bitrate % fps != 0 ? 1u : 0u);
@@ -143,6 +146,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     uint32_t bitrate,
     uint32_t fps,
     uint32_t quality,
+    uint32_t av1_lab,
     char *error,
     size_t len
 ) {
@@ -159,6 +163,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     h->height = height;
     h->fps = fps == 0 ? 60 : fps;
     h->codec = codec;
+    h->av1_lab = codec == NANO_WIN_CODEC_AV1 && av1_lab;
 
     h->library = LoadLibraryW(L"nvEncodeAPI64.dll");
     if (!h->library) {
@@ -225,6 +230,11 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
                   quality == 2 ? NV_ENC_PRESET_P4_GUID :
                                  NV_ENC_PRESET_P2_GUID;
 
+    if (h->av1_lab) {
+        preset = quality == 0 ? NV_ENC_PRESET_P2_GUID :
+                 quality == 2 ? NV_ENC_PRESET_P4_GUID : NV_ENC_PRESET_P3_GUID;
+    }
+
     NV_ENC_PRESET_CONFIG defaults;
     memset(&defaults, 0, sizeof(defaults));
     defaults.version = NV_ENC_PRESET_CONFIG_VER;
@@ -246,7 +256,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     h->config.rcParams.lowDelayKeyFrameScale = 1;
     h->config.rcParams.multiPass =
         quality == 2 ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
-    rate_control(&h->config.rcParams, bitrate, h->fps);
+    rate_control(h, bitrate);
 
     int multi_ref = get_cap(h, codec_id, NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES);
     uint32_t refs = multi_ref ? 4u : 1u;
@@ -285,6 +295,13 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     } else if (codec == NANO_WIN_CODEC_AV1) {
         h->config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
         NV_ENC_CONFIG_AV1 *av1 = &h->config.encodeCodecConfig.av1Config;
+        if (h->av1_lab) {
+            // Analyze this picture at quarter resolution without queuing future pictures.
+            h->config.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+            h->config.rcParams.enableAQ = 1;
+            h->config.rcParams.aqStrength = 6;
+            av1->enableBitstreamPadding = 0;
+        }
         av1->idrPeriod = h->config.gopLength;
         av1->chromaFormatIDC = 1;
         av1->repeatSeqHdr = 1;
@@ -312,7 +329,7 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     h->params.encodeConfig = &h->config;
 
     status = h->api.nvEncInitializeEncoder(h->session, &h->params);
-    if (status != NV_ENC_SUCCESS && h->config.rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) {
+    if (status != NV_ENC_SUCCESS && !h->av1_lab && h->config.rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) {
         h->config.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         status = h->api.nvEncInitializeEncoder(h->session, &h->params);
     }
@@ -357,7 +374,7 @@ int nanoctl_win_nvenc_set_bitrate(NanoWinNvenc *h, uint32_t bitrate, char *error
     if (!h || !h->session) {
         return fail(error, len, "NVENC session is not initialized", 0);
     }
-    rate_control(&h->config.rcParams, bitrate, h->fps);
+    rate_control(h, bitrate);
     NV_ENC_RECONFIGURE_PARAMS reconfig;
     memset(&reconfig, 0, sizeof(reconfig));
     reconfig.version = NV_ENC_RECONFIGURE_PARAMS_VER;
