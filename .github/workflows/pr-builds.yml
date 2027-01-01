@@ -86,6 +86,7 @@ jobs:
           save-if: false
       - name: Exclude build outputs from Defender
         if: runner.os == 'Windows'
+        continue-on-error: true
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:CARGO_HOME
