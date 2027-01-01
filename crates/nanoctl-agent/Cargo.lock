@@ -927,7 +927,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
- "digest 0.11.3",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -1148,28 +1147,6 @@ checksum = "ecc8e1361066d91f5ffccff060a3c3be9c3ecde15be2959c1937595f7a82a9f8"
 dependencies = [
  "libc",
  "linux-raw-sys 0.9.4",
-]
-
-[[package]]
-name = "ed25519"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
-dependencies = [
- "signature",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
-dependencies = [
- "curve25519-dalek",
- "ed25519",
- "sha2",
- "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -2364,7 +2341,6 @@ dependencies = [
  "crossterm",
  "directories",
  "dispatch2",
- "ed25519-dalek",
  "embed-resource",
  "enigo",
  "fast_image_resize",
@@ -2372,7 +2348,6 @@ dependencies = [
  "hostname",
  "libc",
  "libloading",
- "nanoctl-update",
  "objc2",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -2419,19 +2394,6 @@ dependencies = [
  "xcb",
  "xkeysym",
  "yuv",
-]
-
-[[package]]
-name = "nanoctl-update"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "ed25519-dalek",
- "semver",
- "serde",
- "serde_json",
- "url",
 ]
 
 [[package]]
@@ -3881,12 +3843,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "signature"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
-
-[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4457,7 +4413,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]

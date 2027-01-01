@@ -5291,7 +5291,10 @@ pub fn run_smoke(
     if measure_psnr {
         encoder.enable_psnr_probe()?;
     }
-    let started_unix_seconds = crate::update::unix_time_now()?;
+    let started_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs();
     let started = Instant::now();
     let deadline = started + Duration::from_secs(seconds);
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(quality.max_fps));
