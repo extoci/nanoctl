@@ -382,7 +382,7 @@ mod tests {
         // This release waits for a key, so the host has not seen it.
         mouse.ui_event_queued(100);
         mouse.button(2, false, true);
-        assert_eq!(mouse.down_on_host(), [true, false, true]);
+        assert_eq!(mouse.down_on_host(), [true, false, true, false, false]);
     }
 
     fn session(capacity: usize) -> (SessionHandle, async_channel::Receiver<Command>) {
