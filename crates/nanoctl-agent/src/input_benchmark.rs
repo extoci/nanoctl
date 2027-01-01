@@ -65,7 +65,6 @@ impl Measurements {
 
 // Counters cover measured key/click phases only. Warmup and teardown cannot
 // satisfy a workload gate. Keep this independent of Win32 for negative controls.
-#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
 mod workload {
     use super::*;
     #[derive(Default)]
@@ -174,7 +173,6 @@ const DEADLINE: Duration = Duration::from_secs(3);
 
 // Keep correlation independent of Win32 so packet and timeout handling can be
 // tested without injecting input. This module is used only by the benchmark.
-#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
 mod raw_input_probe {
     use std::time::{Duration, Instant};
 
@@ -360,7 +358,6 @@ mod raw_input_probe {
 
 // Wheel probes are independent from relative-motion probes so a wheel packet
 // carrying no movement can still be correlated exactly by its raw wheel delta.
-#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
 mod wheel_input_probe {
     use std::time::{Duration, Instant};
 
@@ -423,7 +420,6 @@ mod wheel_input_probe {
     }
 }
 
-#[cfg(feature = "udp")]
 mod udp_load {
     use super::*;
     use crate::udp_transport::{PacketKind, UdpVideoSink, decode_packet, encode_packet};
@@ -465,7 +461,6 @@ mod udp_load {
     }
 
     #[derive(Default)]
-    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
     pub(super) struct Traffic {
         pub(super) sent: std::sync::atomic::AtomicU64,
         pub(super) received: std::sync::atomic::AtomicU64,
@@ -479,7 +474,6 @@ mod udp_load {
         elapsed_seconds: f64,
     }
 
-    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
     impl Traffic {
         pub(super) fn snapshot(&self) -> (std::time::Instant, u64, u64) {
             use std::sync::atomic::Ordering::Acquire;
@@ -511,7 +505,6 @@ mod udp_load {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "media"))]
 mod windows {
     use super::super::*;
     use super::raw_input_probe::{Packet as RawPacket, RawInputProbe, WheelInputProbe};

@@ -66,7 +66,7 @@ impl PcmSender {
     /// Returns a pre-allocated PCM buffer with capacity for one 20 ms stereo
     /// frame (`SAMPLES`), reusing recycled buffers from the consumer to avoid
     /// steady-state heap allocations on realtime capture callbacks.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn take_buffer(&self) -> Vec<i16> {
         let mut state = self.inner.lock_state();
         if let Some(mut buf) = state.spare.pop() {
@@ -739,7 +739,7 @@ fn take_pcm_frame(accumulator: &mut Vec<i16>) -> Option<Vec<i16>> {
 /// Zero-allocation frame extraction for realtime capture callbacks.
 /// When `accumulator.len() == SAMPLES` (the 48 kHz passthrough fast path),
 /// swaps the accumulator buffer with a recycled buffer in O(1) with zero copies.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn take_pcm_frame_pooled(
     accumulator: &mut Vec<i16>,
     mut take_spare: impl FnMut() -> Vec<i16>,

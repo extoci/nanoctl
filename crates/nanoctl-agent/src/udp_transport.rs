@@ -6664,7 +6664,7 @@ mod fec_benchmark;
 #[path = "udp_perf_benchmark.rs"]
 mod perf_benchmark;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows", feature = "media"))]
 #[path = "input_benchmark.rs"]
 mod input_benchmark;
 

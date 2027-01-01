@@ -1120,7 +1120,7 @@ impl LatestFrame {
 
     /// Drains the recycled pixel-buffer stash — (emit generation, buffer)
     /// pairs released by fully-dropped `CapturedFrame`s.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     fn take_recycled(&self) -> Vec<(u64, Vec<u8>)> {
         self.recycled
             .lock()
