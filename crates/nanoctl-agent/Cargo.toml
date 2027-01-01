@@ -63,6 +63,7 @@ name = "media_bench"
 required-features = ["media"]
 
 [dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false, optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
