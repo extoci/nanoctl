@@ -49,7 +49,10 @@ const STEP: i64 = 10_000;
 pub use crate::low_delay::Codec;
 #[path = "../../../labs/av2/pipe.rs"]
 mod av2;
-pub use av2::installed as av2_installed;
+pub fn av2_installed() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(av2::installed)
+}
 
 impl Codec {
     /// The session already removed unsupported and previously failed decoders.
@@ -239,7 +242,11 @@ fn decode_av2(
             w,
             h,
             Format::Nv12Video,
-            ColorInfo::default(),
+            // The host feeds limited-range BT.601 I420 to the raw plane API.
+            ColorInfo {
+                matrix: rune::native_surface::Matrix::Bt601,
+                ..ColorInfo::default()
+            },
             [y, uv],
         ));
         if out
@@ -401,9 +408,7 @@ impl Hardware {
             let transform = transform(codec)?;
             let attributes = transform.GetAttributes()?;
             if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                return Err(anyhow!(
-                    "The installed decoder does not use the graphics card"
-                ));
+                return Err(anyhow!("The installed decoder does not use the graphics card"));
             }
             // Show each picture as soon as it is ready instead of holding some back.
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -419,7 +424,10 @@ impl Hardware {
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
-            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            input.SetUINT32(
+                &MF_MT_INTERLACE_MODE,
+                MFVideoInterlace_Progressive.0 as u32,
+            )?;
             // The real size replaces this one as soon as the first picture arrives.
             input.SetUINT64(&MF_MT_FRAME_SIZE, 1920 << 32 | 1080)?;
             input.SetUINT64(&MF_MT_FRAME_RATE, 60 << 32 | 1)?;
@@ -631,7 +639,8 @@ fn subtype(codec: Codec) -> windows::core::GUID {
 unsafe fn transform(codec: Codec) -> Result<IMFTransform> {
     unsafe {
         if codec == Codec::H264
-            && let Ok(found) = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+            && let Ok(found) =
+                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
         {
             return Ok(found);
         }
@@ -713,10 +722,7 @@ mod tests {
 
     #[test]
     fn only_a_complete_picture_restarts_the_stream() {
-        assert!(starts_fresh(
-            Codec::H264,
-            &[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 1]
-        ));
+        assert!(starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x65, 1]));
         assert!(!starts_fresh(Codec::H264, &[0, 0, 0, 1, 0x41, 9]));
         assert!(starts_fresh(Codec::Hevc, &[0, 0, 1, 19 << 1, 1]));
         assert!(!starts_fresh(Codec::Hevc, &[0, 0, 1, 1 << 1, 1]));

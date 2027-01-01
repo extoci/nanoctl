@@ -1694,6 +1694,12 @@ async fn connect_once_with_direct_udp(
     let codec = codec_from_str(&ready_codec)
         .filter(|codec| codecs.contains(&codec_id(*codec)))
         .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
+    // A failed shader startup can close the stream before the decoder sees
+    // a packet. Keep AV2 out of automatic retries until the next manual connect.
+    #[cfg(windows)]
+    if codec == Codec::Av2 {
+        failed_codecs.record(codec);
+    }
     let _ = events.send(Event::ActiveCodec(codec_id(codec))).await;
     let notice = match (settings.codec.as_deref(), codec) {
         #[cfg(windows)]
