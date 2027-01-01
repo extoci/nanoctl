@@ -454,11 +454,7 @@ mod mac_send {
                 K_CG_MOUSE_BUTTON_CENTER,
                 Some(2),
             ),
-            (_, false) => (
-                K_CG_EVENT_OTHER_MOUSE_UP,
-                K_CG_MOUSE_BUTTON_CENTER,
-                Some(2),
-            ),
+            (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER, Some(2)),
         }
     }
 
@@ -663,30 +659,60 @@ mod mac_send {
 
             assert_eq!(tracker.next(Button::Left, true, p, t0), 1);
             assert_eq!(
-                tracker.next(Button::Left, false, p, t0 + std::time::Duration::from_millis(20)),
+                tracker.next(
+                    Button::Left,
+                    false,
+                    p,
+                    t0 + std::time::Duration::from_millis(20)
+                ),
                 1
             );
             assert_eq!(
-                tracker.next(Button::Left, true, p, t0 + std::time::Duration::from_millis(120)),
+                tracker.next(
+                    Button::Left,
+                    true,
+                    p,
+                    t0 + std::time::Duration::from_millis(120)
+                ),
                 2
             );
             assert_eq!(
-                tracker.next(Button::Left, false, p, t0 + std::time::Duration::from_millis(140)),
+                tracker.next(
+                    Button::Left,
+                    false,
+                    p,
+                    t0 + std::time::Duration::from_millis(140)
+                ),
                 2
             );
             assert_eq!(
-                tracker.next(Button::Left, true, p, t0 + std::time::Duration::from_millis(240)),
+                tracker.next(
+                    Button::Left,
+                    true,
+                    p,
+                    t0 + std::time::Duration::from_millis(240)
+                ),
                 3
             );
             // Moving beyond 5px resets click count to 1.
             let far = CGPoint { x: 240.0, y: 300.0 };
             assert_eq!(
-                tracker.next(Button::Left, true, far, t0 + std::time::Duration::from_millis(260)),
+                tracker.next(
+                    Button::Left,
+                    true,
+                    far,
+                    t0 + std::time::Duration::from_millis(260)
+                ),
                 1
             );
             // Exceeding the 500ms double-click interval resets click count to 1.
             assert_eq!(
-                tracker.next(Button::Left, true, far, t0 + std::time::Duration::from_millis(900)),
+                tracker.next(
+                    Button::Left,
+                    true,
+                    far,
+                    t0 + std::time::Duration::from_millis(900)
+                ),
                 1
             );
 
@@ -1469,6 +1495,45 @@ mod win_send {
         Ok(())
     }
 
+    /// The smallest wheel delta that the window under the pointer acts on. Many apps work out whole
+    /// lines or whole notches for each message and lose anything smaller. Windows itself sends its
+    /// touchpads' scrolling in steps of 1, 40 or 120, depending on what an app supports.
+    pub fn wheel_step(at: Option<(i32, i32)>) -> i32 {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{
+                CURSORINFO, GA_ROOT, GetAncestor, GetClassNameW, GetCursorInfo, WindowFromPoint,
+            },
+        };
+        const LINE: i32 = 40;
+        const NOTCH: i32 = 120;
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: every pointer is to a live local of the size that is passed along.
+        unsafe {
+            let known = GetCursorInfo(&mut cursor) != 0;
+            let point = at.map_or(cursor.ptScreenPos, |(x, y)| POINT { x, y });
+            let window = WindowFromPoint(point);
+            let smooth = [window, GetAncestor(window, GA_ROOT)]
+                .into_iter()
+                .any(|window| {
+                    let mut name = [0u16; 64];
+                    let len = GetClassNameW(window, name.as_mut_ptr(), name.len() as i32);
+                    super::scrolls_smoothly(&String::from_utf16_lossy(&name[..len.max(0) as usize]))
+                });
+            if smooth {
+                1
+            } else if known && cursor.flags == 0 {
+                // A game hides the cursor, and counts notches to switch weapons.
+                NOTCH
+            } else {
+                LINE
+            }
+        }
+    }
+
     /// Coalesced 2-axis wheel injection in one `SendInput` syscall when both
     /// horizontal and vertical trackpad deltas are non-zero.
     pub fn wheel_xy(units_x: i32, units_y: i32) -> Result<()> {
@@ -1645,10 +1710,10 @@ pub struct InputController {
     stateless_input_injection: std::sync::Arc<std::sync::Mutex<()>>,
     #[cfg(target_os = "macos")]
     mac_pointer_state: mac_send::MacPointerState,
-    #[cfg(not(target_os = "windows"))]
     scroll_remainder_x: f64,
-    #[cfg(not(target_os = "windows"))]
     scroll_remainder_y: f64,
+    #[cfg(target_os = "windows")]
+    scrolled_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2155,10 +2220,10 @@ impl InputController {
             stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(target_os = "macos")]
             mac_pointer_state: mac_send::MacPointerState::default(),
-            #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
-            #[cfg(not(target_os = "windows"))]
             scroll_remainder_y: 0.0,
+            #[cfg(target_os = "windows")]
+            scrolled_at: None,
         })
     }
 
@@ -2563,7 +2628,8 @@ impl InputController {
         }
         #[cfg(target_os = "windows")]
         {
-            win_send::move_abs_and_wheel_xy(x, y, wheel_units(delta_x), wheel_units(delta_y))
+            let (ux, uy) = self.wheel_steps(delta_x, delta_y, Some((x, y)));
+            win_send::move_abs_and_wheel_xy(x, y, ux, uy)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -2614,9 +2680,27 @@ impl InputController {
         }
     }
 
-    /// Wheel deltas arrive in pixels. On Windows they are sent as raw wheel
-    /// units so precision-trackpad deltas accumulate like real hardware
-    /// input; on macOS both axes coalesce into one direct
+    /// Turn a scroll in pixels into wheel units that the window under the pointer acts on.
+    #[cfg(target_os = "windows")]
+    fn wheel_steps(&mut self, dx: f64, dy: f64, at: Option<(i32, i32)>) -> (i32, i32) {
+        let now = std::time::Instant::now();
+        if self
+            .scrolled_at
+            .replace(now)
+            .is_none_or(|before| now - before > SCROLL_PAUSE)
+        {
+            // What a finished scroll left over must not delay or push the next one.
+            (self.scroll_remainder_x, self.scroll_remainder_y) = (0.0, 0.0);
+        }
+        let step = win_send::wheel_step(at);
+        (
+            wheel_units(&mut self.scroll_remainder_x, dx, step),
+            wheel_units(&mut self.scroll_remainder_y, dy, step),
+        )
+    }
+
+    /// Wheel deltas arrive in pixels. On Windows they become wheel units in
+    /// steps that the window can use; on macOS both axes coalesce into one direct
     /// `CGEventCreateScrollWheelEvent2` with current modifier flags.
     fn wheel_xy(&mut self, delta_x: f64, delta_y: f64) -> Result<()> {
         #[cfg(test)]
@@ -2636,8 +2720,7 @@ impl InputController {
         }
         #[cfg(target_os = "windows")]
         {
-            let ux = wheel_units(delta_x);
-            let uy = wheel_units(delta_y);
+            let (ux, uy) = self.wheel_steps(delta_x, delta_y, None);
             if ux != 0 || uy != 0 {
                 win_send::wheel_xy(ux, uy)?;
             }
@@ -2882,17 +2965,36 @@ fn display_pixel(value: f64, extent: u32, origin: i32) -> i32 {
 /// roughly 100 CSS pixels, and one notch is 120 wheel-delta units.
 const PIXELS_PER_NOTCH: f64 = 100.0;
 
+/// Browsers, the apps built on them, and Microsoft's modern apps move by any amount.
+#[cfg(target_os = "windows")]
+fn scrolls_smoothly(window_class: &str) -> bool {
+    window_class.starts_with("Chrome_")
+        || matches!(
+            window_class,
+            "MozillaWindowClass"
+                | "ApplicationFrameWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "WinUIDesktopWin32WindowClass"
+        )
+}
+
+/// A pause this long ends a scroll.
+#[cfg(target_os = "windows")]
+const SCROLL_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Converts a pixel scroll delta into raw wheel-delta units, bounded to
-/// twenty notches per event. Fractional units are kept so fine-grained
-/// trackpad deltas scroll smoothly instead of rounding to zero.
+/// twenty notches per event, in multiples of `step`. The remainder is carried
+/// into the next event, and rounding lets a short scroll move right away.
 #[cfg(any(target_os = "windows", test))]
-fn wheel_units(pixels: f64) -> i32 {
+fn wheel_units(remainder: &mut f64, pixels: f64, step: i32) -> i32 {
     if !pixels.is_finite() {
         return 0;
     }
-    (pixels * 120.0 / PIXELS_PER_NOTCH)
-        .round()
-        .clamp(-2_400.0, 2_400.0) as i32
+    let step = f64::from(step);
+    let due = (*remainder + pixels * 120.0 / PIXELS_PER_NOTCH).clamp(-2_400.0, 2_400.0);
+    let units = (due / step).round() * step;
+    *remainder = due - units;
+    units as i32
 }
 
 /// Accumulates pixel scroll deltas and reports how many whole notches are
@@ -3925,13 +4027,26 @@ mod tests {
     }
 
     #[test]
-    fn wheel_deltas_are_bounded_and_precise() {
-        assert_eq!(wheel_units(10_000.0), 2_400);
-        assert_eq!(wheel_units(-10_000.0), -2_400);
-        assert_eq!(wheel_units(f64::INFINITY), 0);
-        assert_eq!(wheel_units(100.0), 120);
-        assert_eq!(wheel_units(40.0), 48);
-        assert_eq!(wheel_units(1.0), 1);
+    fn trackpad_scrolling_comes_in_steps_an_app_can_use() {
+        let bounded = |pixels| wheel_units(&mut 0.0, pixels, 1);
+        assert_eq!((bounded(10_000.0), bounded(-10_000.0)), (2_400, -2_400));
+        assert_eq!(bounded(f64::INFINITY), 0);
+        // A mouse wheel's notch arrives whole and leaves nothing behind.
+        for step in [1, 40, 120] {
+            let mut left = 0.0;
+            assert_eq!(wheel_units(&mut left, 100.0, step), 120);
+            assert_eq!(left, 0.0);
+        }
+        // A trackpad's tiny deltas add up to the same distance at every step.
+        for step in [1, 40, 120] {
+            let (mut left, mut total) = (0.0, 0);
+            for _ in 0..100 {
+                let units = wheel_units(&mut left, 3.0, step);
+                assert_eq!(units % step, 0);
+                total += units;
+            }
+            assert_eq!(total, 360);
+        }
     }
 
     #[test]
@@ -4071,7 +4186,7 @@ mod tests {
             let displayed = display_pixel(coordinate, extent, origin);
             prop_assert!(displayed >= origin);
             prop_assert!(displayed <= origin.saturating_add(upper));
-            prop_assert!((-2_400..=2_400).contains(&wheel_units(scroll)));
+            prop_assert!((-2_400..=2_400).contains(&wheel_units(&mut 0.0, scroll, 1)));
             let mut remainder = 0.0;
             prop_assert!((-48..=48).contains(&accrued_notches(&mut remainder, scroll)));
         }

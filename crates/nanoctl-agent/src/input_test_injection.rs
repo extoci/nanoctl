@@ -97,10 +97,10 @@ impl InputController {
             stateless_input_injection: Arc::new(std::sync::Mutex::new(())),
             #[cfg(target_os = "macos")]
             mac_pointer_state: mac_send::MacPointerState::default(),
-            #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
-            #[cfg(not(target_os = "windows"))]
             scroll_remainder_y: 0.0,
+            #[cfg(target_os = "windows")]
+            scrolled_at: None,
         }
     }
 
