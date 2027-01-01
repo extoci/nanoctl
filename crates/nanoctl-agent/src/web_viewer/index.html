@@ -138,6 +138,7 @@
         text-overflow: ellipsis;
       }
       #input-actions,
+      #logging:not([hidden]),
       #keys {
         display: flex;
         flex-wrap: wrap;
@@ -306,6 +307,24 @@
           <button id="game">Game mouse</button>
           <button id="release">Release keys and mouse</button>
         </div>
+      </div>
+      <div id="logging" hidden>
+        <button
+          id="log"
+          aria-pressed="false"
+          title="Record every step of the stream, without keys, text or pixels"
+        >
+          Log everything
+        </button>
+        <button
+          id="bypass"
+          aria-pressed="false"
+          title="Ignore this screen's size and speed while recording"
+          hidden
+        >
+          Bypass limits
+        </button>
+        <button id="recording" hidden>Download last recording</button>
       </div>
     </aside>
     <main>

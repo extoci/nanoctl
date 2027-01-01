@@ -26,12 +26,31 @@ function measure(signal, done) {
   return () => cancelAnimationFrame(frame);
 }
 
+// The next visit starts with the same picture and mouse settings.
+export function rememberChoices() {
+  const selects = ["size", "fps", "bitrate", "scroll", "speed", "codec"].map((id) => $("#" + id));
+  for (const select of selects) {
+    const key = "nanoctl." + select.id;
+    try {
+      const saved = localStorage.getItem(key);
+      if ([...select.options].some((option) => option.value === saved)) select.value = saved;
+      select.addEventListener("change", () => localStorage.setItem(key, select.value));
+    } catch {
+      return; // Storage is blocked. Everything else works without it.
+    }
+  }
+}
+
 export function sessionControls(host, control, send, notify, signal) {
   const button = $("#settings");
   const display = $("#display");
   const output = $("#output");
   const options = { signal };
-  let timer, cancel, measured, previous;
+  let timer,
+    cancel,
+    measured,
+    previous,
+    bypass = false;
   function quality() {
     const limits = { type: "quality" };
     const maxFps = Number(fps.value) || measured;
@@ -49,6 +68,7 @@ export function sessionControls(host, control, send, notify, signal) {
       limits.maxHeight = Number(size.value);
       limits.maxWidth = Math.round((limits.maxHeight * 16) / 9);
     }
+    if (bypass) limits.unlimited = true;
     const json = JSON.stringify(limits);
     if (json !== previous) send(new TextEncoder().encode(json));
     previous = json;
@@ -120,6 +140,10 @@ export function sessionControls(host, control, send, notify, signal) {
     { once: true },
   );
   return (message) => {
+    if (message.type === "limits") {
+      bypass = message.bypass;
+      quality();
+    }
     if (message.type === "display") {
       display.value = message.selectedId;
       if (!message.accepted) notify("Could not switch displays.");

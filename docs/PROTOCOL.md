@@ -23,7 +23,8 @@ With control permission, you can use the keyboard, mouse and scroll wheel.
 **Controls** includes scroll speed, game mouse speed and **Release keys and mouse**.
 Use the shortcut buttons to switch apps or open Task Manager on Windows,
 or to switch apps, open Spotlight or show Force Quit on macOS.
-Select **Game mouse** for relative movement. Press Esc to release the pointer.
+Select **Game mouse** for relative movement. Press Esc to release the pointer,
+or hold it in full screen.
 On Windows the viewer displays the host cursor when the host sends it.
 
 If the host and browser support gamepads, select **Controllers** and press
@@ -49,7 +50,12 @@ The viewer uses host parity packets to recover missing video fragments before re
 **Controls** lets you select a display, host audio output, resolution, frame rate
 and bitrate. Fit window follows the available physical pixels after a 250 ms
 resize pause. Display rate uses the browser animation clock, up to 240 fps.
-Host limits always apply. No physical display mode is changed.
+Host limits always apply. No physical display mode is changed. The browser
+remembers these choices.
+
+Buttons and keys use the sequenced UDP copy when the host supports it. After a
+lost connection the page tries again seven times within about 30 seconds, unless
+the host ended the session.
 
 The page requests `web=1&udp=1&codecs=av1,hevc,h264&audio=1` on
 the existing WebSocket, with the codec list adjusted as described above.

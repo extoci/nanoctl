@@ -752,6 +752,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
             .route("/fec.js", get(viewer))
             .route("/controllers.js", get(viewer))
             .route("/dualsense.js", get(viewer))
+            .route("/recorder.js", get(viewer))
     } else {
         router
     };
@@ -792,6 +793,7 @@ async fn viewer(
         "/fec.js" => Some(include_str!("web_viewer/fec.js")),
         "/dualsense.js" => Some(include_str!("web_viewer/dualsense.js")),
         "/controllers.js" => Some(include_str!("web_viewer/controllers.js")),
+        "/recorder.js" => Some(include_str!("web_viewer/recorder.js")),
         _ => None,
     };
     if let Some(script) = script {
@@ -2953,6 +2955,7 @@ mod tests {
                 ("/fec.js", 200),
                 ("/controllers.js", 200),
                 ("/dualsense.js", 200),
+                ("/recorder.js", 200),
                 ("/v1/connect?web=1", 400),
             ] {
                 let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
