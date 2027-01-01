@@ -140,8 +140,12 @@ pub fn open(s: &mut State, tx: &mut Tx) {
         return;
     }
     (t.open, t.at, t.page, t.trouble) = (true, now, Page::Main, None);
-    if s.home.shared && !rune::is_headless() && t.asking.is_none() {
-        t.asking = Some(Job::run(|| labs(None)));
+    if !rune::is_headless() {
+        // Sharing can also be changed outside the app.
+        s.home.ask();
+        if s.home.shared && t.asking.is_none() {
+            t.asking = Some(Job::run(|| labs(None)));
+        }
     }
     tx.wake_after(Duration::ZERO);
 }

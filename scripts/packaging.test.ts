@@ -102,10 +102,14 @@ case "$1" in
     case "$2" in
       */dev.nanoctl.agent)
         [ -f "$HOME/registered" ] || exit 1
+        if [ -f "$HOME/leaving" ]; then rm "$HOME/leaving" "$HOME/registered" "$HOME/running"; fi
         if [ -f "$HOME/running" ]; then printf '\\tpid = 123\\n'; fi ;;
     esac ;;
-  bootout) rm -f "$HOME/registered" "$HOME/running" ;;
+  bootout)
+    if [ -f "$HOME/slow" ]; then : >"$HOME/leaving"; exit 36; fi
+    rm -f "$HOME/registered" "$HOME/running" ;;
   bootstrap|kickstart)
+    if [ -f "$HOME/leaving" ]; then exit 5; fi
     : >"$HOME/registered"
     "$HOME/.local/bin/nanoctl" --version >"$HOME/running" ;;
 esac`,
@@ -265,6 +269,15 @@ describeUnix("macOS app installer", () => {
     expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
     expect(await readdir(apps)).toEqual(["nanoctl.app"]);
     expect((await readdir(join(home, ".local/bin"))).toSorted()).toEqual(["nanoctl"]);
+  });
+
+  test("waits for a Mac host that launchd is still stopping", async () => {
+    const { home, app, environment, release } = await appFixture();
+    expect((await installUnix(environment, app)).exit).toBe(0);
+    await writeFile(join(home, "slow"), "");
+    await release("1.1.0");
+    expect((await installUnix({ ...environment, NANOCTL_UPDATE: "1" }, app)).exit).toBe(0);
+    expect(await Bun.file(join(home, "running")).text()).toBe("nanoctl 1.1.0\n");
   });
 
   test("refuses a different app version before stopping the Mac host", async () => {

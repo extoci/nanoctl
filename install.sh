@@ -244,13 +244,31 @@ restore_path() {
   fi
 }
 
+# launchd can return before the old host is gone, and refuses a new one until then.
+stop_launchd() {
+  launchctl bootout "$service_target" || :
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "$service_target" >/dev/null 2>&1 || return 0
+    sleep 1
+  done
+  return 1
+}
+
+start_launchd() {
+  for attempt in 1 2 3; do
+    launchctl bootstrap "$service_domain" "$service_path" && return 0
+    sleep 1
+  done
+  return 1
+}
+
 restore_install() {
   result=0
   if [ "$start_attempted" -eq 1 ]; then
     if [ "$platform" = linux ]; then
       systemctl --user stop nanoctl.service || result=1
     elif launchctl print "$service_target" >/dev/null 2>&1; then
-      launchctl bootout "$service_target" || result=1
+      stop_launchd || result=1
     fi
   fi
   if [ "$enable_attempted" -eq 1 ]; then
@@ -281,7 +299,7 @@ restore_install() {
     if [ "$platform" = linux ]; then
       systemctl --user start nanoctl.service || result=1
     elif ! launchctl print "$service_target" >/dev/null 2>&1; then
-      launchctl bootstrap "$service_domain" "$service_path" || result=1
+      start_launchd || result=1
     fi
   fi
   return "$result"
@@ -344,7 +362,7 @@ if [ "$platform" = linux ]; then
     systemctl --user stop nanoctl.service
   fi
 elif [ "$launchd_was_loaded" -eq 1 ]; then
-  launchctl bootout "$service_target"
+  stop_launchd || fail "the running nanoctl did not stop"
 fi
 
 files_changed=1
@@ -374,7 +392,7 @@ if [ "$platform" = linux ]; then
   systemctl --user start nanoctl.service
 else
   start_attempted=1
-  launchctl bootstrap "$service_domain" "$service_path"
+  start_launchd
   launchctl kickstart -k "$service_target"
 fi
 wait_for_service || fail "candidate service did not stay running"

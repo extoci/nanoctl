@@ -17,6 +17,8 @@ use std::{collections::BTreeMap, sync::mpsc};
 
 /// How often to look for computers again while the home screen is open.
 const REFRESH: f32 = 30.;
+/// An update, or signing in, opens the app before the host is back. Until then it is starting.
+const STARTING: f32 = 30.;
 /// More computers than this turn the tiles into a list.
 const TILES: usize = 3;
 const LIFT: f32 = 0.35;
@@ -93,8 +95,13 @@ pub struct Home {
     online: Vec<String>,
     search: Option<mpsc::Receiver<Option<Status>>>,
     searched_at: Option<f32>,
-    /// What the host said about sharing, asked at launch and after a change that failed.
+    /// What the host says about sharing. Asked again for as long as it isn't running.
     hosting: Option<Job<Option<Hosting>>>,
+    hosting_at: f32,
+    /// The host has answered that it runs.
+    running: bool,
+    /// Until when a host that should run may be missing.
+    starting: f32,
     /// A change to sharing on its way. Windows may be asking for permission.
     sharing: Option<Job<bool>>,
     /// Whether this computer is set up to be reached.
@@ -222,7 +229,8 @@ fn tidy(typed: &str, account: Option<&Account>, known: &[Computer]) -> Result<St
 
 impl Home {
     /// Restore the last session. Returns whether onboarding is already done.
-    pub fn restore(&mut self, f: &mut Flow) -> bool {
+    pub fn restore(&mut self, f: &mut Flow, now: f32) -> bool {
+        (self.hosting_at, self.starting) = (now, now + STARTING);
         self.saved = crate::store::load("home.json")
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
@@ -253,6 +261,7 @@ impl Home {
     pub fn share(&mut self, at_sign_in: Option<bool>) {
         if self.sharing.is_none() {
             self.error = None;
+            self.starting = 0.;
             self.sharing = Some(Job::run(move || match at_sign_in {
                 Some(on) => helper::share(on),
                 None => helper::stop_sharing(),
@@ -437,21 +446,16 @@ impl Home {
         }
         if let Some(reply) = self.hosting.as_ref().and_then(Job::poll) {
             self.hosting = None;
-            changed = true;
-            if let Some(now) = reply {
-                self.shared = now.running;
-                self.set_up |= now.set_up || now.running;
-                if now.running {
-                    f.startup_off = !now.at_sign_in;
-                }
-                if (self.saved.shared, self.saved.startup_off, self.saved.set_up)
-                    != (self.shared, f.startup_off, self.set_up)
-                {
-                    self.saved.set_up = self.set_up;
-                    (self.saved.shared, self.saved.startup_off) = (self.shared, f.startup_off);
+            self.hosting_at = now;
+            if let Some(hosting) = reply {
+                if self.heard(f, &hosting, now) {
                     self.save();
+                    changed = true;
                 }
             }
+        }
+        if idle && !rune::is_headless() && self.hosting_due(now) <= 0. {
+            self.ask();
         }
         if let Some(reply) = self.search.as_ref().and_then(answer) {
             self.search = None;
@@ -474,13 +478,50 @@ impl Home {
         changed
     }
 
-    /// Seconds until the next search is due.
+    /// Take in what the host says. Returns whether anything changed.
+    fn heard(&mut self, f: &mut Flow, hosting: &Hosting, now: f32) -> bool {
+        self.running = hosting.running;
+        if !hosting.running && self.shared && now < self.starting {
+            return false;
+        }
+        self.shared = hosting.running;
+        self.set_up |= hosting.set_up || hosting.running;
+        if hosting.running {
+            f.startup_off = !hosting.at_sign_in;
+        }
+        let new = (self.shared, f.startup_off, self.set_up);
+        if (self.saved.shared, self.saved.startup_off, self.saved.set_up) == new {
+            return false;
+        }
+        (self.saved.shared, self.saved.startup_off, self.saved.set_up) = new;
+        true
+    }
+
+    /// Ask the host whether this computer is shared right now.
+    pub fn ask(&mut self) {
+        if self.hosting.is_none() && self.sharing.is_none() {
+            self.hosting = Some(Job::run(helper::hosting));
+        }
+    }
+
+    /// Seconds until the host should be asked again. One that runs is left alone.
+    fn hosting_due(&self, now: f32) -> f32 {
+        if self.running || !self.set_up {
+            return REFRESH;
+        }
+        let every = if now < self.starting { 2. } else { REFRESH };
+        self.hosting_at + every - now
+    }
+
+    /// Seconds until the next search or question is due.
     pub fn wait(&self, now: f32) -> f32 {
         if self.search.is_some() || self.hosting.is_some() || self.sharing.is_some() {
             return 0.15;
         }
         self.searched_at
-            .map_or(0.15, |at| (at + REFRESH - now).clamp(0.15, REFRESH))
+            .map_or(0.15, |at| at + REFRESH - now)
+            .min(self.hosting_due(now))
+            .clamp(0.15, REFRESH)
     }
 
     pub fn moving(&self, now: f32) -> bool {
@@ -1142,6 +1183,30 @@ mod tests {
             url: on.then(|| format!("https://{dns}:7337")),
             dns,
         }
+    }
+
+    #[test]
+    fn a_host_that_is_still_starting_does_not_read_as_off() {
+        let (mut home, mut f) = (Home::default(), Flow::default());
+        let says = |running| Hosting {
+            running,
+            at_sign_in: running,
+            set_up: true,
+        };
+        (home.shared, home.set_up) = (true, true);
+        (home.saved.shared, home.saved.set_up) = (true, true);
+        home.starting = STARTING;
+        // The app reopens before the host does.
+        assert!(!home.heard(&mut f, &says(false), 1.));
+        assert!(home.shared && home.saved.shared);
+        assert!(home.hosting_due(1.) <= 2.);
+        home.heard(&mut f, &says(true), 5.);
+        assert!(home.shared && home.hosting_due(1e6) == REFRESH);
+        // One that never comes back is off, and is noticed when it does.
+        home.heard(&mut f, &says(false), STARTING + 1.);
+        assert!(!home.shared);
+        home.heard(&mut f, &says(true), 90.);
+        assert!(home.shared);
     }
 
     #[test]
