@@ -869,7 +869,7 @@ impl WindowsEncoder {
             }));
         };
         state.pool_pressure.reset();
-        gpu.convert_to_nv12_on(
+        gpu.convert_on(
             &encode_device,
             &surface.texture,
             (width, height),

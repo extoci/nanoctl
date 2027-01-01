@@ -145,6 +145,17 @@ computer** in the controls. The host keeps them in memory only. They need the
 same control permission as clipboard text. When a program copies text and a
 picture together, such as a spreadsheet, the text wins. Files are not shared.
 
+### 4:4:4 color (Windows, NVIDIA)
+
+Video normally stores one color for every four pixels, which blurs small colored
+text. With `full-color`, NVENC gets the original pixels and encodes HEVC 4:4:4.
+Use the Mac app with the same version or later and choose **HEVC**. Other apps and
+codecs keep 4:2:0, and so does a GPU that cannot encode 4:4:4.
+
+Compare red or blue text on a dark background with the Element off and on, then
+a fast game at your usual bitrate. In a **Log everything** recording, look for
+`full_color` in `NVENC HEVC session`, then compare `decode_us` and the encode time.
+
 ### DualSense (Windows, experimental)
 
 With this Lab, games on the host see a real DualSense instead of a DualShock 4,

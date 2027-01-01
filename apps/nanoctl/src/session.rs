@@ -1453,6 +1453,10 @@ async fn connect_once_with_direct_udp(
         if settings.codec.as_deref() == Some("av1") && offered.first() == Some(&"av1") {
             query.append_pair("softwareAv1", "1");
         }
+        // Hosts send 4:4:4 only when their Lab is on and HEVC is used.
+        if cfg!(target_os = "macos") {
+            query.append_pair("fullColor", "1");
+        }
         query.append_pair("audio", "1");
         if let Some(max_fps) = settings.max_fps {
             query.append_pair("maxFps", &max_fps.to_string());

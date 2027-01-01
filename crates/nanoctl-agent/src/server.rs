@@ -108,6 +108,9 @@ struct UdpOffer {
     cursor: bool,
     #[cfg_attr(not(feature = "svt-av1"), allow(dead_code))]
     software_av1: bool,
+    /// The viewer can show 4:4:4 HEVC.
+    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    full_color: bool,
     codecs: Vec<String>,
     audio: bool,
 }
@@ -146,12 +149,14 @@ fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
     let mut enabled = false;
     let mut cursor = false;
     let mut software_av1 = false;
+    let mut full_color = false;
     let mut codecs = Vec::new();
     let mut audio = true;
     for (key, value) in query?.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
             "cursor" => cursor = value == "1",
             "softwareAv1" => software_av1 = value == "1",
+            "fullColor" => full_color = value == "1",
             "udp" => enabled = matches!(value, "1" | "true"),
             "codecs" => {
                 codecs = query_decode(value)
@@ -170,6 +175,7 @@ fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
         codecs,
         audio,
         software_av1,
+        full_color,
     })
 }
 
@@ -1371,6 +1377,9 @@ async fn session(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     #[cfg(all(windows, feature = "media"))]
+    let full_color = udp_offer.as_ref().is_some_and(|o| o.full_color)
+        && crate::labs::active().contains(crate::labs::FULL_COLOR);
+    #[cfg(all(windows, feature = "media"))]
     let mut cursor = udp_offer
         .as_ref()
         .filter(|o| o.cursor)
@@ -1389,7 +1398,12 @@ async fn session(
         )
         .await
         {
-            Ok(session) => {
+            #[cfg_attr(not(all(windows, feature = "media")), allow(unused_mut))]
+            Ok(mut session) => {
+                #[cfg(all(windows, feature = "media"))]
+                {
+                    session.full_color = full_color;
+                }
                 session.seed_viewer_limits(startup_limits);
                 udp_session = Some(session);
                 #[cfg(all(feature = "media", feature = "udp"))]
@@ -1787,7 +1801,12 @@ async fn session(
                     )
                     .await
                     {
-                        Ok(session) => {
+                        #[cfg_attr(not(all(windows, feature = "media")), allow(unused_mut))]
+                        Ok(mut session) => {
+                            #[cfg(all(windows, feature = "media"))]
+                            {
+                                session.full_color = full_color;
+                            }
                             let mut limits = udp_start_viewer_limits(&message);
                             limits.max_fps = limits.max_fps.or(startup_limits.max_fps);
                             limits.max_bitrate_kbps = limits.max_bitrate_kbps.or(startup_limits.max_bitrate_kbps);

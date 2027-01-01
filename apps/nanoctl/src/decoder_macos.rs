@@ -11,7 +11,7 @@ use core_foundation::{
 use core_video::pixel_buffer::{
     CVPixelBuffer, CVPixelBufferRef, CVPixelBufferRetain, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use smallvec::SmallVec;
 use std::time::{Duration, Instant};
@@ -506,19 +506,24 @@ impl OutputOrder {
         true
     }
 }
+#[allow(non_upper_case_globals)] // CoreVideo's names.
 fn validate_pixel_buffer(pixel: &CVPixelBuffer) -> Result<(), &'static str> {
-    if pixel.get_pixel_format() != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
-        return Err("unexpected pixel format");
-    }
-    if !pixel.is_planar() || pixel.get_plane_count() < 2 {
+    let planar = match pixel.get_pixel_format() {
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => true,
+        kCVPixelFormatType_32BGRA => false,
+        _ => return Err("unexpected pixel format"),
+    };
+    if planar && (!pixel.is_planar() || pixel.get_plane_count() < 2) {
         return Err("missing bi-planar layout");
     }
-    if pixel.get_width() == 0
-        || pixel.get_height() == 0
-        || pixel.get_width_of_plane(0) == 0
-        || pixel.get_height_of_plane(0) == 0
-        || pixel.get_width_of_plane(1) == 0
-        || pixel.get_height_of_plane(1) == 0
+    if pixel.get_width() == 0 || pixel.get_height() == 0 {
+        return Err("empty dimensions");
+    }
+    if planar
+        && (pixel.get_width_of_plane(0) == 0
+            || pixel.get_height_of_plane(0) == 0
+            || pixel.get_width_of_plane(1) == 0
+            || pixel.get_height_of_plane(1) == 0)
     {
         return Err("empty plane dimensions");
     }
@@ -1137,6 +1142,17 @@ impl ParameterSets {
         }
     }
 
+    /// The range extensions profile, which nanoctl hosts only use for 4:4:4.
+    fn full_color(&self, codec: Codec) -> bool {
+        // general_profile_idc is the low five bits after the NAL header and one byte of ids.
+        codec == Codec::Hevc
+            && self
+                .sps
+                .as_ref()
+                .and_then(|sps| sps.get(3))
+                .is_some_and(|byte| byte & 0x1f == 4)
+    }
+
     fn ordered_slices(&self, codec: Codec) -> Vec<&[u8]> {
         match codec {
             Codec::H264 => [self.sps.as_deref(), self.pps.as_deref()]
@@ -1496,13 +1512,18 @@ impl Decoder {
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
         let record = &*self.callback_record as *const OutputCallbackRecord;
         let decoder_spec = decoder_specification(self.codec);
-        // Request IOSurface + Metal-compatible full-range NV12 buffers for zero-copy drawing.
+        // Request IOSurface + Metal-compatible buffers for zero-copy drawing. NV12 would throw
+        // away the extra color of a 4:4:4 stream, and the renderer has no planar 4:4:4.
+        let pixel_format = if self.parameters.full_color(self.codec) {
+            kCVPixelFormatType_32BGRA
+        } else {
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        };
         let empty_iosurface_props: CFDictionary<CFString, CFType> =
             CFDictionary::from_CFType_pairs(&[]);
         let attributes = unsafe {
             let pixel_fmt_key = CFString::wrap_under_get_rule(kCVPixelBufferPixelFormatTypeKey);
-            let pixel_fmt_val =
-                CFNumber::from(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32).as_CFType();
+            let pixel_fmt_val = CFNumber::from(pixel_format as i32).as_CFType();
             let iosurface_key = CFString::wrap_under_get_rule(kCVPixelBufferIOSurfacePropertiesKey);
             let metal_key = CFString::wrap_under_get_rule(kCVPixelBufferMetalCompatibilityKey);
             CFDictionary::from_CFType_pairs(&[

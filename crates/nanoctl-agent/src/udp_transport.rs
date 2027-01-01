@@ -2997,6 +2997,9 @@ pub struct UdpHostSession {
     token: u64,
     codec: VideoCodec,
     pub(crate) allow_software_av1: bool,
+    /// The viewer can show 4:4:4 and the Lab is on.
+    #[cfg(feature = "media")]
+    pub(crate) full_color: bool,
     audio_available: bool,
     last_activity_ms: Arc<AtomicU64>,
     roam_count: Arc<AtomicU64>,
@@ -3606,6 +3609,8 @@ impl UdpHostSession {
             token,
             codec,
             allow_software_av1,
+            #[cfg(feature = "media")]
+            full_color: false,
             audio_available,
             last_activity_ms,
             roam_count,

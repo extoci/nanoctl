@@ -147,7 +147,7 @@ int nanoctl_win_nvenc_probe(void) {
 
 NanoWinNvenc *nanoctl_win_nvenc_open(
     void *d3d11_device,
-    void *d3d11_nv12_texture,
+    void *d3d11_texture,
     uint32_t codec,
     uint32_t h264_high,
     uint32_t width,
@@ -157,11 +157,12 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     uint32_t quality,
     uint32_t av1_lab,
     uint32_t events,
+    uint32_t full_color,
     char *error,
     size_t len
 ) {
-    if (!d3d11_device || !d3d11_nv12_texture) {
-        fail(error, len, "D3D11 device and NV12 texture are required", 0);
+    if (!d3d11_device || !d3d11_texture) {
+        fail(error, len, "D3D11 device and input texture are required", 0);
         return NULL;
     }
     NanoWinNvenc *h = (NanoWinNvenc *)calloc(1, sizeof(*h));
@@ -229,6 +230,12 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
         goto failed;
     }
 
+    if (full_color && (codec != NANO_WIN_CODEC_HEVC ||
+                       !get_cap(h, codec_id, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE))) {
+        fail(error, len, "NVENC cannot encode 4:4:4 with this codec", (int)codec);
+        goto failed;
+    }
+
     int max_w = get_cap(h, codec_id, NV_ENC_CAPS_WIDTH_MAX);
     int max_h = get_cap(h, codec_id, NV_ENC_CAPS_HEIGHT_MAX);
     if ((max_w > 0 && (int)width > max_w) || (max_h > 0 && (int)height > max_h)) {
@@ -289,10 +296,11 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
         h264->h264VUIParameters.transferCharacteristics = 13;
         h264->h264VUIParameters.colourMatrix = 6;
     } else if (codec == NANO_WIN_CODEC_HEVC) {
-        h->config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        h->config.profileGUID =
+            full_color ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         NV_ENC_CONFIG_HEVC *hevc = &h->config.encodeCodecConfig.hevcConfig;
         hevc->idrPeriod = h->config.gopLength;
-        hevc->chromaFormatIDC = 1;
+        hevc->chromaFormatIDC = full_color ? 3 : 1;
         hevc->repeatSPSPPS = 1;
         hevc->disableSPSPPS = 0;
         hevc->maxNumRefFramesInDPB = refs;
@@ -362,12 +370,13 @@ NanoWinNvenc *nanoctl_win_nvenc_open(
     reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
     reg.width = width;
     reg.height = height;
-    reg.resourceToRegister = d3d11_nv12_texture;
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.resourceToRegister = d3d11_texture;
+    // NVENC converts BGRA itself, with the matrix and range set above.
+    reg.bufferFormat = full_color ? NV_ENC_BUFFER_FORMAT_ARGB : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     status = h->api.nvEncRegisterResource(h->session, &reg);
     if (status != NV_ENC_SUCCESS) {
-        fail(error, len, "nvEncRegisterResource (D3D11 NV12) failed", (int)status);
+        fail(error, len, "nvEncRegisterResource (D3D11) failed", (int)status);
         goto failed;
     }
     h->registered_input = reg.registeredResource;

@@ -55,6 +55,9 @@ pub(crate) const CAPTURE_ON_DEMAND: &str = "capture-on-demand";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DISPLAY_SYNC: &str = "display-sync";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const FULL_COLOR: &str = "full-color";
+
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
@@ -105,6 +108,14 @@ static ELEMENTS: &[Element] = &[
         title: "Time frames to the viewer’s screen",
         description: "Send each frame so it arrives shortly before the viewer’s screen refreshes. This can reduce stutter and delay. Needs the Mac app on this version or later.",
         tradeoff: "Uneven networks leave less to gain. The timing adjusts for a few seconds after a stream starts.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: FULL_COLOR,
+        title: "Sharper colored text (4:4:4)",
+        description: "Send the color of every pixel, so small colored text and thin lines stay crisp. Needs an NVIDIA GPU here and the Mac app. Choose HEVC in the viewer.",
+        tradeoff: "Uses more of the bitrate for color, so fast games can look worse. Encoding and decoding take longer.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
