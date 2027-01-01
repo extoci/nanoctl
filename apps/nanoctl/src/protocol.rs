@@ -242,6 +242,9 @@ pub enum ServerMessage {
     },
     #[serde(rename = "clipboard")]
     Clipboard { text: String },
+    /// The other computer copied a picture. It has to be fetched.
+    #[serde(rename = "clipboard-image")]
+    ClipboardImage {},
     #[serde(rename = "udp-feedback")]
     UdpFeedback { base64: String },
     #[serde(rename = "end")]

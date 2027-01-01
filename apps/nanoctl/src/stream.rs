@@ -31,6 +31,8 @@ pub enum Update {
         /// Its screens, as id and name.
         displays: Vec<(String, String)>,
         sound: bool,
+        /// Whether its clipboard takes pictures too.
+        images: bool,
         /// Whether it can log everything while connected.
         records: bool,
         /// Whether it can ignore the limits while it does.
@@ -48,6 +50,8 @@ pub enum Update {
     /// It is over.
     Ended(String),
     Clipboard(String),
+    /// It copied a picture, which the helper has to fetch.
+    ClipboardImage,
     Stats(String),
     Timing(String),
 }
@@ -726,6 +730,11 @@ async fn run(
                         .map(|display| (display.id.clone(), display.name.clone()))
                         .collect(),
                     sound: host.audio_available(),
+                    images: host
+                        .capabilities
+                        .labs
+                        .iter()
+                        .any(|lab| lab == "advanced-clipboard"),
                     os: host.platform.unwrap_or_default(),
                 })
             }
@@ -775,6 +784,7 @@ async fn run(
                 out.send(Update::Dropped(reason));
             }
             Event::ClipboardText(text) => out.send(Update::Clipboard(text)),
+            Event::ClipboardImage => out.send(Update::ClipboardImage),
             Event::Cursor(pos, image) => out.send(Update::Cursor(pos, image)),
             Event::ActiveCodec(codec) => out.send(Update::ActiveCodec(codec)),
             Event::EncoderNotice(notice) => out.send(Update::EncoderNotice(notice)),
@@ -977,6 +987,7 @@ async fn run(
             ("2".into(), "Second screen".into()),
         ],
         sound: true,
+        images: true,
         records: true,
         bypasses: true,
         shares: true,

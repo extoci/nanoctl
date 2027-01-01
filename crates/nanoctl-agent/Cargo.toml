@@ -36,6 +36,7 @@ media = [
   "capture",
   "dep:libloading",
   "dep:arboard",
+  "dep:png",
   "dep:cpal",
   "dep:enigo",
   "dep:opus",
@@ -65,7 +66,8 @@ required-features = ["media"]
 [dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"
-arboard = { version = "3.6", default-features = false, optional = true }
+arboard = { version = "3.6", default-features = false, features = ["image-data"], optional = true }
+png = { version = "0.18", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
@@ -199,6 +201,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
   "Win32_UI_HiDpi",
   "Win32_System_Console",
+  "Win32_System_DataExchange",
   "Win32_System_Registry",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",

@@ -172,6 +172,8 @@ mod bench_content;
 mod capture_gate;
 #[cfg(any(feature = "media", test))]
 mod clipboard;
+#[cfg(feature = "media")]
+mod clipboard_image;
 #[cfg(feature = "udp")]
 mod codec;
 mod config;

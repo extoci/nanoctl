@@ -36,6 +36,8 @@ const ANSWER: f32 = 6.;
 const WIDE: f32 = PANEL - 32.;
 /// The host repeats held keys itself. This only tells it the key is still down.
 const HOLD_ALIVE: f32 = 1.;
+/// How long a paste waits for its picture before it goes without one.
+const IMAGE_WAIT: f32 = 10.;
 /// Give the clipboard a head start on the paste that uses it.
 const PASTE_WAIT: f32 = 0.08;
 const PIXELS_PER_NOTCH: f64 = 100.;
@@ -136,6 +138,10 @@ pub struct Viewer {
     encoder_notice: Option<(&'static str, f32)>,
     full_screen: bool,
     sent_clipboard: Option<String>,
+    images: bool,
+    /// A picture on its way to the other computer, and whether the button asked for it.
+    push: Option<(Job<bool>, bool)>,
+    pull: Option<Job<bool>>,
     #[cfg(any(target_os = "macos", windows))]
     game: Game,
 }
@@ -433,6 +439,9 @@ impl Viewer {
             encoder_notice: None,
             full_screen: false,
             sent_clipboard: None,
+            images: false,
+            push: None,
+            pull: None,
             #[cfg(any(target_os = "macos", windows))]
             game: Game::default(),
         }
@@ -619,12 +628,14 @@ impl Viewer {
                     os,
                     displays,
                     sound,
+                    images,
                     records,
                     bypasses,
                     shares,
                 } => {
                     self.records = records;
                     self.bypasses = bypasses;
+                    self.images = images;
                     self.shares = shares;
                     self.target.os = os;
                     self.displays = displays;
@@ -698,6 +709,13 @@ impl Viewer {
                     self.choices.picture.unlimited &= log == Log::On;
                     self.log = (log, now);
                 }
+                Update::ClipboardImage => {
+                    if self.choices.copy_back {
+                        // The next paste must not think the old text is still there.
+                        self.sent_clipboard = None;
+                        self.pull = self.image_job("pull-image");
+                    }
+                }
                 Update::Clipboard(text) => {
                     if self.choices.copy_back {
                         self.copied = Some(text);
@@ -750,6 +768,19 @@ impl Viewer {
             self.did = None;
             changed = true;
         }
+        if self.pull.as_ref().is_some_and(|job| job.poll().is_some()) {
+            self.pull = None;
+        }
+        if let Some((job, button)) = &self.push
+            && let Some(sent) = job.poll()
+        {
+            if *button {
+                self.did = Some((if sent { "clipboard" } else { "no-clipboard" }, now));
+            }
+            self.push = None;
+            changed = true;
+            self.paste_now();
+        }
         if let Some((at, _)) = &self.input.paste
             && now >= *at
         {
@@ -781,6 +812,11 @@ impl Viewer {
         };
     }
 
+    fn image_job(&self, what: &'static str) -> Option<Job<bool>> {
+        let base = self.stream.as_ref().and_then(Stream::base)?;
+        Some(Job::run(move || helper::ask(&[what, &base], &[]).is_some()))
+    }
+
     fn paste_now(&mut self) {
         if let Some((_, keys)) = self.input.paste.take() {
             for key in keys {
@@ -806,13 +842,16 @@ impl Viewer {
         let paste = self.input.paste.as_ref().map(|(at, _)| (at - now).max(0.));
         let watching = self.report.is_some()
             || self.fetch.is_some()
+            || self.pull.is_some()
             || self.did.is_some()
             || matches!(self.log.0, Log::Starting | Log::Saving);
         let until = self
             .encoder_notice
             .map(|(_, at)| at - now)
             .filter(|delay| *delay > 0.);
-        paste.or(watching.then_some(0.2)).or(until)
+        // Paste as soon as the picture is there.
+        let pushing = self.push.is_some().then_some(0.02);
+        pushing.or(paste).or(watching.then_some(0.2)).or(until)
     }
 
     pub fn done(&self, now: f32) -> bool {
@@ -1008,6 +1047,11 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
                 if paste && key.pressed && !key.repeat {
                     v.input.paste = Some((now + PASTE_WAIT, vec![bytes]));
                     tx.wake_after(std::time::Duration::from_secs_f32(PASTE_WAIT));
+                } else if v.push.is_some()
+                    && let Some((_, keys)) = &mut v.input.paste
+                {
+                    // Letting go of the shortcut must not paste before the picture is there.
+                    keys.push(bytes);
                 } else {
                     // Nothing may overtake a paste that is still waiting.
                     v.paste_now();
@@ -1143,7 +1187,7 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
 
 /// The clipboard only leaves this computer when the user pastes into the other one.
 fn paste_to(tx: &mut Tx) {
-    tx.read_clipboard(|s: &mut State, clipboard, _| {
+    tx.read_clipboard(|s: &mut State, clipboard, tx| {
         let Some(v) = &mut s.viewer else { return };
         let text = clipboard.text();
         if !text.is_empty()
@@ -1152,6 +1196,17 @@ fn paste_to(tx: &mut Tx) {
         {
             stream.send_clipboard(text.to_owned());
             v.sent_clipboard = Some(text.to_owned());
+        } else if text.is_empty()
+            && v.images
+            && v.input.paste.is_some()
+            && let Some(job) = v.image_job("push-image")
+        {
+            if let Some((at, _)) = &mut v.input.paste {
+                *at = tx.clock() as f32 + IMAGE_WAIT;
+            }
+            v.push = Some((job, false));
+            v.sent_clipboard = None;
+            tx.wake_after(std::time::Duration::ZERO);
         }
     });
 }
@@ -1450,8 +1505,12 @@ fn panel(x: f32, h: f32, v: &Viewer) -> El {
         ))
         .child(action(
             "clipboard",
-            if did(v, "clipboard") {
+            if v.push.as_ref().is_some_and(|(_, button)| *button) {
+                "Sending…"
+            } else if did(v, "clipboard") {
                 "Sent"
+            } else if did(v, "no-clipboard") && v.images {
+                "Nothing to send yet"
             } else if did(v, "no-clipboard") {
                 "No text copied yet"
             } else {
@@ -1957,6 +2016,14 @@ fn send_clipboard(tx: &mut Tx) {
             stream.send_clipboard(text.to_owned());
             v.sent_clipboard = Some(text.to_owned());
             sent = true;
+        } else if v.images
+            && v.push.is_none()
+            && let Some(job) = v.image_job("push-image")
+        {
+            v.push = Some((job, true));
+            v.sent_clipboard = None;
+            tx.wake_after(std::time::Duration::ZERO);
+            return;
         }
         done(s, tx, if sent { "clipboard" } else { "no-clipboard" });
     });

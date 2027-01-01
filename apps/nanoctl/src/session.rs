@@ -94,6 +94,7 @@ pub enum Event {
         reconnecting: bool,
     },
     ClipboardText(String),
+    ClipboardImage,
     AudioOutputs(Vec<AudioOutput>, Option<String>),
     /// The recording the host is making, if any.
     Recording(Option<u64>),
@@ -1676,6 +1677,7 @@ async fn connect_once_with_direct_udp(
                         | ServerMessage::Route { .. }
                         | ServerMessage::DirectAnswer(_)
                         | ServerMessage::Clipboard { .. }
+                        | ServerMessage::ClipboardImage {}
                         | ServerMessage::Cursor { .. }
                         | ServerMessage::Av1Encoder { .. }
                         | ServerMessage::Recording { .. }
@@ -2229,6 +2231,9 @@ async fn connect_once_with_direct_udp(
                         match server {
                             ServerMessage::Clipboard { text } => {
                                 let _ = events.try_send(Event::ClipboardText(text));
+                            }
+                            ServerMessage::ClipboardImage {} => {
+                                let _ = events.try_send(Event::ClipboardImage);
                             }
                             ServerMessage::UdpFeedback { base64 } => {
                                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(base64) {

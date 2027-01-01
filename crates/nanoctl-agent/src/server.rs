@@ -642,6 +642,103 @@ pub fn valid_origin(headers: &HeaderMap, tls: bool, serve: bool) -> bool {
         || (serve && (origin == format!("https://{host}") || origin == format!("http://{host}")))
 }
 
+#[cfg(feature = "media")]
+fn clipboard_routes() -> Router<Arc<ServerState>> {
+    use crate::clipboard_image::{MAX_BYTES, PATH};
+    Router::new().route(
+        PATH,
+        get(offered_image)
+            .put(receive_image)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BYTES)),
+    )
+}
+
+#[cfg(not(feature = "media"))]
+fn clipboard_routes() -> Router<Arc<ServerState>> {
+    Router::new()
+}
+
+/// Pictures need the permission that clipboard text needs, and the Lab.
+#[cfg(feature = "media")]
+async fn may_share_images(
+    state: &ServerState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    tls: bool,
+) -> Result<(), Response> {
+    let features = &state.config.features;
+    if !crate::labs::active().contains(crate::labs::CLIPBOARD)
+        || !features.clipboard
+        || !features.remote_input
+    {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    match state.authenticate(peer, headers, false, tls).await {
+        Ok((_, true)) => Ok(()),
+        Ok((identity, false)) => Err(forbidden(anyhow::anyhow!(
+            "identity={}: the clipboard requires control permission",
+            identity.login
+        ))),
+        Err(error) => Err(forbidden(error)),
+    }
+}
+
+#[cfg(feature = "media")]
+async fn offered_image(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(refused) = may_share_images(&state, peer, &headers, tls).await {
+        return refused;
+    }
+    match crate::clipboard_image::offered() {
+        Some(image) => (
+            [
+                (header::CONTENT_TYPE, "image/png".to_owned()),
+                (header::ETAG, format!("\"{}\"", image.id)),
+            ],
+            image.png,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "no picture copied\n").into_response(),
+    }
+}
+
+#[cfg(feature = "media")]
+async fn receive_image(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(refused) = may_share_images(&state, peer, &headers, tls).await {
+        return refused;
+    }
+    let unpacked =
+        tokio::task::spawn_blocking(move || crate::clipboard_image::Image::unpack(&body)).await;
+    let image = match unpacked {
+        Ok(Ok(image)) => image,
+        Ok(Err(error)) => {
+            return (StatusCode::BAD_REQUEST, format!("{error:#}\n")).into_response();
+        }
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}\n")).into_response();
+        }
+    };
+    let Some(clipboard) = crate::clipboard::backend() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no clipboard\n").into_response();
+    };
+    // The viewer pastes as soon as this answers.
+    if clipboard.set_image(image).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::CONFLICT, "the clipboard is busy\n").into_response()
+    }
+}
+
 pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
     let router = Router::new();
     #[cfg(feature = "web-viewer")]
@@ -669,6 +766,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
         )
         .route("/v1/diagnostics/recordings", get(recordings))
         .route("/v1/diagnostics/recordings/{id}/{from}", get(recording))
+        .merge(clipboard_routes())
         .route("/v1/hosts", get(hosts))
         .route("/v1/connect", get(connect))
         .with_state(state)
