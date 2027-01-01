@@ -134,6 +134,7 @@ pub struct Viewer {
     cursor_image: Option<(rune::Pixels, [f32; 2], f32, f32)>,
     active_codec: Option<&'static str>,
     wheel_remainder: (f64, f64),
+    heading: Heading,
     stats: Option<String>,
     timing: Option<String>,
     encoder_notice: Option<(&'static str, f32)>,
@@ -436,6 +437,7 @@ impl Viewer {
             cursor_image: None,
             active_codec: None,
             wheel_remainder: (0., 0.),
+            heading: Heading::default(),
             stats: None,
             timing: None,
             encoder_notice: None,
@@ -970,6 +972,37 @@ pub fn poll(s: &mut State, now: f32, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Where a trackpad scroll is going. Fingers never move perfectly straight, and macOS hides that
+/// inside its own scroll views. Windows would also scroll sideways, or not at all where it can't.
+#[derive(Default)]
+struct Heading {
+    across: f64,
+    along: f64,
+    at: f64,
+}
+
+impl Heading {
+    fn straighten(&mut self, dx: f64, dy: f64, now: f64) -> (f64, f64) {
+        if now - self.at > 0.25 {
+            (self.across, self.along) = (0., 0.);
+        }
+        self.at = now;
+        // The last few events decide, so a scroll can still turn a corner.
+        self.across = self.across * 0.85 + dx.abs();
+        self.along = self.along * 0.85 + dy.abs();
+        let (x, y) = (self.across, self.along);
+        let starting = x + y < 8.;
+        if x < y * 0.6 || starting && x < y * 2. {
+            (0., dy)
+        } else if y < x * 0.6 || starting {
+            (dx, 0.)
+        } else {
+            // Clearly diagonal, such as moving around a map.
+            (dx, dy)
+        }
+    }
+}
+
 /// Input goes to the other computer straight from the window, before any layout or drawing.
 pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool {
     let now = tx.clock() as f32;
@@ -1145,6 +1178,14 @@ pub fn on_window_event(s: &mut State, event: &WindowEvent, tx: &mut Tx) -> bool 
                 _ => return true,
             };
             if !dx.is_finite() || !dy.is_finite() || (dx == 0. && dy == 0.) {
+                return true;
+            }
+            let (dx, dy) = if matches!(delta, WheelDelta::Points { .. }) {
+                v.heading.straighten(dx, dy, tx.clock())
+            } else {
+                (dx, dy)
+            };
+            if dx == 0. && dy == 0. {
                 return true;
             }
             let speed = f64::from(v.choices.scroll_speed) / 100.;
@@ -2214,6 +2255,30 @@ fn chord(s: &mut State, keys: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slightly_angled_scrolls_go_straight() {
+        let scroll = |dx: f64, dy: f64| {
+            let mut heading = Heading::default();
+            (0..40).fold((0., 0.), |(x, y), i| {
+                let step = heading.straighten(dx, dy, 1. + f64::from(i) / 120.);
+                (x + step.0, y + step.1)
+            })
+        };
+        // 25 degrees off is still a straight scroll, and none of it is lost.
+        assert_eq!(scroll(2., 4.), (0., 160.));
+        assert_eq!(scroll(4., -2.), (160., 0.));
+        // A real diagonal stays one.
+        let (x, y) = scroll(4., 4.);
+        assert!(x > 140. && y == 160.);
+        // A sideways wobble as the fingers land does not decide the whole scroll.
+        let mut heading = Heading::default();
+        assert_eq!(heading.straighten(1., 1., 1.), (0., 1.));
+        assert_eq!(heading.straighten(1., 6., 1.01), (0., 6.));
+        // Turning a corner works without lifting the fingers.
+        let turned = (0..20).map(|i| heading.straighten(6., 0., 1.02 + f64::from(i) / 120.));
+        assert_eq!(turned.last(), Some((6., 0.)));
+    }
 
     #[test]
     fn continuous_resize_commits_once_after_the_last_event() {
