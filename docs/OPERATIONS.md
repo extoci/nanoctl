@@ -67,19 +67,20 @@ the installer from [Setup](SETUP.md).
 ## Direct connection
 
 Tailscale sends traffic through a relay when it cannot find a direct path. This
-is common on mobile data and adds delay. The iPhone app then looks for its own
-encrypted path to the host.
+is common on mobile data and adds delay. The iPhone, Mac and Windows apps then
+look for their own encrypted path to the host.
 
 The session starts on Tailscale. It moves about five seconds later if a direct
 path works and is at least 10% faster. The stats overlay then shows
-`direct, outside tailnet`. It returns to Tailscale within a few seconds if the
-path drops or the phone changes network.
+`direct, outside tailnet` on iPhone and `Direct` on Mac and Windows. It returns to Tailscale within a few seconds if the
+path drops or the device changes network.
 
 Each device asks Cloudflare for its public address, and Google if that is not
 enough. They see the address, not your screen, input, or keys. Nothing is asked
 when Tailscale already has a direct path. Tailscale ACLs do not filter this
 path, but it still needs an authorized session. Some mobile networks cannot be
-reached this way and stay on the relay. The Mac and Windows app does not use it.
+reached this way and stay on the relay. A recording has `session.direct_path` with
+both round trips, and `session.direct_lost` when the path ends.
 
 To turn it off, disable **Allow direct connections** in **Settings > Advanced**
 and click **Apply**. Or add this to the host's `config.toml` and restart the agent:
