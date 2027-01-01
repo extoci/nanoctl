@@ -71,6 +71,11 @@ fn settings_path() -> Result<PathBuf> {
     Ok(crate::windows_install::install_root()?.join("sign-in.toml"))
 }
 
+/// What the service and its agent report. Everybody can read it, only administrators can change it.
+fn log_path() -> Result<PathBuf> {
+    Ok(crate::windows_install::install_root()?.join("sign-in.log"))
+}
+
 /// Somebody can type at the sign-in screen, but there is no desktop, sound or clipboard to share.
 fn settings(config: &AgentConfig) -> AgentConfig {
     let mut config = config.clone();
@@ -151,7 +156,11 @@ fn install(config: &AgentConfig) -> Result<()> {
     );
     fs::write(settings_path()?, toml::to_string_pretty(&settings(config))?)?;
     let manager = Service::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
-    let command = wide(format!("\"{}\" sign-in-service", program.display()));
+    let command = wide(format!(
+        "\"{}\" --log-file \"{}\" sign-in-service",
+        program.display(),
+        log_path()?.display()
+    ));
     let service = match Service::open(&manager, SERVICE_START)? {
         Some(service) => service,
         None => Service::new(
@@ -197,6 +206,7 @@ pub(crate) fn remove() -> Result<()> {
         "cannot remove the sign-in service",
     )?;
     let _ = fs::remove_file(settings_path()?);
+    let _ = fs::remove_file(log_path()?);
     Ok(())
 }
 
@@ -292,10 +302,11 @@ fn watch() {
             && Instant::now() >= retry.0
         {
             match Agent::start(session) {
-                Ok(started) => agent = Some((session, started)),
-                Err(error) => crate::diagnostics::append(format_args!(
-                    "sign-in screen: cannot start the agent: {error:#}"
-                )),
+                Ok(started) => {
+                    tracing::info!(session, "nobody is signed in, started the agent");
+                    agent = Some((session, started));
+                }
+                Err(error) => tracing::warn!("cannot start at the sign-in screen: {error:#}"),
             }
             // It should run until somebody signs in. Start a failing one less and less often.
             retry = (
@@ -387,9 +398,10 @@ impl Agent {
 
             let program = std::env::current_exe()?;
             let mut command = wide(format!(
-                "\"{}\" --config \"{}\" sign-in-agent",
+                "\"{}\" --config \"{}\" --log-file \"{}\" sign-in-agent",
                 program.display(),
-                settings_path()?.display()
+                settings_path()?.display(),
+                log_path()?.display()
             ));
             // The sign-in page is on a desktop of its own.
             let mut desktop = wide("winsta0\\Winlogon");

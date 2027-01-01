@@ -128,7 +128,10 @@ max_width = 1920
   Start-Sleep -Seconds 2
   Assert (-not (Get-SignInAgent)) "nothing extra runs while somebody is signed in"
   # Leaves the user signed in, but puts the sign-in screen on the computer's own display.
+  & "$env:SystemRoot\System32\qwinsta.exe" | Out-Host
   & "$env:SystemRoot\System32\tsdiscon.exe" | Out-Host
+  Start-Sleep -Seconds 2
+  & "$env:SystemRoot\System32\qwinsta.exe" | Out-Host
   for ($attempt = 0; $attempt -lt 150 -and -not (Get-SignInAgent); $attempt++) { Start-Sleep -Milliseconds 200 }
   $agent = Get-SignInAgent
   Assert ($agent) "agent starts at the sign-in screen"
@@ -149,6 +152,8 @@ max_width = 1920
   Assert (-not (Test-Path "HKLM:\$entry")) "Installed Apps entry is gone"
   Assert (Test-Path -LiteralPath $config) "settings are kept"
 } catch {
-  if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 60 | Out-Host }
+  foreach ($file in $log, (Join-Path $newRoot "sign-in.log")) {
+    if (Test-Path -LiteralPath $file) { Write-Host "== $file"; Get-Content -LiteralPath $file -Tail 60 | Out-Host }
+  }
   throw
 }
