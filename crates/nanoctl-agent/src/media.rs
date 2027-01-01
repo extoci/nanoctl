@@ -426,6 +426,14 @@ impl PipelineStats {
                 Some(self.frames_captured.load(Ordering::Relaxed)),
             ),
             (
+                "desktop_updates",
+                Some(self.desktop_updates.load(Ordering::Relaxed)),
+            ),
+            (
+                "capture_us",
+                Some(self.capture_ns.load(Ordering::Relaxed) / 1_000),
+            ),
+            (
                 "skipped_unchanged",
                 Some(self.skipped_unchanged.load(Ordering::Relaxed)),
             ),
@@ -1029,6 +1037,8 @@ struct LatestFrame {
     /// Stop copying to shared textures after a switch to a CPU-only encoder.
     #[cfg(target_os = "windows")]
     gpu_capture_disabled: AtomicBool,
+    #[cfg(target_os = "windows")]
+    gate: crate::capture_gate::CaptureGate,
     stats: Arc<PipelineStats>,
     /// Pixel buffers released by fully-dropped `CapturedFrame`s, tagged with
     /// the emit generation they last carried. The capture thread reuses them
@@ -5957,6 +5967,8 @@ fn spawn_video_inner(
                 let mut fps = startup.fps;
                 #[cfg(windows)]
                 let display_sync = crate::labs::active().contains(crate::labs::DISPLAY_SYNC);
+                #[cfg(windows)]
+                let on_demand = crate::labs::active().contains(crate::labs::CAPTURE_ON_DEMAND);
                 #[cfg(not(windows))]
                 let mut pacer = DamagePacer::new(fps);
                 #[cfg(windows)]
@@ -6006,6 +6018,10 @@ fn spawn_video_inner(
                         .is_some_and(|thread| thread.is_finished())
                     {
                         bail!("display capture forwarding thread stopped");
+                    }
+                    #[cfg(windows)]
+                    if on_demand {
+                        encoder.latest_frame.gate.want(pacer.accepts_from());
                     }
                     // Surface pending keyframe/recovery requests before
                     // blocking on the next capture so an attach or recovery
@@ -6407,6 +6423,11 @@ fn spawn_video_inner(
                             );
                         }
                         continue;
+                    }
+                    #[cfg(windows)]
+                    if on_demand {
+                        // Encoding blocks this thread. Let capture plan the next frame now.
+                        encoder.latest_frame.gate.want(pacer.accepts_from());
                     }
                     // Idle liveness is a five-byte sequence watermark emitted
                     // by the UDP writer. Encoding the unchanged desktop again only
