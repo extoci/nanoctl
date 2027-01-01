@@ -366,6 +366,27 @@ Compare `refresh_wait_us` in the viewer samples. In the detailed events, count
 the decoded frames without a `video.render_commit`. Those never reached the
 screen. `frame_shifts` in the host samples shows that the host took the requests.
 
+#### Draw each frame as soon as it arrives
+
+The Mac app normally draws when its screen refreshes. A decoded frame waits for that, and then for
+the refresh after it to be shown. The `draw-at-once` Element makes the Mac app draw right away, so a
+frame that is ready in time is on the screen one refresh sooner.
+
+The screen shows one frame per refresh and queues the rest, so a second frame for the same refresh
+waits. A newer one that arrives in time takes its place. The Mac app learns from real on-screen times
+how long the drawing takes. While something else draws the window all the time, such as the cursor on
+the desktop, it goes back to drawing on the refresh. Expect the gain in games.
+
+With `display-sync` also on, the Mac app asks the host for frames that leave room for the drawing.
+
+Record the same scene twice with **Log everything**, first with the Element off. Compare
+`arrival_to_screen_us` in `video.on_screen`, which covers one frame in eight. It uses the time at
+which the Mac says the frame was on the screen. Older recordings don't have it. Don't use
+`arrival_to_drawn_us` in `video.render_complete` for this, because it stops when the app notices that
+the drawing is done. Also count the decoded frames without a `video.render_commit`. Those never
+reached the screen. `video.draw` tells which frames were drawn at once, and `drawing_us` in the viewer
+samples is the time the app leaves for the drawing.
+
 ### GPU priority for streaming
 
 While a stream is active on Windows, nanoctl asks the GPU scheduler to run

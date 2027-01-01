@@ -1,6 +1,8 @@
 //! One connection to another computer: finds its port, runs the shared session code and hands
 //! every decoded picture straight to the window.
-use crate::{helper, recorder};
+#[cfg(target_os = "macos")]
+use crate::at_once::{Plan, REPORT_EVERY};
+use crate::{at_once::AtOnce, helper, recorder};
 use rune::{NativeSurface, Waker, native_surface::FrameTiming};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -223,11 +225,26 @@ pub fn pads() -> Vec<Pad> {
 /// Time from decoder input to the render completion callback, excluding display scanout.
 #[derive(Default)]
 struct Here {
-    pushed: Mutex<VecDeque<(u64, u32, Instant, Instant)>>,
+    pushed: Mutex<VecDeque<Pushed>>,
     committed: AtomicU64,
     draws: Mutex<Draws>,
     /// How long each new picture waited for the screen, in microseconds.
     waits: Mutex<Vec<u32>>,
+    /// How long pictures took from arriving to being on the screen, in microseconds.
+    to_screen: Mutex<Vec<u32>>,
+    /// How many pictures the window still has to report on.
+    reports: AtomicU64,
+    /// Decides when to draw, while that Lab is on.
+    at_once: Mutex<Option<AtOnce>>,
+}
+
+#[derive(Clone, Copy)]
+struct Pushed {
+    id: u64,
+    seq: u32,
+    arrived: Instant,
+    pushed: Instant,
+    drawn: bool,
 }
 
 /// How long before a refresh frames should be ready. Enough to absorb normal network jitter.
@@ -237,7 +254,7 @@ const READY_AHEAD_US: f64 = 5_000.;
 /// before this screen refreshes. Negative means sooner. `None` when the waits show no steady
 /// rhythm to adjust, like a game below the screen's rate.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn frame_shift(waits: &[u32], refresh_hz: u32) -> Option<i64> {
+fn frame_shift(waits: &[u32], refresh_hz: u32, drawing: Option<Duration>) -> Option<i64> {
     use std::f64::consts::TAU;
     if waits.len() < 30 || refresh_hz == 0 {
         return None;
@@ -252,7 +269,12 @@ fn frame_shift(waits: &[u32], refresh_hz: u32) -> Option<i64> {
         return None;
     }
     let wait = (y.atan2(x) / TAU).rem_euclid(1.) * period;
-    let mut early = wait - READY_AHEAD_US.min(period * 0.3);
+    let ahead = match drawing {
+        // Pictures drawn at once need their drawing to fit in as well.
+        Some(drawing) => drawing.as_micros() as f64 + period * 0.15,
+        None => READY_AHEAD_US.min(period * 0.3),
+    };
+    let mut early = wait - ahead;
     if early > period / 2. {
         early -= period;
     }
@@ -328,24 +350,98 @@ impl Here {
         if pushed.len() == 64 {
             pushed.pop_front();
         }
-        pushed.push_back((id, seq, arrived, Instant::now()));
+        pushed.push_back(Pushed {
+            id,
+            seq,
+            arrived,
+            pushed: Instant::now(),
+            drawn: false,
+        });
+    }
+
+    /// Draws the picture `id` that was just pushed.
+    #[cfg(target_os = "macos")]
+    fn draw(self: &Arc<Self>, id: u64, at_once: bool) {
+        // A hidden window draws nothing, so its reports would pile up.
+        let report = id.is_multiple_of(REPORT_EVERY) && self.reports.load(Ordering::Relaxed) < 8;
+        let shown = report.then(|| {
+            self.reports.fetch_add(1, Ordering::Relaxed);
+            let here = self.clone();
+            move |at: Option<Instant>| {
+                here.reports.fetch_sub(1, Ordering::Relaxed);
+                if let Some(at) = at {
+                    here.shown(id, at);
+                }
+            }
+        });
+        crate::draw(at_once, shown);
+        recorder::note("video.draw", || json!({"picture": id, "at_once": at_once}));
+    }
+
+    /// The window put picture `id` on the screen at `at`, unless a newer one took its place.
+    fn shown(&self, id: u64, at: Instant) {
+        let found = {
+            let pushed = self.pushed.lock().unwrap();
+            pushed.iter().find(|p| p.id == id && p.drawn).copied()
+        };
+        let Some(frame) = found else {
+            return;
+        };
+        let us = |since| at.saturating_duration_since(since).as_micros() as u64;
+        let add = |list: &Mutex<Vec<u32>>, us: u64| {
+            let mut list = list.lock().unwrap();
+            if list.len() < 512 {
+                list.push(us as u32);
+            }
+        };
+        let total = us(frame.arrived);
+        add(&self.to_screen, total);
+        if let Some(rule) = &mut *self.at_once.lock().unwrap() {
+            rule.shown(id, at);
+            add(&self.waits, us(frame.pushed));
+        }
+        recorder::note("video.on_screen", || {
+            json!({"frame_id": frame.seq, "picture": id, "arrival_to_screen_us": total,
+                "decoded_to_screen_us": us(frame.pushed)})
+        });
     }
 
     fn drew(&self, timing: &FrameTiming) {
         let us = |d: Duration| d.as_micros() as u64;
         let found = {
-            let pushed = self.pushed.lock().unwrap();
-            pushed.iter().find(|p| p.0 == timing.frame_id).copied()
+            let mut pushed = self.pushed.lock().unwrap();
+            pushed
+                .iter_mut()
+                .find(|p| p.id == timing.frame_id)
+                .map(|p| {
+                    p.drawn = true;
+                    *p
+                })
         };
-        let Some((id, seq, arrived, pushed)) = found else {
+        let Some(Pushed {
+            id,
+            seq,
+            arrived,
+            pushed,
+            ..
+        }) = found
+        else {
             return;
         };
         let Some(done) = timing.completed_at else {
-            if self.committed.fetch_max(id, Ordering::Relaxed) >= id {
+            let repeat = self.committed.fetch_max(id, Ordering::Relaxed) >= id;
+            let at_once = {
+                let mut rule = self.at_once.lock().unwrap();
+                if let Some(rule) = &mut *rule {
+                    rule.drew(id, repeat, timing.submitted_at);
+                }
+                rule.is_some()
+            };
+            if repeat {
                 return;
             }
             let wait = us(timing.submitted_at.saturating_duration_since(pushed));
-            {
+            if !at_once {
                 let mut waits = self.waits.lock().unwrap();
                 if waits.len() < 512 {
                     waits.push(wait as u32);
@@ -658,7 +754,36 @@ async fn run(
     let mut records = false;
     let mut timeline = None;
     let mut host_notes = serde_json::Value::Null;
-    while let Ok(event) = incoming.recv().await {
+    // A picture that waits for its refresh, and the one draw that replaces the surface's own.
+    #[cfg(target_os = "macos")]
+    let mut held: Option<(Instant, u64, crate::decoder::SendFrame)> = None;
+    #[cfg(target_os = "macos")]
+    let mut draws_by_handle = false;
+    loop {
+        #[cfg(target_os = "macos")]
+        let event = if let Some(until) = held.as_ref().map(|held| held.0) {
+            match tokio::time::timeout_at(until.into(), incoming.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    let (_, id, frame) = held.take().unwrap();
+                    let now = (here.at_once.lock().unwrap().as_mut())
+                        .is_some_and(|rule| rule.due(id) == Plan::Now);
+                    if let Err(error) = push(&surface, &frame, id) {
+                        handle.disconnect();
+                        return out.send(Update::Ended(error));
+                    }
+                    here.draw(id, now);
+                    continue;
+                }
+            }
+        } else {
+            incoming.recv().await
+        };
+        #[cfg(not(target_os = "macos"))]
+        let event = incoming.recv().await;
+        let Ok(event) = event else {
+            break;
+        };
         let AppEvent::Session { event, .. } = event else {
             continue;
         };
@@ -688,6 +813,28 @@ async fn run(
                                 .saturating_duration_since(timing.arrived).as_micros() as u64})
                     });
                 }
+                // Draws through the window's handle have to come from one place only, or the
+                // surface's own wake-up draws the same picture twice.
+                #[cfg(target_os = "macos")]
+                let plan = {
+                    held = None;
+                    let plan = (here.at_once.lock().unwrap().as_mut())
+                        .map(|rule| rule.arrived(id, Instant::now()));
+                    let by_handle = plan.is_some() || recorder::on();
+                    if by_handle != draws_by_handle {
+                        draws_by_handle = by_handle;
+                        surface.set_waker(match (&out.wake, by_handle) {
+                            (Some(wake), false) => wake.clone(),
+                            _ => Arc::new(|| {}),
+                        });
+                    }
+                    plan
+                };
+                #[cfg(target_os = "macos")]
+                if let Some(Plan::Hold(until)) = plan {
+                    held = Some((until, id, frame));
+                    continue;
+                }
                 match push(&surface, &frame, id) {
                     Ok(Some((w, h))) => {
                         let next = u64::from(w) << 32 | u64::from(h);
@@ -701,6 +848,10 @@ async fn run(
                         handle.disconnect();
                         return out.send(Update::Ended(error));
                     }
+                }
+                #[cfg(target_os = "macos")]
+                if draws_by_handle {
+                    here.draw(id, plan == Some(Plan::Now));
                 }
                 if !showing {
                     showing = true;
@@ -718,6 +869,13 @@ async fn run(
                         .labs
                         .iter()
                         .any(|lab| lab == "display-sync");
+                *here.at_once.lock().unwrap() = (cfg!(target_os = "macos")
+                    && host
+                        .capabilities
+                        .labs
+                        .iter()
+                        .any(|lab| lab == "draw-at-once"))
+                .then(|| AtOnce::new(choices.lock().unwrap().picture.display_fps));
                 records = host.capabilities.liveRecording == Some(true);
                 recorder::remember("The other computer answered");
                 host_notes = json!({"platform": host.platform, "version": host.version,
@@ -781,6 +939,7 @@ async fn run(
                 *here.draws.lock().unwrap() = Draws::default();
                 here.pushed.lock().unwrap().clear();
                 here.waits.lock().unwrap().clear();
+                here.to_screen.lock().unwrap().clear();
                 recorder::remember(format!("Connection ended: {reason}"));
                 if !reconnecting {
                     return out.send(Update::Ended(reason));
@@ -811,13 +970,20 @@ async fn run(
                     Some(Route::Relay) => " · Relay",
                     None => "",
                 };
-                let waits = std::mem::take(&mut *here.waits.lock().unwrap());
-                let refresh_wait_us = (!waits.is_empty()).then(|| {
-                    waits.iter().map(|&us| u64::from(us)).sum::<u64>() / waits.len() as u64
+                let mean = |list: &[u32]| {
+                    (!list.is_empty()).then(|| {
+                        list.iter().map(|&us| u64::from(us)).sum::<u64>() / list.len() as u64
+                    })
+                };
+                let drawing = here.at_once.lock().unwrap().as_mut().map(|rule| {
+                    rule.on_screen(choices.lock().unwrap().picture.display_fps);
+                    rule.lead()
                 });
+                let waits = std::mem::take(&mut *here.waits.lock().unwrap());
+                let to_screen = std::mem::take(&mut *here.to_screen.lock().unwrap());
                 if display_sync
                     && let Some(hz) = choices.lock().unwrap().picture.display_fps
-                    && let Some(micros) = frame_shift(&waits, hz)
+                    && let Some(micros) = frame_shift(&waits, hz, drawing)
                 {
                     handle
                         .send_control(json!({"type": "frame-shift", "micros": micros}).to_string());
@@ -844,7 +1010,9 @@ async fn run(
                             ("decoded", Some(id)),
                             ("drawn_in_window", Some(drawn)),
                             ("frame_gap_p95_us", gap_us),
-                            ("refresh_wait_us", refresh_wait_us),
+                            ("refresh_wait_us", mean(&waits)),
+                            ("arrival_to_screen_us", mean(&to_screen)),
+                            ("drawing_us", drawing.map(|lead| lead.as_micros() as u64)),
                             ("keyframe_requests", Some(stats.keyframe_requests as u64)),
                             ("kbps", Some(u64::from(stats.bitrate_kbps))),
                             ("rtt_ms", stats.rtt_ms),
@@ -1048,7 +1216,7 @@ mod tests {
                             (wait + jitter).rem_euclid(period) as u32
                         })
                         .collect();
-                    let shift = frame_shift(&waits, hz).unwrap_or(0);
+                    let shift = frame_shift(&waits, hz, None).unwrap_or(0);
                     wait = (wait - shift as f64).rem_euclid(period);
                 }
                 assert!((wait - target).abs() < 700., "{hz} Hz from {start}: {wait}");
@@ -1059,9 +1227,9 @@ mod tests {
     #[test]
     fn frames_without_a_rhythm_are_left_alone() {
         let spread: Vec<u32> = (0..60).map(|i| i * 16_667 / 60).collect();
-        assert_eq!(frame_shift(&spread, 60), None);
-        assert_eq!(frame_shift(&[9_000; 29], 60), None);
-        assert_eq!(frame_shift(&[9_000; 60], 0), None);
+        assert_eq!(frame_shift(&spread, 60, None), None);
+        assert_eq!(frame_shift(&[9_000; 29], 60, None), None);
+        assert_eq!(frame_shift(&[9_000; 60], 0, None), None);
     }
 
     #[tokio::test]

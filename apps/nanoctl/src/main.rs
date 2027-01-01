@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod art;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod at_once;
 #[cfg(any(target_os = "macos", windows, test))]
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod direct;
@@ -92,6 +94,34 @@ struct State {
     check: Option<setup::Check>,
     morph: art::Morph,
     flow: Flow,
+}
+
+static WINDOW: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
+
+/// Draws the window, without waiting for the next refresh when `at_once`. `shown` hears when that
+/// was on the screen, or `None` if it never was.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn draw(
+    at_once: bool,
+    shown: Option<impl FnOnce(Option<std::time::Instant>) + Send + 'static>,
+) {
+    let Some(window) = WINDOW.get() else {
+        return;
+    };
+    window.update_if(move |_, tx| {
+        if at_once {
+            tx.request_urgent_frame();
+        }
+        if let Some(shown) = shown {
+            tx.after_presented(move |_: &mut State, outcome, _| {
+                shown(match outcome {
+                    rune::PresentedOutcome::Presented(at) => at,
+                    rune::PresentedOutcome::Discarded => None,
+                });
+            });
+        }
+        true
+    });
 }
 
 fn ease(t: f32) -> f32 {
@@ -372,6 +402,7 @@ fn main() {
         )
     };
     let app = App::new(spec);
+    let _ = WINDOW.set(app.handle());
     #[cfg(target_os = "macos")]
     let app = app.chrome(rune::Chrome {
         full_size_content: false,

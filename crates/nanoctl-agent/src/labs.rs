@@ -64,6 +64,9 @@ pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 #[cfg(feature = "media")]
 pub(crate) const CLIPBOARD: &str = "advanced-clipboard";
 
+#[cfg(feature = "media")]
+pub(crate) const DRAW_AT_ONCE: &str = "draw-at-once";
+
 #[cfg(feature = "web-viewer")]
 pub(crate) const WEB_VIEWER: &str = "web-viewer";
 
@@ -95,6 +98,14 @@ static ELEMENTS: &[Element] = &[
         title: "Advanced clipboard sharing",
         description: "Copy and paste pictures and screenshots, not only text. Needs the Mac or Windows app on this version or later.",
         tradeoff: "Pasting a large picture waits until it has arrived.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: DRAW_AT_ONCE,
+        title: "Draw each frame as soon as it arrives",
+        description: "The Mac app draws a frame right after decoding it instead of waiting for its screen to refresh. This can take up to one refresh off the delay. Needs the Mac app on this version or later.",
+        tradeoff: "Helps in games, not while the cursor moves on the desktop. Redraws the window more often, which costs the Mac a little more power.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
