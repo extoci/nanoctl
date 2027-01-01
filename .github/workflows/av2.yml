@@ -1,0 +1,60 @@
+# The AV2 Lab's worker. Releases carry it, see `release-candidate` in ci.yml.
+name: av2
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths: ["labs/av2/**", ".github/workflows/av2.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends g++ g++-mingw-w64-x86-64-posix \
+            glslc libvulkan-dev mesa-vulkan-drivers meson nasm ninja-build spirv-tools
+      # The smoke test encodes on a software GPU and decodes the result.
+      - name: Build and check
+        run: |
+          labs/av2/build.sh linux av2-linux &
+          linux=$!
+          labs/av2/build.sh windows av2-windows
+          wait "$linux"
+          python3 labs/av2/smoke.py av2-linux/nanoctl-av2-v1 smoke.av2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: av2-worker-windows
+          path: av2-windows/*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: av2-smoke-stream
+          path: smoke.av2
+          if-no-files-found: error
+          retention-days: 7
+
+  # A release builds this one itself. Here it only has to decode what the other job encoded.
+  mac:
+    if: github.event_name != 'push'
+    needs: worker
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: av2-smoke-stream
+      - name: Build and check
+        run: |
+          brew install --quiet meson ninja
+          labs/av2/build.sh macos av2-macos
+          python3 labs/av2/smoke.py --decode av2-macos/nanoctl-av2-v1 smoke.av2

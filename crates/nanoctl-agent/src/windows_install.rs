@@ -46,6 +46,10 @@ static APP: Option<&[u8]> = Some(include_bytes!(env!("NANOCTL_APP")));
 #[cfg(all(windows, not(app_embedded)))]
 static APP: Option<&[u8]> = None;
 
+/// The AV2 Lab's worker, for this PC as host and as viewer. Empty in builds without it.
+#[cfg(windows)]
+static AV2: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/av2_files.rs"));
+
 #[cfg(windows)]
 fn installed_app_path() -> Result<PathBuf> {
     Ok(install_root()?.join("nanoctl-app.exe"))
@@ -711,6 +715,42 @@ Start-Process -FilePath {} -Verb RunAs -ArgumentList '-NoLogo -NoProfile {}-Enco
         }
         // Still open when the window is. The next install removes it then.
         let _ = fs::remove_file(&previous);
+        Ok(())
+    }
+
+    /// Puts the AV2 Lab's worker beside the program. Unchanged files stay as they are, and one that
+    /// a stream is using moves aside until the next install.
+    fn write_av2(install_root: &Path, transaction_id: &str) -> Result<()> {
+        let folder = install_root.join("av2");
+        if AV2.is_empty() {
+            if folder.is_dir() {
+                fs::remove_dir_all(&folder)?;
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&folder)?;
+        for old in fs::read_dir(&folder)?.flatten() {
+            if !AV2
+                .iter()
+                .any(|(name, _)| old.file_name().eq_ignore_ascii_case(name))
+            {
+                let _ = fs::remove_file(old.path());
+            }
+        }
+        for (name, bytes) in AV2 {
+            let path = folder.join(name);
+            if fs::read(&path).is_ok_and(|installed| installed == *bytes) {
+                continue;
+            }
+            let fresh = folder.join(format!("{name}.{transaction_id}.installing"));
+            let previous = folder.join(format!("{name}.{transaction_id}.previous"));
+            fs::write(&fresh, bytes)?;
+            if path.is_file() {
+                rename_with_retry(&path, &previous)?;
+            }
+            rename_with_retry(&fresh, &path)?;
+            let _ = fs::remove_file(&previous);
+        }
         Ok(())
     }
 
@@ -1626,6 +1666,7 @@ Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -Xml $xml -Force
     /// Returns the files that are still in use.
     fn remove_program_files(directory: &Path) -> Vec<PathBuf> {
         let _ = fs::remove_dir_all(directory.join("updates"));
+        let _ = fs::remove_dir_all(directory.join("av2"));
         fs::read_dir(directory)
             .into_iter()
             .flatten()
@@ -1760,6 +1801,11 @@ Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -Xml $xml -Force
                 && existing_config.service.auto_update != Some(enabled)
             {
                 crate::service_manager::set_auto_update(&config_path, enabled)?;
+            }
+
+            // Only a Lab needs it, so it must not stop an install.
+            if let Err(error) = write_av2(&install_root, &transaction_id) {
+                eprintln!("Warning: the AV2 Lab is missing: {error:#}");
             }
 
             write_headless_runner(&runner_path)?;

@@ -3,10 +3,10 @@ name: app macOS
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["apps/nanoctl/**", ".github/workflows/app-macos.yml"]
+    paths: ["apps/nanoctl/**", "labs/av2/**", ".github/workflows/app-macos.yml"]
   push:
     branches: [master]
-    paths: ["apps/nanoctl/**", ".github/workflows/app-macos.yml"]
+    paths: ["apps/nanoctl/**", "labs/av2/**", ".github/workflows/app-macos.yml"]
 
 permissions:
   contents: read

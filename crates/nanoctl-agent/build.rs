@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(app_embedded)");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_app();
+        embed_av2();
     }
     #[cfg(feature = "x264")]
     build_x264();
@@ -50,6 +51,23 @@ fn embed_app() {
     embed_resource::compile_for("windows.rc", ["nanoctl"], embed_resource::NONE)
         .manifest_optional()
         .unwrap();
+}
+
+/// `NANOCTL_AV2` names the folder that `labs/av2/build.sh` made. Without it there is no AV2 Lab.
+fn embed_av2() {
+    println!("cargo:rerun-if-env-changed=NANOCTL_AV2");
+    let mut files = String::new();
+    if let Some(folder) = env::var_os("NANOCTL_AV2").filter(|path| !path.is_empty()) {
+        let folder = std::fs::canonicalize(&folder)
+            .unwrap_or_else(|error| panic!("NANOCTL_AV2 {}: {error}", folder.display()));
+        println!("cargo:rerun-if-changed={}", folder.display());
+        for file in std::fs::read_dir(&folder).unwrap().flatten() {
+            let name = file.file_name().into_string().unwrap();
+            files += &format!("({name:?}, include_bytes!({:?})),", file.path());
+        }
+    }
+    let list = std::path::Path::new(&env::var_os("OUT_DIR").unwrap()).join("av2_files.rs");
+    std::fs::write(list, format!("&[{files}]")).unwrap();
 }
 
 #[cfg(feature = "x264")]

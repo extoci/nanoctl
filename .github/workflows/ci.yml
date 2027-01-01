@@ -314,10 +314,15 @@ jobs:
           fi
           echo "build=$build" >>"$GITHUB_OUTPUT"
 
+  av2:
+    needs: release-needed
+    if: needs.release-needed.outputs.build == 'true'
+    uses: ./.github/workflows/av2.yml
+
   release-candidate:
     # This is the single artifact-producing build for a master commit. The tag workflow promotes
     # these immutable artifacts instead of compiling the same commit on a second set of runners.
-    needs: [checks, release-needed]
+    needs: [checks, release-needed, av2]
     if: needs.release-needed.outputs.build == 'true'
     strategy:
       fail-fast: false
@@ -362,8 +367,21 @@ jobs:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
         run: packaging/macos/import-signing-key.sh
+      # The Windows worker is built on Linux, where its tools are quick to install.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.platform == 'windows'
+        with:
+          name: av2-worker-windows
+          path: av2-worker
+      - name: Build the AV2 worker
+        if: matrix.platform == 'macos'
+        run: |
+          brew install --quiet meson ninja
+          labs/av2/build.sh macos av2-worker
       - name: Build the release assets
         shell: bash
+        env:
+          NANOCTL_AV2: ${{ github.workspace }}/av2-worker
         run: packaging/release.sh dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

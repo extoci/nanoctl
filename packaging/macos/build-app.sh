@@ -38,6 +38,14 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/nanoctl.icns"
       --manifest-path "$ROOT/crates/nanoctl-agent/Cargo.toml"
 )
 cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl" "$APP/Contents/MacOS/nanoctl"
+if [ -n "${NANOCTL_AV2:-}" ]; then
+  mkdir -p "$APP/Contents/Helpers"
+  cp "$NANOCTL_AV2/nanoctl-av2-v1" "$APP/Contents/Helpers/"
+  cp "$NANOCTL_AV2/dav2d-COPYING.txt" "$APP/Contents/Resources/"
+  chmod +x "$APP/Contents/Helpers/nanoctl-av2-v1"
+  codesign --force --identifier dev.nanoctl.app --sign "${NANOCTL_MACOS_SIGN_IDENTITY:--}" \
+    "$APP/Contents/Helpers/nanoctl-av2-v1"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

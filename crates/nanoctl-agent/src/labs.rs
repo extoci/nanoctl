@@ -111,8 +111,8 @@ static ELEMENTS: &[Element] = &[
     Element {
         id: AV2,
         title: "Stream AV2 with Vulkan",
-        description: "Install the experimental AV2 worker on both Windows PCs, then choose AV2 in the viewer. Auto never uses it.",
-        tradeoff: "Shader compilation can delay startup. Encoding competes with games for GPU time and decoding uses the viewer CPU.",
+        description: "Adds AV2 Lab to Video format in the Mac and Windows app. Choose it there. Nothing else uses it. Needs a Vulkan GPU on this PC.",
+        tradeoff: "The stream can take several seconds to start. Encoding competes with games for GPU time, and the viewer decodes on its CPU.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

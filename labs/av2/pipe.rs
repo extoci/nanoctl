@@ -2,27 +2,40 @@
 use anyhow::{Context, Result};
 use std::{
     io::{Read, Write},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
 
+/// The installer puts the worker here. A Mac app keeps its extra programs in `Helpers`.
+const FOLDER: &str = if cfg!(target_os = "macos") {
+    "../Helpers"
+} else {
+    "av2"
+};
+const EXE: &str = if cfg!(windows) {
+    "nanoctl-av2-v1.exe"
+} else {
+    "nanoctl-av2-v1"
+};
+/// What the worker needs beside it. Decoding, all a Mac does, needs nothing.
+const DATA: &[&str] = if cfg!(target_os = "macos") {
+    &[]
+} else {
+    &["solo_av2.spv", "av2_tables.bin"]
+};
+
 fn directory() -> Result<PathBuf> {
     Ok(std::env::current_exe()?
         .parent()
         .context("missing program directory")?
-        .join("av2"))
+        .join(FOLDER))
 }
-
-const EXE: &str = "nanoctl-av2-v1.exe";
 
 pub fn installed() -> bool {
     directory().is_ok_and(|dir| {
-        dir.join(EXE).is_file()
-            && dir.join("solo_av2.spv").is_file()
-            && dir.join("av2_tables.bin").is_file()
+        dir.join(EXE).is_file() && DATA.iter().all(|file| dir.join(file).is_file())
     })
 }
 
@@ -35,10 +48,12 @@ pub struct Pipe {
 impl Pipe {
     pub fn spawn(mode: &str) -> Result<Self> {
         let dir = directory()?;
-        let mut child = Command::new(dir.join(EXE))
+        let mut command = Command::new(dir.join(EXE));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000); // CREATE_NO_WINDOW
+        let mut child = command
             .arg(mode)
             .current_dir(dir)
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

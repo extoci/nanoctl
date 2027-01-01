@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the downloads for this computer's system, with their checksums, into a folder.
-# Run it on a Mac or in Git Bash on Windows.
+# Run it on a Mac or in Git Bash on Windows. NANOCTL_AV2 names the folder with the AV2 Lab's
+# worker from labs/av2/build.sh. Without it, the downloads have no AV2.
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 OUT=${1:-"$ROOT/dist"}
