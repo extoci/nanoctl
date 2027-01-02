@@ -144,7 +144,12 @@ async fn stun_server(shift: u16) -> (&'static [&'static str], tokio::task::JoinH
     let name: &'static str = Box::leak(socket.local_addr().unwrap().to_string().into_boxed_str());
     let task = tokio::spawn(async move {
         let mut buf = [0; 100];
-        while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+        loop {
+            // Other tests knock on nearby ports. On Windows, answering a closed
+            // one fails the next receive, but the socket stays usable.
+            let Ok((_, from)) = socket.recv_from(&mut buf).await else {
+                continue;
+            };
             let mut packet = vec![1, 1, 0, 12];
             packet.extend_from_slice(&buf[4..20]);
             packet.extend([0, 0x20, 0, 8, 0, 1]);
