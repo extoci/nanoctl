@@ -21,7 +21,6 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug)]
 pub enum Update {
     Cursor(Option<[f32; 2]>, Option<crate::protocol::CursorImage>),
@@ -233,6 +232,7 @@ struct Here {
     /// How long pictures took from arriving to being on the screen, in microseconds.
     to_screen: Mutex<Vec<u32>>,
     /// How many pictures the window still has to report on.
+    #[cfg(target_os = "macos")]
     reports: AtomicU64,
     /// Decides when to draw, while that Lab is on.
     at_once: Mutex<Option<AtOnce>>,
@@ -253,7 +253,6 @@ const READY_AHEAD_US: f64 = 5_000.;
 /// How much later the host should send, in microseconds, so that pictures are ready shortly
 /// before this screen refreshes. Negative means sooner. `None` when the waits show no steady
 /// rhythm to adjust, like a game below the screen's rate.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn frame_shift(waits: &[u32], refresh_hz: u32, drawing: Option<Duration>) -> Option<i64> {
     use std::f64::consts::TAU;
     if waits.len() < 30 || refresh_hz == 0 {
@@ -343,7 +342,6 @@ impl Draws {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl Here {
     fn push(&self, id: u64, seq: u32, arrived: Instant) {
         let mut pushed = self.pushed.lock().unwrap();
@@ -379,6 +377,7 @@ impl Here {
     }
 
     /// The window put picture `id` on the screen at `at`, unless a newer one took its place.
+    #[cfg(target_os = "macos")]
     fn shown(&self, id: u64, at: Instant) {
         let found = {
             let pushed = self.pushed.lock().unwrap();
@@ -464,7 +463,6 @@ impl Here {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub struct Stream {
     pub surface: NativeSurface,
     updates: mpsc::Receiver<Update>,
@@ -582,7 +580,7 @@ impl Stream {
     pub fn send(&self, input: &[u8]) {
         #[cfg(any(target_os = "macos", windows))]
         if let Some(link) = self.link.get() {
-            link.send_input_slice(input);
+            link.send_input(input);
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         let _ = input;
@@ -633,7 +631,7 @@ fn apply(link: &Link, new: &Choices, old: Option<&Choices>) {
         slot.store(kind, Ordering::Relaxed);
     }
     if changed(|a, b| a.sound == b.sound) {
-        link.send_input_slice(&encode_audio(new.sound));
+        link.send_input(&encode_audio(new.sound));
     }
     if changed(|a, b| a.picture == b.picture) {
         let quality = new.picture.quality();
@@ -642,7 +640,7 @@ fn apply(link: &Link, new: &Choices, old: Option<&Choices>) {
     if changed(|a, b| a.display == b.display)
         && let Some(bytes) = new.display.as_deref().and_then(encode_display)
     {
-        link.send_input_slice(&bytes);
+        link.send_input(&bytes);
     }
     if changed(|a, b| a.output == b.output)
         && let Some(output) = &new.output
@@ -720,7 +718,7 @@ async fn run(
 ) {
     use crate::{
         protocol::{HostSettings, Route},
-        session::{self, AppEvent, Event},
+        session::{self, Event},
     };
     let endpoint = match reachable(&address).await {
         Ok(endpoint) => endpoint,
@@ -784,11 +782,8 @@ async fn run(
         let Ok(event) = event else {
             break;
         };
-        let AppEvent::Session { event, .. } = event else {
-            continue;
-        };
         match event {
-            Event::Frame { frame, .. } => {
+            Event::Frame(frame) => {
                 id += 1;
                 #[cfg(windows)]
                 {

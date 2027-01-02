@@ -2,19 +2,19 @@
 //!
 //! On macOS, displays are enumerated directly through CoreGraphics. On Windows,
 //! displays are enumerated and fallback-captured directly through Win32 GDI so
-//! neither target pulls in `xcap` (and its `image`/codec/WinRT trees).
-//! On Linux, `Monitor` wraps `xcap::Monitor`.
+//! neither target pulls in a capture crate and its image and codec trees.
 
 use std::ops::Deref;
 
 #[cfg(feature = "media")]
 use anyhow::Result;
 
+#[cfg(test)]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub struct Rgba<T>(pub [T; 4]);
 
+#[cfg(test)]
 impl<T> std::ops::Index<usize> for Rgba<T> {
     type Output = T;
     fn index(&self, index: usize) -> &Self::Output {
@@ -22,6 +22,7 @@ impl<T> std::ops::Index<usize> for Rgba<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> std::ops::IndexMut<usize> for Rgba<T> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.0[index]
@@ -48,6 +49,7 @@ pub struct ImageBuffer<C> {
     raw: C,
 }
 
+#[cfg(test)]
 pub type RgbaImage = ImageBuffer<Vec<u8>>;
 pub type RgbaFrame<'a> = ImageBuffer<&'a [u8]>;
 
@@ -76,13 +78,11 @@ impl<C: Deref<Target = [u8]>> ImageBuffer<C> {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.raw.len()
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn get_pixel(&self, x: u32, y: u32) -> &Rgba<u8> {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         let chunk: &[u8; 4] = self.raw[idx..idx + 4].try_into().expect("pixel in bounds");
@@ -91,7 +91,6 @@ impl<C: Deref<Target = [u8]>> ImageBuffer<C> {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn pixels(&self) -> impl Iterator<Item = Rgba<u8>> + '_ {
         self.raw
             .chunks_exact(4)
@@ -99,9 +98,8 @@ impl<C: Deref<Target = [u8]>> ImageBuffer<C> {
     }
 }
 
+#[cfg(test)]
 impl RgbaImage {
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub fn new(width: u32, height: u32) -> Self {
         let len = (width as usize) * (height as usize) * 4;
         Self {
@@ -111,12 +109,6 @@ impl RgbaImage {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn into_raw(self) -> Vec<u8> {
-        self.raw
-    }
-
-    #[allow(dead_code)]
     pub fn from_pixel(width: u32, height: u32, pixel: Rgba<u8>) -> Self {
         let count = (width as usize) * (height as usize);
         let mut raw = Vec::with_capacity(count * 4);
@@ -126,8 +118,6 @@ impl RgbaImage {
         Self { width, height, raw }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub fn from_fn<F: FnMut(u32, u32) -> Rgba<u8>>(width: u32, height: u32, mut f: F) -> Self {
         let mut raw = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for y in 0..height {
@@ -138,8 +128,6 @@ impl RgbaImage {
         Self { width, height, raw }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub fn get_pixel_mut(&mut self, x: u32, y: u32) -> &mut Rgba<u8> {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         let chunk: &mut [u8; 4] = (&mut self.raw[idx..idx + 4])
@@ -149,32 +137,17 @@ impl RgbaImage {
         unsafe { &mut *std::ptr::from_mut(chunk).cast::<Rgba<u8>>() }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub fn put_pixel(&mut self, x: u32, y: u32, pixel: Rgba<u8>) {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.raw[idx..idx + 4].copy_from_slice(&pixel.0);
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub fn pixels_mut(&mut self) -> impl Iterator<Item = &mut Rgba<u8>> {
         let (chunks, _) = self.raw.as_chunks_mut::<4>();
         // SAFETY: `Rgba<u8>` is `#[repr(transparent)]` over `[u8; 4]`.
         chunks
             .iter_mut()
             .map(|chunk| unsafe { &mut *std::ptr::from_mut(chunk).cast::<Rgba<u8>>() })
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn enumerate_pixels_mut(&mut self) -> impl Iterator<Item = (u32, u32, &mut Rgba<u8>)> {
-        let width = self.width;
-        self.pixels_mut().enumerate().map(move |(i, px)| {
-            let x = (i as u32) % width;
-            let y = (i as u32) / width;
-            (x, y, px)
-        })
     }
 }
 
@@ -645,7 +618,7 @@ impl Drop for GdiCapture {
 }
 
 /// Win32 `DEVMODEW.dmDisplayFrequency` reports `0` or `1` for "hardware default".
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn normalize_display_frequency(hz: u32) -> f32 {
     if hz > 1 { hz as f32 } else { 60.0 }
 }

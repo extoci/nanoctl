@@ -165,7 +165,6 @@ async fn exercise_handshake_with_ack_delay(
             &mut gamepad,
             &mut FailedCodecs::default(),
             &mut resume,
-            1,
             SIGNALING_STAGE_TIMEOUT,
             UDP_HANDSHAKE_TIMEOUT,
         ),
@@ -176,13 +175,7 @@ async fn exercise_handshake_with_ack_delay(
     assert_eq!(reason, "Disconnected");
     let mut input_ready = false;
     while let Ok(event) = events_rx.try_recv() {
-        input_ready |= matches!(
-            event,
-            AppEvent::Session {
-                event: Event::InputReady,
-                ..
-            }
-        );
+        input_ready |= matches!(event, Event::InputReady);
     }
     assert_eq!(input_ready, !disconnect_before_ack);
     assert_eq!(resume.token.is_some(), !disconnect_before_ack);

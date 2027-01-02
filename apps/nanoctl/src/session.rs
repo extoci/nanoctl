@@ -73,7 +73,6 @@ pub struct StreamStats {
     pub codec: &'static str,
 }
 
-#[allow(dead_code)]
 pub enum Event {
     Progress(&'static str),
     Cursor(Option<[f32; 2]>, Option<crate::protocol::CursorImage>),
@@ -81,15 +80,11 @@ pub enum Event {
     EncoderNotice(Option<&'static str>),
     Timeline(crate::timeline::Session),
     Host(Box<HostInfo>),
-    Frame {
-        generation: u64,
-        frame: SendFrame,
-    },
+    Frame(SendFrame),
     Stats(StreamStats),
     Route(crate::protocol::Route),
     Log(String),
     Closed {
-        generation: u64,
         reason: String,
         reconnecting: bool,
     },
@@ -101,39 +96,19 @@ pub enum Event {
     InputReady,
 }
 
-// Discovery is independent of the currently connected session.
-pub enum AppEvent {
-    Session {
-        session_id: u64,
-        event: Event,
-    },
-    Hosts {
-        generation: u64,
-        hosts: Vec<DiscoveredHost>,
-    },
-}
-
 #[derive(Clone)]
 struct SessionEvents {
     session_id: u64,
-    sender: Sender<AppEvent>,
+    sender: Sender<Event>,
 }
 
 impl SessionEvents {
-    async fn send(&self, event: Event) -> Result<(), async_channel::SendError<AppEvent>> {
-        self.sender
-            .send(AppEvent::Session {
-                session_id: self.session_id,
-                event,
-            })
-            .await
+    async fn send(&self, event: Event) -> Result<(), async_channel::SendError<Event>> {
+        self.sender.send(event).await
     }
 
-    fn try_send(&self, event: Event) -> Result<(), async_channel::TrySendError<AppEvent>> {
-        self.sender.try_send(AppEvent::Session {
-            session_id: self.session_id,
-            event,
-        })
+    fn try_send(&self, event: Event) -> Result<(), async_channel::TrySendError<Event>> {
+        self.sender.try_send(event)
     }
 }
 
@@ -360,38 +335,13 @@ impl DirectUdpSlot {
 
 #[derive(Clone)]
 pub struct SessionHandle {
-    pub session_id: u64,
     pub commands: Sender<Command>,
     pub wants: Arc<AtomicBool>,
     pub(crate) direct_udp: DirectUdpSlot,
 }
 
 impl SessionHandle {
-    pub fn send_input(&self, b: Vec<u8>) {
-        if self.commands.is_closed() {
-            return;
-        }
-        match self.direct_udp.dispatch_input(&b) {
-            DirectUdpDispatch::Sent => {}
-            DirectUdpDispatch::PreSequenced { token, payload } => {
-                if let Err(async_channel::TrySendError::Full(Command::PreSequencedInput {
-                    payload,
-                    ..
-                })) = self
-                    .commands
-                    .try_send(Command::PreSequencedInput { token, payload })
-                {
-                    // Reliable backup channel is saturated; fire a redundant UDP
-                    // copy of the same sequence (host deduplicates by sequence).
-                    let _ = self.direct_udp.try_send_raw_udp(&payload);
-                }
-            }
-            DirectUdpDispatch::Fallback => {
-                let _ = self.commands.try_send(Command::Input(b));
-            }
-        }
-    }
-    pub fn send_input_slice(&self, b: &[u8]) {
+    pub fn send_input(&self, b: &[u8]) {
         if self.commands.is_closed() {
             return;
         }
@@ -429,9 +379,6 @@ impl SessionHandle {
     pub fn send_clipboard(&self, s: String) {
         let _ = self.commands.try_send(Command::ClipboardText(s));
     }
-    pub fn send_audio_output(&self, s: String) {
-        self.choose_audio_output(Some(s));
-    }
     pub fn choose_audio_output(&self, id: Option<String>) {
         let _ = self.commands.try_send(Command::AudioOutput(id));
     }
@@ -448,7 +395,7 @@ impl SessionHandle {
 
 pub async fn run(
     endpoint: Endpoint,
-    events: Sender<AppEvent>,
+    events: Sender<Event>,
     settings: HostSettings,
 ) -> SessionHandle {
     static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -461,7 +408,6 @@ pub async fn run(
     let wants = Arc::new(AtomicBool::new(true));
     let direct_udp = DirectUdpSlot::default();
     let h = SessionHandle {
-        session_id,
         commands: tx,
         wants: wants.clone(),
         direct_udp: direct_udp.clone(),
@@ -534,10 +480,8 @@ async fn connect_loop_with_direct_udp(
     let mut failed_codecs = FailedCodecs::default();
     let mut resume = ResumeState::default();
     let mut attempt = 0u32;
-    let mut generation = 0u64;
     while wants.load(Ordering::SeqCst) {
         attempt += 1;
-        generation += 1;
         let mut gamepad_task = SessionTask(None);
         let result = {
             let connection = connect_once_with_direct_udp(
@@ -549,7 +493,6 @@ async fn connect_loop_with_direct_udp(
                 &mut gamepad_task,
                 &mut failed_codecs,
                 &mut resume,
-                generation,
                 SIGNALING_STAGE_TIMEOUT,
                 UDP_HANDSHAKE_TIMEOUT,
             );
@@ -571,7 +514,6 @@ async fn connect_loop_with_direct_udp(
             Some(Ok(reason)) => {
                 let _ = events
                     .send(Event::Closed {
-                        generation,
                         reason,
                         reconnecting: false,
                     })
@@ -590,7 +532,6 @@ async fn connect_loop_with_direct_udp(
                     || !wants.load(Ordering::SeqCst);
                 let _ = events
                     .send(Event::Closed {
-                        generation,
                         reason: text,
                         reconnecting: !fatal,
                     })
@@ -1173,7 +1114,7 @@ fn load_rustls_client_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(roots)
-            .with_no_client_auth(),
+        .with_no_client_auth(),
     ))
 }
 
@@ -1402,7 +1343,6 @@ async fn connect_once(
     gamepad_task: &mut SessionTask,
     failed_codecs: &mut FailedCodecs,
     resume: &mut ResumeState,
-    generation: u64,
     signaling_timeout: Duration,
     udp_handshake_timeout: Duration,
 ) -> Result<String> {
@@ -1415,7 +1355,6 @@ async fn connect_once(
         gamepad_task,
         failed_codecs,
         resume,
-        generation,
         signaling_timeout,
         udp_handshake_timeout,
     )
@@ -1432,7 +1371,6 @@ async fn connect_once_with_direct_udp(
     gamepad_task: &mut SessionTask,
     failed_codecs: &mut FailedCodecs,
     resume: &mut ResumeState,
-    generation: u64,
     signaling_timeout: Duration,
     udp_handshake_timeout: Duration,
 ) -> Result<String> {
@@ -1567,7 +1505,6 @@ async fn connect_once_with_direct_udp(
             token,
             codec,
             audio,
-            mtu: _,
             video_repair,
         } => {
             if !attempting_resume || resume.token.as_deref() != Some(token.as_str()) {
@@ -1642,7 +1579,6 @@ async fn connect_once_with_direct_udp(
                             token,
                             codec,
                             audio,
-                            mtu: _,
                             video_repair,
                         }
                         | ServerMessage::UdpResumed {
@@ -1651,7 +1587,6 @@ async fn connect_once_with_direct_udp(
                             token,
                             codec,
                             audio,
-                            mtu: _,
                             video_repair,
                         } => {
                             break (
@@ -1841,10 +1776,7 @@ async fn connect_once_with_direct_udp(
                     state.fault = false;
                     state.last_error = None;
                     drop(state);
-                    let _ = ev.try_send(Event::Frame {
-                        generation,
-                        frame: f,
-                    });
+                    let _ = ev.try_send(Event::Frame(f));
                 }
                 Err(e) => {
                     record_decoder_fault(&output, &ev, e);
@@ -4857,9 +4789,7 @@ mod tests {
         );
         assert!(recovery.fault);
         assert_eq!(output.lock().unwrap().last_error.as_deref(), Some(message));
-        assert!(
-            matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
-        );
+        assert!(matches!(receiver.try_recv().unwrap(), Event::Log(error) if error == message));
         assert!(receiver.try_recv().is_err());
     }
 
@@ -5006,7 +4936,7 @@ mod tests {
         let (command_tx, command_rx) = async_channel::bounded(8);
         let input_command_tx = command_tx.clone();
         let input_ready_listener = tokio::spawn(async move {
-            while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+            while let Ok(event) = event_rx.recv().await {
                 if matches!(event, Event::InputReady) {
                     let _ = input_command_tx.send(Command::Input(vec![1, 0])).await;
                     break;
@@ -5046,7 +4976,6 @@ mod tests {
                 &mut gamepad_task,
                 &mut failed,
                 &mut ResumeState::default(),
-                1,
                 SIGNALING_STAGE_TIMEOUT,
                 UDP_HANDSHAKE_TIMEOUT,
             ),
@@ -5166,7 +5095,7 @@ mod tests {
         };
         let (command_tx, command_rx) = async_channel::bounded(8);
         let disconnect = tokio::spawn(async move {
-            while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+            while let Ok(event) = event_rx.recv().await {
                 if matches!(event, Event::InputReady) {
                     command_tx.send(Command::Disconnect).await.unwrap();
                     return;
@@ -5199,7 +5128,6 @@ mod tests {
                 &mut gamepad,
                 &mut failed,
                 &mut resume,
-                1,
                 SIGNALING_STAGE_TIMEOUT,
                 UDP_HANDSHAKE_TIMEOUT,
             ),
@@ -5546,7 +5474,7 @@ mod tests {
                 vec![down_c.clone()]
             };
             let input_task = tokio::spawn(async move {
-                while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+                while let Ok(event) = event_rx.recv().await {
                     if matches!(event, Event::InputReady) {
                         for payload in &inputs {
                             command_tx
@@ -5574,7 +5502,6 @@ mod tests {
                     &mut gamepad,
                     &mut failed,
                     &mut resume,
-                    attempt + 1,
                     SIGNALING_STAGE_TIMEOUT,
                     UDP_HANDSHAKE_TIMEOUT,
                 ),
@@ -5690,7 +5617,6 @@ mod tests {
                 &mut gamepad,
                 &mut failed,
                 &mut resume,
-                2,
                 SIGNALING_STAGE_TIMEOUT,
                 UDP_HANDSHAKE_TIMEOUT,
             );
@@ -5709,7 +5635,7 @@ mod tests {
             gamepad.0.is_none(),
             "no gamepad sender before UDP admission"
         );
-        while let Ok(AppEvent::Session { event, .. }) = event_rx.try_recv() {
+        while let Ok(event) = event_rx.try_recv() {
             assert!(!matches!(event, Event::InputReady));
         }
         tokio::time::timeout(Duration::from_secs(1), server)
@@ -5762,7 +5688,6 @@ mod tests {
             &mut SessionTask(None),
             &mut failed,
             &mut ResumeState::default(),
-            1,
             SIGNALING_STAGE_TIMEOUT,
             UDP_HANDSHAKE_TIMEOUT,
         )
@@ -5773,7 +5698,7 @@ mod tests {
                 .to_string()
                 .contains("Host selected an unrequested codec: hevc")
         );
-        while let Ok(AppEvent::Session { event, .. }) = events.try_recv() {
+        while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, Event::InputReady));
         }
         drop(commands);
@@ -5908,8 +5833,8 @@ mod tests {
             commands,
             wants.clone(),
         ));
-        for generation in 1..=2 {
-            let budget = if generation == 1 {
+        for attempt in 1..=2 {
+            let budget = if attempt == 1 {
                 Duration::from_secs(5)
             } else {
                 // Allow scheduling slack while rejecting the old one-second
@@ -5918,17 +5843,7 @@ mod tests {
             };
             tokio::time::timeout(budget, async {
                 loop {
-                    if let AppEvent::Session {
-                        event:
-                            Event::Closed {
-                                generation: actual,
-                                reconnecting,
-                                ..
-                            },
-                        ..
-                    } = events.recv().await.unwrap()
-                    {
-                        assert_eq!(actual, generation);
+                    if let Event::Closed { reconnecting, .. } = events.recv().await.unwrap() {
                         assert!(reconnecting);
                         break;
                     }
@@ -6187,7 +6102,6 @@ mod tests {
             &mut gamepad_task,
             &mut failed_codecs,
             &mut ResumeState::default(),
-            1,
             Duration::from_millis(20),
             UDP_HANDSHAKE_TIMEOUT,
         )
@@ -6256,7 +6170,6 @@ mod tests {
             &mut gamepad_task,
             &mut failed_codecs,
             &mut ResumeState::default(),
-            1,
             Duration::from_millis(20),
             UDP_HANDSHAKE_TIMEOUT,
         )
@@ -6341,7 +6254,6 @@ mod tests {
             &mut gamepad_task,
             &mut failed_codecs,
             &mut ResumeState::default(),
-            1,
             SIGNALING_STAGE_TIMEOUT,
             Duration::from_millis(20),
         )
@@ -6412,7 +6324,7 @@ mod tests {
         let (commands, commands_rx) = async_channel::bounded(16);
         let refused = tokio::spawn(async move {
             let mut refused = false;
-            while let Ok(AppEvent::Session { event, .. }) = events_rx.recv().await {
+            while let Ok(event) = events_rx.recv().await {
                 match event {
                     Event::InputReady => {
                         for command in [
@@ -6446,7 +6358,6 @@ mod tests {
                 &mut gamepad_task,
                 &mut FailedCodecs::default(),
                 &mut ResumeState::default(),
-                1,
                 SIGNALING_STAGE_TIMEOUT,
                 UDP_HANDSHAKE_TIMEOUT,
             ),
@@ -7202,7 +7113,6 @@ mod tests {
 
     #[cfg(test)]
     mod hot_path_benchmarks {
-        #![allow(dead_code)]
 
         use super::*;
         use std::alloc::{GlobalAlloc, Layout, System};
@@ -7261,8 +7171,6 @@ mod tests {
         }
 
         struct BenchFrame {
-            seq: u32,
-            key: bool,
             capture_us: u64,
             packets: Vec<Vec<u8>>,
             parity_packets: Vec<Vec<u8>>,
@@ -7298,7 +7206,6 @@ mod tests {
             receive_allocs: Vec<u64>,
             receive_alloc_bytes: Vec<u64>,
             completed: usize,
-            fec_recovered: usize,
             repair_requests: usize,
             keyframe_requests: usize,
         }
@@ -7549,8 +7456,6 @@ mod tests {
                 let parity_lost_initially = losses[packets.len()..].to_vec();
                 let capture_us = (index as u64 * 1_000_000) / 60;
                 frames.push(BenchFrame {
-                    seq,
-                    key,
                     capture_us,
                     packets,
                     parity_packets,
@@ -7816,6 +7721,7 @@ mod tests {
             })
         }
 
+        #[cfg(target_os = "macos")]
         fn annexb_test_frame(size: usize, seed: usize) -> Vec<u8> {
             let slices = 4;
             let mut out = Vec::with_capacity(size + slices * 8);
@@ -8357,7 +8263,6 @@ mod tests {
         let (commands, cmd_rx) = async_channel::bounded(16);
         let direct_udp = DirectUdpSlot::default();
         let handle = SessionHandle {
-            session_id: 1,
             commands,
             wants: Arc::new(AtomicBool::new(true)),
             direct_udp: direct_udp.clone(),
@@ -8374,7 +8279,7 @@ mod tests {
 
         // Relative mouse motion bypasses the command channel and lands directly on UDP.
         let rel = vec![14u8, 5, 0, 0xfb, 0xff];
-        handle.send_input(rel.clone());
+        handle.send_input(&rel);
         assert!(cmd_rx.try_recv().is_err());
         let mut buf = [0u8; 64];
         let n = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf))
@@ -8387,13 +8292,13 @@ mod tests {
         assert_eq!(payload, rel.as_slice());
 
         // Non-sequenced reliable control (e.g. audio toggle) still routes solely through Command::Input.
-        handle.send_input(vec![9, 1]);
+        handle.send_input(&[9, 1]);
         assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == [9, 1]));
 
         // Sequenced critical input (wheel / key / click / release) sends its UDP head-start
         // immediately off-loop AND queues PreSequencedInput for reliable WebSocket backup.
         let wheel = crate::protocol::encode_wheel_relative(0.0, 120.0);
-        handle.send_input(wheel.clone());
+        handle.send_input(&wheel);
         let n = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf))
             .await
             .unwrap()
@@ -8415,7 +8320,7 @@ mod tests {
 
         // Dropping the guard clears the direct target so future motion falls back to commands.
         drop(guard);
-        handle.send_input(rel.clone());
+        handle.send_input(&rel);
         assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == rel));
     }
 
@@ -8437,16 +8342,15 @@ mod tests {
             critical_input_sequence: seq,
         });
         let handle = SessionHandle {
-            session_id: 1,
             commands: cmd_tx,
             wants: Arc::new(AtomicBool::new(true)),
             direct_udp,
         };
 
         // Fill the 1-slot command channel so the next PreSequencedInput gets Full.
-        handle.send_input(vec![9, 1]);
+        handle.send_input(&[9, 1]);
         let click = crate::protocol::encode_pointer_button(true, 0, 0.5, 0.5);
-        handle.send_input_slice(&click);
+        handle.send_input(&click);
 
         // Must receive TWO identical sequenced UDP copies (head-start + full-channel fallback).
         let mut buf1 = [0u8; 64];
@@ -8466,7 +8370,7 @@ mod tests {
 
         // Closed command channel must not emit any UDP packet.
         drop(cmd_rx);
-        handle.send_input_slice(&click);
+        handle.send_input(&click);
         let res = tokio::time::timeout(Duration::from_millis(30), host_rx.recv(&mut buf1)).await;
         assert!(res.is_err(), "closed session must not send UDP input");
     }

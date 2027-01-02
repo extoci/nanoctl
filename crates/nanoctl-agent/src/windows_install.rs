@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(not(target_os = "macos"), test))]
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
@@ -16,16 +18,12 @@ pub(crate) struct InstallOptions {
     pub yes: bool,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UninstallOptions {
     pub purge: bool,
     pub yes: bool,
 }
 
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
-const TASK_NAME: &str = "nanoctl Agent";
 #[cfg(windows)]
 const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\nanoctl";
 #[cfg(windows)]
@@ -179,13 +177,7 @@ pub(crate) fn is_running_outside_install_root() -> bool {
     is_outside_install_root(&current, &root)
 }
 
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub(crate) fn is_running_outside_install_root() -> bool {
-    false
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn uninstalled_current_exe() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -203,7 +195,7 @@ pub(crate) fn uninstalled_current_exe() -> Option<PathBuf> {
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn format_install_command(exe: &Path) -> String {
     format!("\"{}\" install", exe.display())
 }

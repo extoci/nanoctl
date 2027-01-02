@@ -1368,7 +1368,7 @@ pub enum InputLane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum InjectedKey {
     Mapped(Key),
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     ScanCode(u16),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MacKeyCode(u16),

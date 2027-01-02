@@ -40,10 +40,10 @@ impl GameMouseSink for SessionSink {
         let (dx, dy) = self.deltas.drain();
         for (dx, dy) in split_i16_deltas(dx, dy) {
             if let Some(bytes) = encode_pointer_relative_array(dx, dy) {
-                session.send_input_slice(&bytes);
+                session.send_input(&bytes);
             }
         }
-        session.send_input_slice(&encode_pointer_button_relative_array(down, button));
+        session.send_input(&encode_pointer_button_relative_array(down, button));
     }
 }
 
@@ -232,10 +232,7 @@ impl<S: GameMouseSink> State<S> {
 mod tests {
     use super::*;
     use crate::session::{Command, DirectUdpSlot};
-    use std::{
-        sync::{atomic::AtomicBool, mpsc},
-        time::{Duration, Instant},
-    };
+    use std::sync::atomic::AtomicBool;
 
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<Event>>>);
@@ -389,7 +386,6 @@ mod tests {
         let (commands, receiver) = async_channel::bounded(capacity);
         (
             SessionHandle {
-                session_id: 1,
                 commands,
                 wants: Arc::new(AtomicBool::new(true)),
                 direct_udp: DirectUdpSlot::default(),

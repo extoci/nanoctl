@@ -1,4 +1,3 @@
-#![cfg_attr(not(feature = "media"), allow(dead_code))]
 #[cfg(all(windows, feature = "media"))]
 #[path = "udp_segmentation.rs"]
 mod segmentation;
@@ -2193,7 +2192,7 @@ impl UdpVideoSink {
 
     /// First encoded video frame reached the writer: capture and encoder
     /// startup are complete, so other capture subsystems may start now.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     pub fn video_started(&self) -> watch::Receiver<bool> {
         self.video_started.subscribe()
     }

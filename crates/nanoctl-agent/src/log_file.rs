@@ -72,7 +72,6 @@ impl Write for Writer {
 }
 
 /// One compressed block. Blocks that follow each other in a file read as one log.
-#[allow(dead_code)]
 pub fn block(text: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(text.len() / 8), Compression::fast());
     encoder.write_all(text)?;
@@ -80,7 +79,6 @@ pub fn block(text: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 /// Reads a block back. `None` when it holds more than `limit` bytes.
-#[allow(dead_code)]
 pub fn unblock(block: &[u8], limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut text = Vec::new();
     MultiGzDecoder::new(block)

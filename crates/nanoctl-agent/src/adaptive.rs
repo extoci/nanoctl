@@ -92,7 +92,6 @@ pub struct ViewerLimits {
 
 impl ViewerLimits {
     /// Bypassing the limits needs a recording to go with it.
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn during(self, recording: bool) -> Self {
         Self {
             unlimited: self.unlimited && recording,
@@ -100,7 +99,6 @@ impl ViewerLimits {
         }
     }
 
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn parse(data: &[u8]) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Envelope {
@@ -120,7 +118,6 @@ impl ViewerLimits {
         (envelope.kind == "quality").then_some(envelope.limits)
     }
 
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn resolve_dimensions(self, max_width: u32, max_height: u32) -> (u32, u32) {
         if self.unlimited {
             return (max_width, max_height);
@@ -135,7 +132,6 @@ impl ViewerLimits {
         )
     }
 
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn resolve(self, max_bitrate_kbps: u32, max_fps: u16) -> (u32, u16) {
         if self.unlimited {
             return (
@@ -256,7 +252,6 @@ impl RateController {
 
     /// Replaces the bitrate ceiling and frame-rate cap mid-session. The current estimate is kept
     /// below the new ceiling and the frame-rate tier is recomputed immediately.
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn set_limits(&mut self, ceiling_kbps: u32, max_fps: u16) -> RateDecision {
         self.ceiling = ceiling_kbps;
         self.max_fps = max_fps.max(1);

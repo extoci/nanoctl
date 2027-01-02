@@ -116,13 +116,12 @@ impl Drop for RelativeMouseRelay {
 mod tests {
     use super::*;
     use crate::session::DirectUdpSlot;
-    use std::{sync::atomic::AtomicBool, time::Instant};
+    use std::sync::atomic::AtomicBool;
 
     fn setup(capacity: usize) -> (SessionHandle, async_channel::Receiver<Command>) {
         let (commands, receiver) = async_channel::bounded(capacity);
         (
             SessionHandle {
-                session_id: 1,
                 commands,
                 wants: Arc::new(AtomicBool::new(true)),
                 direct_udp: DirectUdpSlot::default(),

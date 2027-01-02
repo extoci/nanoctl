@@ -30,7 +30,6 @@ impl VideoCodec {
         }
     }
 
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn parse(name: &str) -> Result<Self> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "h264" | "h.264" | "avc" => Self::H264,
@@ -40,7 +39,6 @@ impl VideoCodec {
         })
     }
 
-    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
@@ -83,7 +81,6 @@ pub fn host_codecs() -> Vec<VideoCodec> {
     codecs
 }
 
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn set_host_codecs(codecs: &[VideoCodec]) {
     if let Ok(mut current) = HOST_CODECS.write() {
         current.clear();
@@ -91,7 +88,6 @@ pub fn set_host_codecs(codecs: &[VideoCodec]) {
     }
 }
 
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn withdraw_host_codec(codec: VideoCodec) {
     if codec == VideoCodec::H264 {
         return;
@@ -243,7 +239,6 @@ fn find_start_code(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Calls `visit` for every Annex-B NAL unit header byte without allocating.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<()> {
     if bytes.len() > 32 * 1024 * 1024 {
         bail!("access unit exceeds the size limit");
@@ -268,7 +263,6 @@ fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<
 /// H.264 profile constraints that matter to the encoder. `Main` and `High` both
 /// permit CABAC; constraint_set0 in profile-iop means the bitstream is constrained
 /// to Baseline even when profile_idc is Main (RFC 6184 §8.1 / H.264 §A.2).
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut headers = Vec::new();
     visit_annex_b_nal_headers(bytes, |header| headers.push(header))?;
@@ -328,7 +322,6 @@ fn next_av1_obu(bytes: &[u8], offset: usize) -> Result<(u8, usize, usize)> {
 }
 
 /// Single-pass inspection of an AV1 temporal unit's OBUs.
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1AccessUnit {
     first_padding: Option<usize>,
@@ -342,7 +335,6 @@ pub struct Av1AccessUnit {
     pub frames: usize,
 }
 
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
 pub fn inspect_av1_access_unit(bytes: &[u8]) -> Result<Av1AccessUnit> {
     if bytes.len() > 32 * 1024 * 1024 {
         bail!("AV1 temporal unit exceeds the size limit");
@@ -392,7 +384,7 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
 /// Extracts the first non-empty `OBU_SEQUENCE_HEADER` from an AV1 OBU stream or an
 /// `AV1CodecConfigurationRecord` (`av1C`, 4-byte header with marker `0x81` followed by
 /// `configOBUs`, as returned by some Media Foundation AV1 MFTs in `MF_MT_MPEG_SEQUENCE_HEADER`).
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn extract_av1_sequence_header(bytes: &[u8]) -> Option<Vec<u8>> {
     fn scan_raw(slice: &[u8]) -> Option<Vec<u8>> {
         let mut offset = 0_usize;
@@ -436,7 +428,7 @@ pub fn prepend_av1_sequence_header(sequence_header: &[u8], access_unit: &mut Vec
 /// after any leading `OBU_TEMPORAL_DELIMITER`) without re-parsing the leading OBU.
 /// Reuse a warm output buffer when the header fits. Otherwise copy the
 /// payload directly to its final offset in a right-sized allocation.
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn prepend_av1_sequence_header_at(
     sequence_header: &[u8],
     insert_at: usize,
@@ -462,7 +454,6 @@ pub fn prepend_av1_sequence_header_at(
 }
 
 /// Validate before moving bytes, and refresh header offsets after compaction.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn prepare_av1_access_unit(bytes: &mut Vec<u8>) -> Result<Av1AccessUnit> {
     let info = inspect_av1_access_unit(bytes)?;
     let Some(first) = info.first_padding else {
@@ -549,7 +540,6 @@ fn prepare_annex_b(
 }
 
 /// Classify the frame and look for padding in the same header walk.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn prepare_access_unit(codec: VideoCodec, bytes: &mut Vec<u8>) -> bool {
     match codec {
         VideoCodec::H264 => prepare_annex_b(bytes, |h| h & 0x1f == 5, |h| h & 0x1f == 12),
@@ -579,7 +569,6 @@ pub fn is_coded_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
 }
 
 /// Whether an encoded access unit can start decoding without earlier frames.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => {
@@ -611,7 +600,7 @@ pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
 }
 
 /// Whether the stream configuration (SPS/PPS, VPS/SPS/PPS or AV1 sequence header) is present.
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn has_parameter_sets(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => {
@@ -645,7 +634,6 @@ pub fn has_parameter_sets(codec: VideoCodec, bytes: &[u8]) -> bool {
 }
 
 /// Rejects an opening access unit that a fresh decoder could not start from.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn validate_initial_access_unit(codec: VideoCodec, bytes: &[u8]) -> Result<()> {
     match codec {
         VideoCodec::H264 => {

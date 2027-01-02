@@ -1,5 +1,4 @@
 // The serde wire schema intentionally retains fields the app does not render yet.
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -63,29 +62,21 @@ impl Endpoint {
     }
 }
 
-// These DTOs retain the server's camelCase names and fields not yet shown in the UI.
+// These DTOs retain the server's camelCase names and only what the app reads.
 #[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub struct DisplayInfo {
     pub id: String,
     pub name: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default)]
-    pub scaleFactor: Option<f64>,
-    #[serde(default)]
-    pub primary: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub struct AudioOutput {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub isDefault: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize, Default)]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub struct Capabilities {
     pub protocolVersion: u8,
     #[serde(default)]
@@ -97,14 +88,6 @@ pub struct Capabilities {
     #[serde(default)]
     pub audioOutputs: Option<Vec<AudioOutput>>,
     #[serde(default)]
-    pub clipboard: Option<bool>,
-    #[serde(default)]
-    pub input: Option<bool>,
-    #[serde(default)]
-    pub remoteInput: Option<bool>,
-    #[serde(default)]
-    pub binaryInput: Option<bool>,
-    #[serde(default)]
     pub binaryWebSocketInput: Option<bool>,
     #[serde(default)]
     pub sequencedInput: Option<bool>,
@@ -112,8 +95,6 @@ pub struct Capabilities {
     pub sequencedInputRecovery: Option<bool>,
     #[serde(default)]
     pub sequencedWheelInput: Option<bool>,
-    #[serde(default)]
-    pub gamepad: Option<bool>,
     #[serde(default)]
     pub liveRecording: Option<bool>,
     #[serde(default)]
@@ -132,24 +113,16 @@ pub struct Capabilities {
     pub displays: Vec<DisplayInfo>,
 }
 #[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
-pub struct ViewerInfo {
-    pub mayControl: bool,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub struct HostInfo {
-    pub hostName: String,
     #[serde(default)]
     pub platform: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
     pub displays: Option<Vec<DisplayInfo>>,
-    pub remoteInput: bool,
     #[serde(default, rename = "udpTransport")]
     pub udp_transport: Option<bool>,
-    pub viewer: ViewerInfo,
     pub capabilities: Capabilities,
 }
 impl HostInfo {
@@ -167,15 +140,13 @@ impl HostInfo {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub struct UdpReadyInfo {
     pub address: String,
     pub port: u16,
     pub token: String,
     pub codec: String,
     pub audio: bool,
-    #[serde(default)]
-    pub mtu: Option<u16>,
     #[serde(default, rename = "videoRepair")]
     pub video_repair: Option<bool>,
 }
@@ -205,7 +176,7 @@ pub enum Route {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 pub enum ServerMessage {
     #[serde(rename = "hello")]
     Hello {
@@ -226,8 +197,6 @@ pub enum ServerMessage {
         token: String,
         codec: String,
         audio: bool,
-        #[serde(default)]
-        mtu: Option<u16>,
         #[serde(default, rename = "videoRepair")]
         video_repair: Option<bool>,
     },
@@ -238,8 +207,6 @@ pub enum ServerMessage {
         token: String,
         codec: String,
         audio: bool,
-        #[serde(default)]
-        mtu: Option<u16>,
         #[serde(default, rename = "videoRepair")]
         video_repair: Option<bool>,
     },
@@ -638,34 +605,6 @@ impl UdpGamepadFeedbackSequenceValidator {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code, non_snake_case)]
-pub struct DiscoveredHost {
-    #[serde(default)]
-    pub hostName: String,
-    #[serde(default)]
-    pub dnsName: Option<String>,
-    #[serde(default)]
-    pub os: Option<String>,
-    #[serde(default = "yes")]
-    pub online: bool,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub codecs: Vec<String>,
-    #[serde(default, rename = "latencyMs")]
-    pub latency_ms: Option<f64>,
-}
-fn yes() -> bool {
-    true
-}
-#[derive(Debug, Deserialize)]
-pub struct HostDirectory {
-    #[serde(rename = "self")]
-    pub self_host: DiscoveredHost,
-    pub hosts: Vec<DiscoveredHost>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct HostSettings {
     pub codec: Option<String>,
@@ -689,28 +628,6 @@ pub fn encode_key(down: bool, repeat: bool, code: &str, key: &str) -> Option<Vec
     Some(out)
 }
 
-#[inline]
-pub fn encode_key_stack(
-    down: bool,
-    repeat: bool,
-    code: &str,
-    key: &str,
-) -> Option<([u8; 64], usize)> {
-    let code = code.as_bytes();
-    let key = key.as_bytes();
-    let total = 4 + code.len() + key.len();
-    if key.is_empty() || code.len() > 255 || key.len() > 255 || total > 64 {
-        return None;
-    }
-    let mut out = [0u8; 64];
-    out[0] = 13;
-    out[1] = (!down as u8) | ((repeat as u8) << 1);
-    out[2] = code.len() as u8;
-    out[3] = key.len() as u8;
-    out[4..4 + code.len()].copy_from_slice(code);
-    out[4 + code.len()..total].copy_from_slice(key);
-    Some((out, total))
-}
 pub fn encode_release() -> Vec<u8> {
     vec![7]
 }
@@ -1060,7 +977,6 @@ mod tests {
                 token,
                 codec,
                 audio,
-                mtu,
                 video_repair,
             } => {
                 assert_eq!(address, "100.64.0.2");
@@ -1068,7 +984,6 @@ mod tests {
                 assert_eq!(parse_udp_token(&token).unwrap(), 42);
                 assert_eq!(codec, "hevc");
                 assert!(audio);
-                assert_eq!(mtu, Some(1160));
                 assert_eq!(video_repair, Some(true));
             }
             _ => panic!("expected UdpReady"),
