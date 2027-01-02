@@ -1,6 +1,4 @@
 use std::env;
-#[cfg(feature = "svt-av1")]
-use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -58,42 +56,23 @@ fn embed_av2() {
     std::fs::write(list, format!("&[{files}]")).unwrap();
 }
 
+/// `packaging/build-svt.sh` builds the library and names its folders.
 #[cfg(feature = "svt-av1")]
 fn build_svt_av1() {
-    println!("cargo:rerun-if-env-changed=NANOCTL_SVT_AV1_INCLUDE");
-    println!("cargo:rerun-if-env-changed=NANOCTL_SVT_AV1_STATIC");
-    let archive = env::var_os("NANOCTL_SVT_AV1_STATIC").map(PathBuf::from);
-    // pkg-config supplies them where it exists; NANOCTL_SVT_AV1_INCLUDE covers platforms
-    // where a vendored tree is the only source of EbSvtAv1Enc.h.
-    let include_paths: Vec<PathBuf> = match env::var_os("NANOCTL_SVT_AV1_INCLUDE") {
-        Some(dir) if !dir.is_empty() => vec![PathBuf::from(dir)],
-        _ => {
-            pkg_config::Config::new()
-                .cargo_metadata(false)
-                .statik(false)
-                .probe("SvtAv1Enc")
-                .expect(
-                    "feature svt-av1 requires system libSvtAv1Enc headers or \
-                 NANOCTL_SVT_AV1_INCLUDE=<dir containing EbSvtAv1Enc.h>",
-                )
-                .include_paths
-        }
+    let folder = |name: &str| {
+        println!("cargo:rerun-if-env-changed={name}");
+        env::var(name).unwrap_or_else(|_| {
+            panic!("the svt-av1 feature needs {name}, which packaging/build-svt.sh sets")
+        })
     };
-    let mut build = cc::Build::new();
-    build.file("src/svt_av1_shim.c");
-    if archive.is_some() {
-        build.define("NANO_SVT_STATIC", None);
-    }
-    for include in include_paths {
-        // svt-av1 headers live in an svt-av1/ subdirectory on most systems.
-        build.include(include.join("svt-av1"));
-        build.include(include);
-    }
-    build.compile("nanoctl_svt_av1_shim");
-    if let Some(dir) = archive {
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:rustc-link-lib=static=SvtAv1Enc");
-        println!("cargo:rerun-if-changed={}", dir.display());
-    }
+    let include = folder("NANOCTL_SVT_AV1_INCLUDE");
+    let library = folder("NANOCTL_SVT_AV1_STATIC");
+    cc::Build::new()
+        .file("src/svt_av1_shim.c")
+        .include(include)
+        .compile("nanoctl_svt_av1_shim");
+    println!("cargo:rustc-link-search=native={library}");
+    println!("cargo:rustc-link-lib=static=SvtAv1Enc");
+    println!("cargo:rerun-if-changed={library}");
     println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
 }
