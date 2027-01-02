@@ -274,6 +274,20 @@ impl SendRateWindow {
         }
         self.writes.iter().map(|(_, bytes)| *bytes).sum::<usize>() as f64 * 8.0 / 2000.0
     }
+
+    /// The rate of the fastest half second.
+    fn peak_kbps(&self) -> f64 {
+        let (mut start, mut bytes, mut peak) = (0, 0, 0);
+        for (at, written) in &self.writes {
+            bytes += written;
+            while at.saturating_duration_since(self.writes[start].0) > Duration::from_millis(500) {
+                bytes -= self.writes[start].1;
+                start += 1;
+            }
+            peak = peak.max(bytes);
+        }
+        peak as f64 * 8.0 / 500.0
+    }
 }
 
 #[derive(Default)]
@@ -5649,11 +5663,15 @@ fn spawn_video_inner(
                             .writes
                             .push_back((now, overhead as usize));
                     }
-                    let send_kbps = producer_stats.send_window.lock().unwrap().kbps(now);
+                    let (send_kbps, send_peak_kbps) = {
+                        let mut window = producer_stats.send_window.lock().unwrap();
+                        (window.kbps(now), window.peak_kbps())
+                    };
                     producer_stats
                         .send_kbps
                         .store(send_kbps as u32, Ordering::Relaxed);
                     controller.update_sender(send_kbps, pacer.idle(), now);
+                    controller.update_send_peak(send_peak_kbps);
                     let udp_backpressure = producer_stats
                         .udp_backpressure_events
                         .load(Ordering::Relaxed);
