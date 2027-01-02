@@ -694,8 +694,7 @@ fn append_record(out: &mut Vec<u8>, pad: &ControllerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller_hub::preview_dualsense_state;
-    use crate::dualsense::{DualSenseColorway, DualSenseOutput};
+    use crate::controller_hub::test_dualsense;
 
     #[test]
     fn only_moves_of_touches_that_start_during_a_paste_are_skipped() {
@@ -766,12 +765,7 @@ mod tests {
 
     #[test]
     fn disconnect_keeps_feedback_slots_on_the_reported_controller() {
-        let mut first = preview_dualsense_state(
-            0.0,
-            DualSenseOutput::default(),
-            false,
-            DualSenseColorway::MIDNIGHT_BLACK,
-        );
+        let mut first = test_dualsense();
         first.id = "first".into();
         let mut second = first.clone();
         second.id = "second".into();
@@ -783,12 +777,7 @@ mod tests {
 
     #[test]
     fn encode_full_snapshot_matches_expected_wire_format_without_cloning_snapshot() {
-        let mut pad = preview_dualsense_state(
-            0.0,
-            DualSenseOutput::default(),
-            false,
-            DualSenseColorway::MIDNIGHT_BLACK,
-        );
+        let mut pad = test_dualsense();
         pad.id = "hid:dualsense-0".into();
         pad.buttons.cross = true;
         pad.left_stick = [0.5, -0.5];
@@ -850,12 +839,7 @@ mod tests {
 
     #[test]
     fn dualsense_sets_playstation_flags_and_emits_extended_arrival_touch_battery_and_motion() {
-        let mut pad = preview_dualsense_state(
-            0.0,
-            DualSenseOutput::default(),
-            false,
-            DualSenseColorway::MIDNIGHT_BLACK,
-        );
+        let mut pad = test_dualsense();
         pad.id = "sony-0".into();
         pad.buttons.l2 = true;
         pad.buttons.r2 = false;

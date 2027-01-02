@@ -1,16 +1,11 @@
-// Controller capability helpers are part of the hardware abstraction surface.
-#![allow(dead_code)]
-
 //! Background controller hub combining direct Sony HID (DualSense, DualSense Edge,
 //! DualShock 4) with `gilrs` for all other connected gamepads. On Windows, Xbox
 //! pads found by `gilrs` get their input from XInput.
 
 use crate::dualsense::{
-    ButtonState, DualSenseColorway, DualSenseOutput, ImuState, LightbarBrightness,
-    MAX_SONY_OUTPUT_REPORT_LEN, MuteLedMode, SONY_VID, SonyCalibration, SonyModel, TouchPoint,
-    Transport, TriggerEffect, build_serial_info_request, colorway_from_serial, decode_sony_input,
-    encode_ds4_output_into, encode_dualsense_output_into, parse_serial_from_system_info_report,
-    parse_sony_calibration,
+    ButtonState, DualSenseOutput, ImuState, MAX_SONY_OUTPUT_REPORT_LEN, SONY_VID, SonyCalibration,
+    SonyModel, TouchPoint, Transport, TriggerEffect, decode_sony_input, encode_ds4_output_into,
+    encode_dualsense_output_into, parse_sony_calibration,
 };
 use crate::haptics_player;
 use crate::protocol::GamepadFeedback;
@@ -79,15 +74,6 @@ impl ControllerKind {
     pub fn is_dualsense(self) -> bool {
         matches!(self, Self::DualSense | Self::DualSenseEdge)
     }
-
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::DualSense => "DualSense",
-            Self::DualSenseEdge => "DualSense Edge",
-            Self::DualShock4 => "DualShock 4",
-            Self::Generic => "Gamepad",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,8 +81,6 @@ pub struct ControllerState {
     pub id: String,
     pub name: String,
     pub kind: ControllerKind,
-    pub colorway: DualSenseColorway,
-    pub serial: Option<String>,
     pub transport: Option<Transport>,
     pub has_hid_output: bool,
     pub has_adaptive_triggers: bool,
@@ -111,18 +95,6 @@ pub struct ControllerState {
     pub imu: ImuState,
     pub battery_percent: Option<u8>,
     pub charging: bool,
-    pub poll_hz: u32,
-    pub output: DualSenseOutput,
-    pub rainbow: bool,
-    pub last_error: Option<String>,
-}
-
-fn clone_opt_string_into(src: &Option<String>, dst: &mut Option<String>) {
-    match (src, dst) {
-        (Some(s), Some(d)) => d.clone_from(s),
-        (Some(s), dst_slot @ None) => *dst_slot = Some(s.clone()),
-        (None, dst_slot) => *dst_slot = None,
-    }
 }
 
 impl ControllerState {
@@ -130,8 +102,6 @@ impl ControllerState {
         self.id.clone_from(&src.id);
         self.name.clone_from(&src.name);
         self.kind = src.kind;
-        self.colorway = src.colorway;
-        clone_opt_string_into(&src.serial, &mut self.serial);
         self.transport = src.transport;
         self.has_hid_output = src.has_hid_output;
         self.has_adaptive_triggers = src.has_adaptive_triggers;
@@ -146,10 +116,6 @@ impl ControllerState {
         self.imu = src.imu;
         self.battery_percent = src.battery_percent;
         self.charging = src.charging;
-        self.poll_hz = src.poll_hz;
-        self.output = src.output;
-        self.rainbow = src.rainbow;
-        clone_opt_string_into(&src.last_error, &mut self.last_error);
     }
 }
 
@@ -165,55 +131,12 @@ fn sync_controllers_vec(src: &[ControllerState], dst: &mut Vec<ControllerState>)
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ControllerSnapshot {
-    pub controllers: Vec<ControllerState>,
-    pub hid_available: bool,
-    pub hid_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OutputPatch {
-    pub lightbar_rgb: Option<[u8; 3]>,
-    pub lightbar_brightness: Option<LightbarBrightness>,
-    pub player_leds: Option<u8>,
-    pub mute_led: Option<MuteLedMode>,
-    pub rumble_left: Option<u8>,
-    pub rumble_right: Option<u8>,
-    pub left_trigger: Option<TriggerEffect>,
-    pub right_trigger: Option<TriggerEffect>,
-}
-
 #[derive(Debug, Clone)]
 pub enum ControllerCommand {
     HostFeedback {
         id: String,
         feedback: GamepadFeedback,
     },
-    SetOutput {
-        id: String,
-        patch: OutputPatch,
-    },
-    PulseRumble {
-        id: String,
-        left: u8,
-        right: u8,
-        duration_ms: u64,
-    },
-    PulseTriggers {
-        id: String,
-        left: TriggerEffect,
-        right: TriggerEffect,
-        duration_ms: u64,
-    },
-    SetRainbow {
-        id: String,
-        enabled: bool,
-    },
-    ResetOutputs {
-        id: String,
-    },
-    StopActuators,
     Shutdown,
 }
 
@@ -227,19 +150,17 @@ struct OpenSonyHid {
     state: ControllerState,
     sequence: u8,
     bt_fade_cleared: bool,
+    output: DualSenseOutput,
     pulses: OutputPulses,
     haptics: HapticsOutput,
     /// The current rumble stands in for haptics the controller cannot play yet.
     rumble_from_haptics: bool,
-    /// Set when `state.output` still has to be written to the controller.
+    /// Set when `output` still has to be written to the controller.
     output_pending: bool,
+    write_failed: bool,
     /// Newest undecoded input report. `latest_len` is 0 when there is none.
     latest: [u8; MAX_INPUT_REPORT_LEN],
     latest_len: usize,
-    reports_in_window: u32,
-    window_start: Instant,
-    rainbow_phase: f32,
-    last_rainbow_write: Instant,
 }
 
 enum HapticsOutput {
@@ -251,102 +172,24 @@ enum HapticsOutput {
 }
 
 #[derive(Default)]
-pub(crate) struct OutputPulses {
+struct OutputPulses {
     rumble_until: Option<Instant>,
-    rumble_restore: Option<(u8, u8)>,
     trigger_until: Option<Instant>,
-    trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
 }
 
 impl OutputPulses {
-    pub(crate) fn apply_patch(&mut self, output: &mut DualSenseOutput, patch: OutputPatch) {
-        if let Some(rgb) = patch.lightbar_rgb {
-            output.lightbar_rgb = rgb;
-        }
-        if let Some(brightness) = patch.lightbar_brightness {
-            output.lightbar_brightness = brightness;
-        }
-        if let Some(leds) = patch.player_leds {
-            output.player_leds = leds;
-        }
-        if let Some(mode) = patch.mute_led {
-            output.mute_led = mode;
-        }
-        // A manual actuator edit ends that group's test pulse. Restore the
-        // untouched side so it cannot retain a pulse value without a deadline.
-        if patch.rumble_left.is_some() || patch.rumble_right.is_some() {
-            self.rumble_until = None;
-            if let Some((left, right)) = self.rumble_restore.take() {
-                output.rumble_left = left;
-                output.rumble_right = right;
-            }
-            if let Some(left) = patch.rumble_left {
-                output.rumble_left = left;
-            }
-            if let Some(right) = patch.rumble_right {
-                output.rumble_right = right;
-            }
-        }
-        if patch.left_trigger.is_some() || patch.right_trigger.is_some() {
-            self.trigger_until = None;
-            if let Some((left, right)) = self.trigger_restore.take() {
-                output.left_trigger = left;
-                output.right_trigger = right;
-            }
-            if let Some(left) = patch.left_trigger {
-                output.left_trigger = left;
-            }
-            if let Some(right) = patch.right_trigger {
-                output.right_trigger = right;
-            }
-        }
-    }
-
-    pub(crate) fn pulse_rumble(
-        &mut self,
-        output: &mut DualSenseOutput,
-        left: u8,
-        right: u8,
-        until: Instant,
-    ) {
-        self.rumble_restore
-            .get_or_insert((output.rumble_left, output.rumble_right));
-        output.rumble_left = left;
-        output.rumble_right = right;
-        self.rumble_until = Some(until);
-    }
-
-    pub(crate) fn pulse_triggers(
-        &mut self,
-        output: &mut DualSenseOutput,
-        left: TriggerEffect,
-        right: TriggerEffect,
-        until: Instant,
-    ) {
-        self.trigger_restore
-            .get_or_insert((output.left_trigger, output.right_trigger));
-        output.left_trigger = left;
-        output.right_trigger = right;
-        self.trigger_until = Some(until);
-    }
-
-    pub(crate) fn expire(&mut self, output: &mut DualSenseOutput, now: Instant) -> bool {
+    fn expire(&mut self, output: &mut DualSenseOutput, now: Instant) -> bool {
         let mut changed = false;
         if self.trigger_until.is_some_and(|until| now >= until) {
             self.trigger_until = None;
-            let (left, right) = self
-                .trigger_restore
-                .take()
-                .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
-            output.left_trigger = left;
-            output.right_trigger = right;
+            output.left_trigger = TriggerEffect::Off;
+            output.right_trigger = TriggerEffect::Off;
             changed = true;
         }
         if self.rumble_until.is_some_and(|until| now >= until) {
             self.rumble_until = None;
-            let (left, right) = self.rumble_restore.take().unwrap_or((0, 0));
-            output.rumble_left = left;
-            output.rumble_right = right;
+            output.rumble_left = 0;
+            output.rumble_right = 0;
             changed = true;
         }
         changed
@@ -364,7 +207,6 @@ impl OpenSonyHid {
             Ok(0) => true,
             Ok(len) => {
                 self.latest_len = len;
-                self.reports_in_window = self.reports_in_window.saturating_add(1);
                 true
             }
             // The next nonblocking read reports the error and drops the device.
@@ -387,7 +229,7 @@ impl OpenSonyHid {
             }
             return false;
         };
-        let output = &mut self.state.output;
+        let output = &mut self.output;
         if std::mem::take(&mut self.rumble_from_haptics) {
             (output.rumble_left, output.rumble_right) = (0, 0);
             self.pulses.rumble_until = None;
@@ -417,7 +259,7 @@ impl OpenSonyHid {
             let clear_fade = self.transport == Transport::Bluetooth && !self.bt_fade_cleared;
             let len = encode_dualsense_output_into(
                 self.transport,
-                &self.state.output,
+                &self.output,
                 self.sequence,
                 clear_fade,
                 &mut report,
@@ -428,34 +270,33 @@ impl OpenSonyHid {
             }
             len
         } else {
-            encode_ds4_output_into(self.transport, &self.state.output, &mut report)
+            encode_ds4_output_into(self.transport, &self.output, &mut report)
         };
-        match self.device.write(&report[..len]) {
-            Ok(_) => self.state.last_error = None,
-            Err(err) => self.state.last_error = Some(err.to_string()),
-        }
-    }
 
-    fn reset_outputs(&mut self) {
-        self.state.rainbow = false;
-        self.pulses = OutputPulses::default();
-        self.state.output = DualSenseOutput::default();
-        self.output_pending = true;
+        let result = self.device.write(&report[..len]);
+        if !self.write_failed
+            && let Err(error) = &result
+        {
+            crate::recorder::note(
+                "controller.write",
+                || serde_json::json!({ "failed": error.to_string() }),
+            );
+        }
+        self.write_failed = result.is_err();
     }
 
     fn stop_actuators_on_close(&mut self) {
-        self.state.output.rumble_left = 0;
-        self.state.output.rumble_right = 0;
-        self.state.output.left_trigger = TriggerEffect::Off;
-        self.state.output.right_trigger = TriggerEffect::Off;
-        self.state.output.audio_haptics = false;
-        self.pulses = OutputPulses::default();
+        self.output.rumble_left = 0;
+        self.output.rumble_right = 0;
+        self.output.left_trigger = TriggerEffect::Off;
+        self.output.right_trigger = TriggerEffect::Off;
+        self.output.audio_haptics = false;
         self.write_output();
     }
 }
 
 pub struct ControllerHub {
-    snapshot: Arc<Mutex<ControllerSnapshot>>,
+    snapshot: Arc<Mutex<Vec<ControllerState>>>,
     cmd_tx: async_channel::Sender<ControllerCommand>,
     input_rx: async_channel::Receiver<()>,
     motion_wanted: Arc<AtomicBool>,
@@ -464,7 +305,7 @@ pub struct ControllerHub {
 
 impl ControllerHub {
     pub fn start() -> Self {
-        let snapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
+        let snapshot = Arc::new(Mutex::new(Vec::new()));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         // Capacity one is a coalescing wake-up slot: a session that is busy
         // serializing one report only needs to know that input changed again.
@@ -488,18 +329,11 @@ impl ControllerHub {
         }
     }
 
-    pub fn snapshot(&self) -> ControllerSnapshot {
-        self.snapshot
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
-    }
-
     /// Borrows the current controller list under the snapshot lock without
     /// cloning `ControllerState` structs or their `String` IDs/names.
     pub fn with_controllers<R>(&self, f: impl FnOnce(&[ControllerState]) -> R) -> R {
         match self.snapshot.lock() {
-            Ok(guard) => f(&guard.controllers),
+            Ok(guard) => f(&guard),
             Err(_) => f(&[]),
         }
     }
@@ -608,8 +442,6 @@ struct HidScan {
     opened: Vec<OpenSonyHid>,
     /// Second handles for the controllers that asked for haptics.
     haptics: Vec<(String, HidDevice)>,
-    available: bool,
-    error: Option<String>,
 }
 
 struct ScanRequest {
@@ -697,12 +529,14 @@ fn scan_hid_devices(api: &mut Option<HidApi>, request: &ScanRequest) -> HidScan 
             api.refresh_devices()
         };
         if let Err(err) = refreshed {
+            crate::recorder::note(
+                "controller.scan",
+                || serde_json::json!({ "failed": err.to_string() }),
+            );
             return HidScan {
                 present_ids: None,
                 opened: Vec::new(),
                 haptics: Vec::new(),
-                available: true,
-                error: Some(err.to_string()),
             };
         }
     } else {
@@ -714,8 +548,6 @@ fn scan_hid_devices(api: &mut Option<HidApi>, request: &ScanRequest) -> HidScan 
             present_ids: None,
             opened: Vec::new(),
             haptics: Vec::new(),
-            available: false,
-            error: Some("HID API unavailable".to_string()),
         };
     };
     let mut present_ids = Vec::new();
@@ -755,8 +587,6 @@ fn scan_hid_devices(api: &mut Option<HidApi>, request: &ScanRequest) -> HidScan 
         present_ids: Some(present_ids),
         opened,
         haptics,
-        available: true,
-        error: None,
     }
 }
 
@@ -794,21 +624,6 @@ fn prepare_sony_device(
                 .or_else(|| parse_sony_calibration(&cal_buf[..n], model, true))
         })
     };
-    let serial = if model.is_dualsense() {
-        read_dualsense_serial(&device).or_else(|| {
-            info.serial_number()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-    } else {
-        info.serial_number()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let colorway = serial
-        .as_deref()
-        .and_then(colorway_from_serial)
-        .unwrap_or_else(|| DualSenseColorway::default_for(model));
     let name = info
         .product_string()
         .filter(|s| !s.trim().is_empty())
@@ -818,8 +633,6 @@ fn prepare_sony_device(
         id,
         name,
         kind: ControllerKind::from_sony(model),
-        colorway,
-        serial,
         transport: Some(Transport::Usb),
         has_hid_output: true,
         has_adaptive_triggers: model.is_dualsense(),
@@ -834,10 +647,6 @@ fn prepare_sony_device(
         imu: ImuState::default(),
         battery_percent: None,
         charging: false,
-        poll_hz: 0,
-        output: DualSenseOutput::default(),
-        rainbow: false,
-        last_error: None,
     };
     OpenSonyHid {
         model,
@@ -847,28 +656,24 @@ fn prepare_sony_device(
         state,
         sequence: 0,
         bt_fade_cleared: false,
+        output: DualSenseOutput::default(),
         pulses: OutputPulses::default(),
         haptics: HapticsOutput::Unused,
         rumble_from_haptics: false,
         output_pending: false,
+        write_failed: false,
         latest: [0; MAX_INPUT_REPORT_LEN],
         latest_len: 0,
-        reports_in_window: 0,
-        window_start: Instant::now(),
-        rainbow_phase: 0.0,
-        last_rainbow_write: Instant::now(),
     }
 }
 
 fn run_worker(
-    snapshot: Arc<Mutex<ControllerSnapshot>>,
+    snapshot: Arc<Mutex<Vec<ControllerState>>>,
     cmd_rx: async_channel::Receiver<ControllerCommand>,
     input_tx: async_channel::Sender<()>,
     motion_wanted: Arc<AtomicBool>,
 ) {
     let mut discovery = HidDiscovery::start(thread::current());
-    let mut hid_available = false;
-    let mut hid_error = None;
     let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
     let mut gilrs = Gilrs::new().ok();
     #[cfg(target_os = "windows")]
@@ -907,8 +712,6 @@ fn run_worker(
         initialized = true;
         if let Some(scan) = scan {
             state_dirty = true;
-            hid_available = scan.available;
-            hid_error = scan.error;
             if let Some(present_ids) = scan.present_ids {
                 for dev in scan.opened {
                     sony_devices.insert(dev.state.id.clone(), dev);
@@ -932,7 +735,6 @@ fn run_worker(
                 match dev.device.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        dev.reports_in_window = dev.reports_in_window.saturating_add(1);
                         std::mem::swap(&mut buf, &mut dev.latest);
                         dev.latest_len = n;
                     }
@@ -965,14 +767,6 @@ fn run_worker(
                     dev.state.battery_percent = parsed.battery_percent;
                 }
                 dev.state.charging = parsed.charging;
-            }
-            let elapsed = now.duration_since(dev.window_start);
-            if elapsed >= Duration::from_millis(500) {
-                state_dirty = true;
-                let secs = elapsed.as_secs_f32().max(0.001);
-                dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
-                dev.reports_in_window = 0;
-                dev.window_start = now;
             }
         }
         if !dead_ids.is_empty() {
@@ -1049,17 +843,11 @@ fn run_worker(
             controllers.truncate(count);
             sort_controllers(&mut controllers);
 
-            // Only wake sessions for input-relevant state transitions. Output
-            // feedback, battery bookkeeping, and poll-rate metadata change in the
-            // same worker loop but must not make every session reserialize input.
+            // Battery updates alone must not wake the session.
             let input_changed = update_input_signature(&controllers, &mut last_input_signature);
 
             if let Ok(mut guard) = snapshot.lock() {
-                sync_controllers_vec(&controllers, &mut guard.controllers);
-                guard.hid_available = hid_available;
-                if guard.hid_error != hid_error {
-                    guard.hid_error = hid_error.clone();
-                }
+                sync_controllers_vec(&controllers, &mut guard);
             }
             if input_changed || (motion_changed && motion_wanted.load(Ordering::Relaxed)) {
                 let _ = input_tx.try_send(());
@@ -1069,10 +857,8 @@ fn run_worker(
         // 4. Apply commands *after* publishing input. HID output writes block
         // until the controller accepts them, so only mark devices here and
         // write the newest output once below, however many commands queued up.
-        let mut output_dirty = false;
         let mut should_shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
-            output_dirty = true;
             match cmd {
                 ControllerCommand::HostFeedback { id, mut feedback } => {
                     let mut from_haptics = false;
@@ -1103,7 +889,7 @@ fn run_worker(
                         from_haptics = true;
                     }
                     if let Some(dev) = sony_devices.get_mut(&id) {
-                        if apply_host_feedback(&mut dev.state.output, &feedback) {
+                        if apply_host_feedback(&mut dev.output, &feedback) {
                             match &feedback {
                                 GamepadFeedback::Rumble { duration_ms, .. } => {
                                     dev.rumble_from_haptics = from_haptics;
@@ -1170,62 +956,6 @@ fn run_worker(
                         }
                     }
                 }
-                ControllerCommand::SetOutput { id, patch } => {
-                    if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.pulses.apply_patch(&mut dev.state.output, patch);
-                        dev.output_pending = true;
-                    }
-                }
-                ControllerCommand::PulseRumble {
-                    id,
-                    left,
-                    right,
-                    duration_ms,
-                } => {
-                    if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.pulses.pulse_rumble(
-                            &mut dev.state.output,
-                            left,
-                            right,
-                            Instant::now() + Duration::from_millis(duration_ms.max(50)),
-                        );
-                        dev.output_pending = true;
-                    }
-                }
-                ControllerCommand::PulseTriggers {
-                    id,
-                    left,
-                    right,
-                    duration_ms,
-                } => {
-                    if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.pulses.pulse_triggers(
-                            &mut dev.state.output,
-                            left,
-                            right,
-                            Instant::now() + Duration::from_millis(duration_ms.max(50)),
-                        );
-                        dev.output_pending = true;
-                    }
-                }
-                ControllerCommand::SetRainbow { id, enabled } => {
-                    if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.state.rainbow = enabled;
-                        if !enabled {
-                            dev.output_pending = true;
-                        }
-                    }
-                }
-                ControllerCommand::ResetOutputs { id } => {
-                    if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.reset_outputs();
-                    }
-                }
-                ControllerCommand::StopActuators => {
-                    for dev in sony_devices.values_mut() {
-                        dev.stop_actuators_on_close();
-                    }
-                }
                 ControllerCommand::Shutdown => {
                     should_shutdown = true;
                     break;
@@ -1243,33 +973,13 @@ fn run_worker(
             break;
         }
 
-        // 5. Run blocking USB/Bluetooth HID output writes (commands, pulse expiry
-        // and rainbow LED updates) last, at most once per device, so hid_write
-        // stalls cannot delay outgoing gamepad UDP.
+        // Write once per device after publishing input so HID stalls cannot delay it.
         for dev in sony_devices.values_mut() {
-            if dev.pulses.expire(&mut dev.state.output, now) {
-                dev.output_pending = true;
-            }
-            if dev.state.rainbow
-                && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
-            {
-                dev.last_rainbow_write = now;
-                dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
-                dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
+            if dev.pulses.expire(&mut dev.output, now) {
                 dev.output_pending = true;
             }
             if dev.output_pending {
-                output_dirty = true;
                 dev.write_output();
-            }
-        }
-        if output_dirty && let Ok(mut guard) = snapshot.lock() {
-            for dev in sony_devices.values() {
-                if let Some(slot) = guard.controllers.iter_mut().find(|c| c.id == dev.state.id) {
-                    slot.output = dev.state.output;
-                    slot.rainbow = dev.state.rainbow;
-                    slot.last_error.clone_from(&dev.state.last_error);
-                }
             }
         }
 
@@ -1473,8 +1183,6 @@ pub(crate) fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mu
     dst.name.clear();
     dst.name.push_str(pad.name());
     dst.kind = kind;
-    dst.colorway = DualSenseColorway::MIDNIGHT_BLACK;
-    dst.serial = None;
     dst.transport = None;
     dst.has_hid_output = false;
     dst.has_adaptive_triggers = false;
@@ -1499,10 +1207,6 @@ pub(crate) fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mu
     dst.imu = ImuState::default();
     dst.battery_percent = battery_percent;
     dst.charging = charging;
-    dst.poll_hz = 125;
-    dst.output = DualSenseOutput::default();
-    dst.rainbow = false;
-    dst.last_error = None;
 }
 
 pub(crate) fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
@@ -1525,8 +1229,6 @@ pub(crate) fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> Control
         id: format!("gilrs:{id:?}"),
         name: pad.name().to_string(),
         kind,
-        colorway: DualSenseColorway::MIDNIGHT_BLACK,
-        serial: None,
         transport: None,
         has_hid_output: false,
         has_adaptive_triggers: false,
@@ -1551,176 +1253,66 @@ pub(crate) fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> Control
         imu: ImuState::default(),
         battery_percent,
         charging,
-        poll_hz: 125,
-        output: DualSenseOutput::default(),
-        rainbow: false,
-        last_error: None,
     }
 }
 
-pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
-    let h6 = (h.rem_euclid(1.0)) * 6.0;
-    let c = v * s;
-    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h6 as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    [
-        ((r + m) * 255.0).round() as u8,
-        ((g + m) * 255.0).round() as u8,
-        ((b + m) * 255.0).round() as u8,
-    ]
-}
-
-/// Query the DualSense's 17-character serial number via Feature Report `0x80`/`0x81`.
-fn read_dualsense_serial(device: &HidDevice) -> Option<String> {
-    let req = build_serial_info_request();
-    device.send_feature_report(&req).ok()?;
-    for _ in 0..4 {
-        let mut resp = [0u8; 64];
-        resp[0] = 0x81;
-        if let Ok(n) = device.get_feature_report(&mut resp)
-            && let Some(serial) = parse_serial_from_system_info_report(&resp[..n])
-        {
-            return Some(serial);
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    None
-}
-
-/// Interactive preview DualSense state used only when the user explicitly toggles
-/// Preview mode (e.g. without a physical DualSense attached).
-pub fn preview_dualsense_state(
-    t: f32,
-    mut output: DualSenseOutput,
-    rainbow: bool,
-    colorway: DualSenseColorway,
-) -> ControllerState {
-    if rainbow {
-        output.lightbar_rgb = hsv_to_rgb((t * 0.25) % 1.0, 1.0, 1.0);
-    }
-    let lx = (t * 1.3).cos() * 0.72;
-    let ly = (t * 1.3).sin() * 0.72;
-    let rx = (t * 0.9 + 1.2).sin() * 0.65;
-    let ry = (t * 1.7).cos() * 0.55;
-    let l2 = (((t * 1.1).sin() * 0.5 + 0.5) * 255.0).round() as u8;
-    let r2 = (((t * 1.4 + 1.8).sin() * 0.5 + 0.5) * 255.0).round() as u8;
-    let phase = (t * 1.5) as usize % 8;
-    let tx0 = (((t * 0.8).sin() * 0.35 + 0.38) * 1919.0).round() as u16;
-    let ty0 = (((t * 1.1).cos() * 0.32 + 0.50) * 1079.0).round() as u16;
-    let tx1 = (((t * 0.65 + 2.0).cos() * 0.25 + 0.68) * 1919.0).round() as u16;
-    let ty1 = (((t * 0.95 + 1.0).sin() * 0.28 + 0.52) * 1079.0).round() as u16;
+#[cfg(test)]
+pub(crate) fn test_dualsense() -> ControllerState {
     ControllerState {
-        id: "preview:dualsense".into(),
-        name: "DualSense Wireless Controller (Preview)".into(),
+        id: "hid:dualsense".into(),
+        name: "DualSense".into(),
         kind: ControllerKind::DualSense,
-        colorway,
-        serial: Some(format!("G241{}PREVIEW00001", colorway.code)),
         transport: Some(Transport::Usb),
         has_hid_output: true,
         has_adaptive_triggers: true,
         has_touchpad: true,
         has_imu: true,
-        buttons: ButtonState {
-            cross: phase == 0,
-            circle: phase == 1,
-            triangle: phase == 2,
-            square: phase == 3,
-            dpad_up: phase == 4,
-            dpad_right: phase == 5,
-            dpad_down: phase == 6,
-            dpad_left: phase == 7,
-            l1: l2 > 210,
-            r1: r2 > 210,
-            l2: l2 > 30,
-            r2: r2 > 30,
-            l3: false,
-            r3: false,
-            create: false,
-            options: false,
-            ps: false,
-            touchpad: phase == 2,
-            mute: output.mute_led != MuteLedMode::Off,
-        },
-        left_stick: [lx, ly],
-        right_stick: [rx, ry],
-        l2_analog: l2,
-        r2_analog: r2,
-        touches: [
-            TouchPoint {
-                id: 1,
-                active: true,
-                x: tx0,
-                y: ty0,
-                max_x: 1919,
-                max_y: 1079,
-            },
-            TouchPoint {
-                id: 2,
-                active: (t * 0.7).sin() > -0.2,
-                x: tx1,
-                y: ty1,
-                max_x: 1919,
-                max_y: 1079,
-            },
-        ],
-        imu: ImuState {
-            gyro: [
-                (t * 1.6).sin() * 1.8,
-                (t * 1.1).cos() * 1.4,
-                (t * 0.9).sin() * 1.1,
-            ],
-            accel: [
-                (t * 0.7).sin() * 0.35,
-                0.96 + (t * 1.2).cos() * 0.08,
-                (t * 0.85).cos() * 0.28,
-            ],
-        },
+        buttons: ButtonState::default(),
+        left_stick: [0.0; 2],
+        right_stick: [0.0; 2],
+        l2_analog: 0,
+        r2_analog: 0,
+        touches: [TouchPoint::default(); 2],
+        imu: ImuState::default(),
         battery_percent: Some(85),
         charging: true,
-        poll_hz: 250,
-        output,
-        rainbow,
-        last_error: None,
     }
-}
-
-/// Generates a live animated synthetic DualShock 4 state for UI preview when
-/// no physical DualShock 4 is plugged in.
-pub fn preview_dualshock4_state(
-    phase_secs: f32,
-    output: DualSenseOutput,
-    rainbow: bool,
-    colorway: DualSenseColorway,
-) -> ControllerState {
-    let mut s = preview_dualsense_state(phase_secs, output, rainbow, colorway);
-    s.id = "preview:dualshock4".into();
-    s.name = "DualShock 4 (Demo)".into();
-    s.kind = ControllerKind::DualShock4;
-    s.serial = None;
-    s.transport = Some(Transport::Bluetooth);
-    s.has_adaptive_triggers = false;
-    s.buttons.mute = false;
-    s.touches[0].max_y = 943;
-    s.touches[0].y = s.touches[0].y.min(943);
-    s.touches[1].max_y = 943;
-    s.touches[1].y = s.touches[1].y.min(943);
-    s.battery_percent = Some(72);
-    s.charging = false;
-    s
 }
 
 #[cfg(test)]
 mod feedback_tests {
     use super::*;
     use crate::protocol::UdpGamepadFeedbackSequenceValidator;
+
+    #[test]
+    fn rumble_and_trigger_feedback_stop_at_their_own_deadlines() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(100);
+        let mut pulses = OutputPulses {
+            rumble_until: Some(now),
+            trigger_until: Some(later),
+        };
+        let mut output = DualSenseOutput {
+            rumble_left: 150,
+            rumble_right: 200,
+            ..Default::default()
+        };
+        apply_host_feedback(
+            &mut output,
+            &GamepadFeedback::TriggerRumble {
+                slot: 0,
+                left: u16::MAX,
+                right: u16::MAX,
+            },
+        );
+        assert!(pulses.expire(&mut output, now));
+        assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
+        assert_ne!(output.left_trigger, TriggerEffect::Off);
+        assert_ne!(output.right_trigger, TriggerEffect::Off);
+        assert!(pulses.expire(&mut output, later));
+        assert_eq!(output, DualSenseOutput::default());
+        assert!(!pulses.expire(&mut output, later));
+    }
 
     #[test]
     fn accepted_feedback_updates_outputs_and_a_stale_packet_cannot_restart_rumble() {
@@ -1815,191 +1407,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn led_edits_do_not_restart_expired_pulses_or_cancel_active_pulses() {
-        let edits = [
-            OutputPatch {
-                lightbar_rgb: Some([255, 0, 0]),
-                ..Default::default()
-            },
-            OutputPatch {
-                lightbar_brightness: Some(LightbarBrightness::Low),
-                ..Default::default()
-            },
-            OutputPatch {
-                player_leds: Some(0b01010),
-                ..Default::default()
-            },
-            OutputPatch {
-                mute_led: Some(MuteLedMode::Solid),
-                ..Default::default()
-            },
-        ];
-        for expired in [true, false] {
-            for patch in edits {
-                let mut output = DualSenseOutput::default();
-                let mut pulses = OutputPulses::default();
-                let until = Instant::now() + Duration::from_millis(400);
-                let vibration = TriggerEffect::Vibration {
-                    position: 1,
-                    amplitude: 5,
-                    frequency: 32,
-                };
-                pulses.pulse_rumble(&mut output, 100, 120, until);
-                pulses.pulse_triggers(&mut output, vibration, vibration, until);
-                // The click was prepared while the UI still showed the pulse.
-                if expired {
-                    assert!(pulses.expire(&mut output, until));
-                }
-                let before = output;
-                pulses.apply_patch(&mut output, patch);
-                assert_eq!(output.rumble_left, before.rumble_left);
-                assert_eq!(output.rumble_right, before.rumble_right);
-                assert_eq!(output.left_trigger, before.left_trigger);
-                assert_eq!(output.right_trigger, before.right_trigger);
-                assert_eq!(pulses.rumble_until, (!expired).then_some(until));
-                assert_eq!(pulses.trigger_until, (!expired).then_some(until));
-                assert_eq!(
-                    output.lightbar_rgb,
-                    patch.lightbar_rgb.unwrap_or(before.lightbar_rgb)
-                );
-                assert_eq!(
-                    output.lightbar_brightness,
-                    patch
-                        .lightbar_brightness
-                        .unwrap_or(before.lightbar_brightness)
-                );
-                assert_eq!(
-                    output.player_leds,
-                    patch.player_leds.unwrap_or(before.player_leds)
-                );
-                assert_eq!(output.mute_led, patch.mute_led.unwrap_or(before.mute_led));
-                assert_eq!(pulses.expire(&mut output, until), !expired);
-                assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
-                assert_eq!(output.left_trigger, TriggerEffect::Off);
-                assert_eq!(output.right_trigger, TriggerEffect::Off);
-            }
-        }
-    }
-
-    #[test]
-    fn output_updates_preserve_unrelated_trigger_pulses() {
-        for stop_rumble in [false, true] {
-            let mut output = DualSenseOutput {
-                rumble_left: 100,
-                rumble_right: 120,
-                left_trigger: TriggerEffect::Feedback {
-                    position: 2,
-                    strength: 3,
-                },
-                ..Default::default()
-            };
-            let restored_left = output.left_trigger;
-            let effect = TriggerEffect::Vibration {
-                position: 1,
-                amplitude: 5,
-                frequency: 32,
-            };
-            let mut pulses = OutputPulses::default();
-            let until = Instant::now() + Duration::from_millis(400);
-            pulses.pulse_triggers(&mut output, effect, effect, until);
-            let patch = if stop_rumble {
-                OutputPatch {
-                    rumble_left: Some(0),
-                    rumble_right: Some(0),
-                    ..Default::default()
-                }
-            } else {
-                OutputPatch {
-                    lightbar_rgb: Some([255, 0, 0]),
-                    ..Default::default()
-                }
-            };
-            pulses.apply_patch(&mut output, patch);
-            let edited = output;
-            assert_eq!(pulses.trigger_until, Some(until));
-            assert!(!pulses.expire(&mut output, until - Duration::from_millis(1)));
-            assert_eq!(output.left_trigger, effect);
-            assert!(pulses.expire(&mut output, until));
-            assert_eq!(output.left_trigger, restored_left);
-            assert_eq!(output.right_trigger, TriggerEffect::Off);
-            assert_eq!(output.lightbar_rgb, edited.lightbar_rgb);
-            assert_eq!(output.rumble_left, edited.rumble_left);
-            assert_eq!(output.rumble_right, edited.rumble_right);
-        }
-    }
-
-    #[test]
-    fn trigger_updates_preserve_rumble_pulse_and_stop_rumble_cancels_only_rumble() {
-        let mut output = DualSenseOutput::default();
-        let mut pulses = OutputPulses::default();
-        let until = Instant::now() + Duration::from_millis(400);
-        pulses.pulse_rumble(&mut output, 100, 120, until);
-        let effect = TriggerEffect::Feedback {
-            position: 2,
-            strength: 3,
-        };
-        pulses.apply_patch(
-            &mut output,
-            OutputPatch {
-                left_trigger: Some(effect),
-                ..Default::default()
-            },
-        );
-        assert_eq!(pulses.rumble_until, Some(until));
-        assert!(pulses.expire(&mut output, until));
-        assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
-        assert_eq!(output.left_trigger, effect);
-
-        pulses.pulse_rumble(&mut output, 100, 120, until);
-        pulses.apply_patch(
-            &mut output,
-            OutputPatch {
-                rumble_left: Some(0),
-                rumble_right: Some(0),
-                ..Default::default()
-            },
-        );
-        assert_eq!(pulses.rumble_until, None);
-        assert_eq!(pulses.rumble_restore, None);
-        assert!(!pulses.expire(&mut output, until));
-    }
-
-    #[test]
-    fn manual_actuator_edits_restore_the_untouched_side_of_a_pulse() {
-        let mut output = DualSenseOutput::default();
-        let mut pulses = OutputPulses::default();
-        let until = Instant::now() + Duration::from_millis(400);
-        let vibration = TriggerEffect::Vibration {
-            position: 1,
-            amplitude: 5,
-            frequency: 32,
-        };
-        pulses.pulse_rumble(&mut output, 100, 120, until);
-        pulses.pulse_triggers(&mut output, vibration, vibration, until);
-        pulses.apply_patch(
-            &mut output,
-            OutputPatch {
-                rumble_left: Some(50),
-                ..Default::default()
-            },
-        );
-        assert_eq!((output.rumble_left, output.rumble_right), (50, 0));
-        assert_eq!(pulses.rumble_until, None);
-        assert_eq!(pulses.trigger_until, Some(until));
-        pulses.apply_patch(
-            &mut output,
-            OutputPatch {
-                left_trigger: Some(TriggerEffect::Off),
-                ..Default::default()
-            },
-        );
-        assert_eq!(output.left_trigger, TriggerEffect::Off);
-        assert_eq!(output.right_trigger, TriggerEffect::Off);
-        assert_eq!(pulses.trigger_until, None);
-        assert!(!pulses.expire(&mut output, until));
-    }
-
-    #[test]
     fn trigger_z_axis_uses_the_full_signed_range() {
         for (z, expected) in [(-1.0, 0), (0.0, 128), (0.5, 191), (1.0, 255)] {
             assert_eq!(trigger_value(None, Some(z), false), expected, "Z = {z}");
@@ -2066,26 +1473,7 @@ mod tests {
 
     #[test]
     fn sort_controllers_puts_hid_before_gilrs_deterministically() {
-        let mut list = vec![
-            preview_dualsense_state(
-                0.0,
-                DualSenseOutput::default(),
-                false,
-                DualSenseColorway::WHITE,
-            ),
-            preview_dualsense_state(
-                0.0,
-                DualSenseOutput::default(),
-                false,
-                DualSenseColorway::WHITE,
-            ),
-            preview_dualsense_state(
-                0.0,
-                DualSenseOutput::default(),
-                false,
-                DualSenseColorway::WHITE,
-            ),
-        ];
+        let mut list = vec![test_dualsense(), test_dualsense(), test_dualsense()];
         list[0].id = "gilrs:2".into();
         list[1].id = "hid:b".into();
         list[2].id = "hid:a".into();
@@ -2095,20 +1483,8 @@ mod tests {
     }
 
     #[test]
-    fn hsv_to_rgb_primary_colors() {
-        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
-        assert_eq!(hsv_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
-        assert_eq!(hsv_to_rgb(2.0 / 3.0, 1.0, 1.0), [0, 0, 255]);
-    }
-
-    #[test]
     fn update_input_signature_reuses_buffers_and_detects_all_changes() {
-        let mut pad = preview_dualsense_state(
-            0.0,
-            DualSenseOutput::default(),
-            false,
-            DualSenseColorway::MIDNIGHT_BLACK,
-        );
+        let mut pad = test_dualsense();
         pad.id = "hid:dualsense-0".into();
         let mut last = Vec::new();
         assert!(update_input_signature(
@@ -2120,7 +1496,6 @@ mod tests {
 
         // Metadata changes must not trigger wakeups or reallocate.
         pad.battery_percent = Some(75);
-        pad.poll_hz = 250;
         assert!(!update_input_signature(
             std::slice::from_ref(&pad),
             &mut last

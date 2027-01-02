@@ -524,8 +524,8 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller_hub::preview_dualsense_state;
-    use crate::dualsense::{DualSenseColorway, DualSenseOutput, SONY_VID};
+    use crate::controller_hub::test_dualsense;
+    use crate::dualsense::SONY_VID;
 
     const A: u16 = 0x1000;
     const B: u16 = 0x2000;
@@ -685,12 +685,7 @@ mod tests {
 
     #[test]
     fn xinput_changes_only_the_input_fields() {
-        let mut state = preview_dualsense_state(
-            0.0,
-            DualSenseOutput::default(),
-            false,
-            DualSenseColorway::MIDNIGHT_BLACK,
-        );
+        let mut state = test_dualsense();
         let (id, name, battery) = (state.id.clone(), state.name.clone(), state.battery_percent);
         let input = map_pad(RawPad {
             buttons: A,
