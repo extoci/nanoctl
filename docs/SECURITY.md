@@ -85,8 +85,8 @@ by tailscale serve.** Local OS users can forge `Tailscale-User-Login`; Host/Orig
 checks do not stop a malicious local process. Opt-in serve traffic accepts HTTP or
 HTTPS Origin for the same Host without trusting X-Forwarded-Proto.
 
-`NANOCTL_DEV_LOOPBACK_USER` is an explicitly insecure test-only bypass, including
-loopback UDP. Never set it for production.
+`NANOCTL_DEV_LOOPBACK_USER` skips the login for local connections, including loopback
+UDP. Only debug builds read it. Releases ignore it.
 
 Installers keep the settings in use and remove ignored keys; deletion of old platform
 keyring credentials is best-effort, not remote revocation. Keep OS and Tailscale
