@@ -184,10 +184,6 @@ enum ClipboardSendResult: Equatable {
     }
 }
 
-enum VideoTransport {
-    case udp
-}
-
 struct CriticalInputRetryQueue {
     private var entries: [(packet: Data, remainingWaves: Int)] = []
 
@@ -247,7 +243,6 @@ final class Session {
 
     private(set) var state = "Disconnected"
     private(set) var connectProgress = ConnectProgress()
-    private(set) var transport: VideoTransport = .udp
     private(set) var codec: String?
     private(set) var audioOutputs: [AudioOutput] = []
     private(set) var selectedAudioOutput: String?
@@ -357,41 +352,6 @@ final class Session {
     var inputReady: Bool {
         readyConnection != nil
     }
-
-    #if DEBUG && targetEnvironment(simulator)
-    func diagnostics() -> SessionDiagnostics {
-        let dc = connection?.dcVideo?.statusSnapshot()
-        return SessionDiagnostics(
-            state: state,
-            transport: "UDP",
-            codec: dc?.codec?.rawValue ?? codec,
-            inputReady: inputReady,
-            viewportWidth: viewportWidth,
-            viewportHeight: viewportHeight,
-            dcMessages: dc?.stats.msgs ?? 0,
-            dcFed: dc?.stats.fed ?? 0,
-            dcDecoded: dc?.decoded ?? 0,
-            dcDropped: dc?.dropped ?? 0,
-            dcGaps: dc?.stats.gaps ?? 0,
-            dcKeyframeRequests: dc?.stats.kfRequests ?? 0,
-            dcFaulted: dc?.faulted ?? false,
-            dcKeys: dc?.stats.keys ?? 0,
-            dcExpectedSeq: dc?.expectedSeq,
-            dcWaitingForKey: dc?.waitingForKey ?? true,
-            dcReordered: dc?.reorderedCount ?? 0,
-            dcPending: dc?.pendingCount ?? 0
-        )
-    }
-
-    func receiverStats() async -> ReceiverStats? {
-        guard let status = connection?.dcVideo?.statusSnapshot() else { return nil }
-        return ReceiverStats([
-            "decoderImplementation": "VideoToolbox" as NSString,
-            "framesDecoded": NSNumber(value: status.decoded),
-            "framesDropped": NSNumber(value: status.dropped)
-        ])
-    }
-    #endif
 
     init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -607,7 +567,6 @@ final class Session {
     private func prepareFreshConnection(_ current: Connection) {
         state = "Connecting…"
         connectProgress = ConnectProgress()
-        transport = .udp
         sessionLog.notice("video transport: UDP")
         codec = nil
         audioOutputs = []
@@ -957,12 +916,6 @@ final class Session {
     func sendKey(_ down: Bool, key: RemoteKey, repeating: Bool = false) -> Bool {
         guard let data = key.binary(down: down, repeating: repeating) else { return false }
         return send(data)
-    }
-
-    @discardableResult
-    func sendSpaceKey(_ down: Bool) -> Bool {
-        guard let space = RemoteKey.special("Space") else { return false }
-        return sendKey(down, key: space)
     }
 
     @discardableResult
@@ -1545,7 +1498,6 @@ final class Session {
             self.syncDirectUdpSlot()
             self.timeout?.cancel()
             self.reconnectAttempts = 0
-            self.transport = .udp
             current.udpMediaStartedAt = ProcessInfo.processInfo.systemUptime
             self.connectProgress.advance(to: .media, detail: "Direct UDP connected. Waiting for first frame…")
             sessionLog.info("direct UDP active: codec=\(negotiatedCodec) audio=\(message.audio == true) repair=\(current.udpRepairEnabled)")

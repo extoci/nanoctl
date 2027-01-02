@@ -60,10 +60,6 @@ final class Desktop {
     private var toastTask: Task<Void, Never>?
     private var airPlayCheck: Task<Void, Never>?
     private var discoveryTask: Task<Void, Never>?
-    #if DEBUG && targetEnvironment(simulator)
-    var probe: LatencyProbe?
-    var networkProbe: NetworkProbe?
-    #endif
 
     init() {
         session.onChange = { [weak self] in self?.update() }
@@ -350,19 +346,6 @@ final class PhoneScene: UIResponder, UIWindowSceneDelegate {
         window.makeKeyAndVisible()
         self.window = window
         desktop.update()
-        #if DEBUG && targetEnvironment(simulator)
-        if let address = ProcessInfo.processInfo.environment["NANOCTL_BENCHMARK_URL"] {
-            let probe = LatencyProbe(session: desktop.session)
-            desktop.probe = probe
-            desktop.stage.video.probe = probe
-            desktop.connect(address)
-        } else if let address = ProcessInfo.processInfo.environment["NANOCTL_NETWORK_PROBE_URL"] {
-            let probe = NetworkProbe(session: desktop.session)
-            desktop.networkProbe = probe
-            desktop.stage.video.networkProbe = probe
-            desktop.connect(address)
-        }
-        #endif
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) { desktop.gamepad.setActive(true) }

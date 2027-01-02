@@ -63,43 +63,6 @@ final class WireTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(mailbox.latest(after: latest.number)).buffer)
     }
 
-    #if DEBUG && targetEnvironment(simulator)
-    func testMarkerDecodesFrameAndRejectsWrongChecksum() throws {
-        let sequence = 487, input = 12
-        let checksum = ((sequence >> 8) ^ sequence ^ input ^ 0xa5) & 255
-        let word = (sequence << 16) | (input << 8) | checksum
-        var created: CVPixelBuffer?
-        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 440, 4, kCVPixelFormatType_32BGRA,
-                                           nil, &created), kCVReturnSuccess)
-        let buffer = try XCTUnwrap(created)
-        func paint(_ word: Int) throws {
-            let bits = [1, 0] + (0..<32).reversed().map { (word >> $0) & 1 } + [0, 1]
-            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
-            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
-            for row in 0..<4 {
-                for x in 0..<440 {
-                    let offset = row * CVPixelBufferGetBytesPerRow(buffer) + x * 4
-                    if x < 40 {
-                        base[offset] = 255; base[offset + 1] = 255; base[offset + 2] = 0
-                    } else if x >= 400 {
-                        base[offset] = 255; base[offset + 1] = 0; base[offset + 2] = 255
-                    } else {
-                        let channel = UInt8(bits[(x - 40) / 10] * 255)
-                        base[offset] = channel; base[offset + 1] = channel; base[offset + 2] = channel
-                    }
-                    base[offset + 3] = 255
-                }
-            }
-        }
-        try paint(word)
-        XCTAssertEqual(FrameMarker.read(buffer)?.sequence, sequence)
-        XCTAssertEqual(FrameMarker.read(buffer)?.input, input)
-        try paint(word ^ 1)
-        XCTAssertNil(FrameMarker.read(buffer))
-    }
-    #endif
-
     func testOriginIncludesPortAndDoesNotUseWebSocketScheme() throws {
         let endpoint = try HostEndpoint("play.example.ts.net")
         XCTAssertEqual(endpoint.origin, "https://play.example.ts.net:7337")
@@ -127,8 +90,6 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(endpoint.usesTailnetMediaPath)
         XCTAssertEqual(endpoint.socket.absoluteString, "ws://[::1]:7777/v1/connect")
     }
-
-
 
     func testNativeOpusDecoderAcceptsRawTwentyMillisecondPackets() throws {
         let decoder = try XCTUnwrap(OpusPacketDecoder())
@@ -240,8 +201,6 @@ final class WireTests: XCTestCase {
         }
         XCTAssertThrowsError(try HostEndpoint("http://100.100.100.100:7337", allowSimulatorLoopback: true))
     }
-
-
 
     func testGamepadUsesHostCompatibleRangesAndOptionalExtension() throws {
         XCTAssertEqual(GamepadMessage.axis(-1), -32768)

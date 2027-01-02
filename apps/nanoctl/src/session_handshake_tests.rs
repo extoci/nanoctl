@@ -147,7 +147,6 @@ async fn exercise_handshake_with_ack_delay(
     let endpoint = Endpoint::parse(&format!("http://{address}"), true).unwrap();
     let (sender, events_rx) = async_channel::unbounded();
     let events = SessionEvents {
-        session_id: 91,
         sender,
     };
     let mut gamepad = SessionTask(None);
