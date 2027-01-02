@@ -20,16 +20,11 @@ capture = [
   "dep:objc2-core-video",
   "dep:objc2-foundation",
   "dep:objc2-screen-capture-kit",
-  "dep:cros-codecs",
-  "dep:cros-libva",
   "dep:openh264",
   "dep:openh264-sys2",
   "dep:videotoolbox",
   "dep:windows",
   "dep:windows-core",
-  "dep:xcap",
-  "dep:xcb",
-  "dep:libc",
   "dep:yuv",
 ]
 media = [
@@ -44,14 +39,11 @@ media = [
   "dep:tiny-skia",
   "dep:ttf-parser",
   "dep:winapi",
-  "dep:x11rb",
-  "dep:xkeysym",
   "web-viewer",
 ]
 udp = []
 web-viewer = ["udp", "dep:quinn", "dep:rcgen", "dep:time", "dep:web-transport-quinn"]
 svt-av1 = ["media", "dep:pkg-config"]
-x264 = ["media", "dep:pkg-config"]
 
 [[bin]]
 name = "nanoctl"
@@ -126,15 +118,6 @@ fast_image_resize = { version = "6.2", default-features = false, features = [
   "only_u8x4",
 ], optional = true }
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-xcap = { version = "0.9.7", optional = true }
-xcb = { version = "1.7", features = ["damage", "randr"], optional = true }
-libc = { version = "0.2", optional = true }
-x11rb = { version = "0.13", features = ["xkb", "xtest"], optional = true }
-xkeysym = { version = "0.2", optional = true }
-cros-codecs = { version = "0.0.6", features = ["vaapi"], optional = true }
-cros-libva = { version = "0.0.12", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

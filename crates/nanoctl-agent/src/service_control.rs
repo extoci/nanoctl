@@ -1,8 +1,9 @@
+#[cfg(any(windows, target_os = "macos"))]
+use std::process::{Command, Stdio};
 use std::{
     fs::{File, OpenOptions},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -778,24 +779,6 @@ fn windows_legacy_task_state(create_no_window: u32) -> Result<WindowsLegacyTaskS
     }
 }
 
-#[cfg(target_os = "linux")]
-fn stop_legacy_service() -> Result<LegacyStopOutcome> {
-    let active = quiet_command(
-        "systemctl",
-        &["--user", "is-active", "--quiet", "nanoctl.service"],
-    )
-    .context("cannot query the legacy nanoctl systemd user service")?;
-    if !active {
-        return Ok(LegacyStopOutcome::AlreadyStopped);
-    }
-    if !quiet_command("systemctl", &["--user", "stop", "nanoctl.service"])
-        .context("cannot stop the legacy nanoctl systemd user service")?
-    {
-        bail!("systemd did not stop the legacy nanoctl user service")
-    }
-    Ok(LegacyStopOutcome::Stopped)
-}
-
 #[cfg(target_os = "macos")]
 fn stop_legacy_service() -> Result<LegacyStopOutcome> {
     // UID is a shell variable in zsh/bash but is not normally exported to child processes.
@@ -831,12 +814,12 @@ fn stop_legacy_service() -> Result<LegacyStopOutcome> {
     Ok(LegacyStopOutcome::Stopped)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn stop_legacy_service() -> Result<LegacyStopOutcome> {
     Ok(LegacyStopOutcome::AlreadyStopped)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn quiet_command(program: &str, arguments: &[&str]) -> std::io::Result<bool> {
     Ok(Command::new(program)
         .args(arguments)

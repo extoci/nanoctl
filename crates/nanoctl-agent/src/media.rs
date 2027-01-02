@@ -27,10 +27,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-#[path = "linux_damage.rs"]
-mod linux_damage;
-
 #[cfg(windows)]
 #[path = "av2_encoder.rs"]
 pub(crate) mod av2_encoder;
@@ -38,13 +34,6 @@ pub(crate) mod av2_encoder;
 #[cfg(feature = "svt-av1")]
 #[path = "svt_av1_encoder.rs"]
 mod svt_av1_encoder;
-#[cfg(feature = "x264")]
-#[path = "x264_encoder.rs"]
-mod x264_encoder;
-
-#[cfg(target_os = "linux")]
-#[path = "media_trace.rs"]
-pub(crate) mod trace;
 
 #[cfg(target_os = "macos")]
 #[path = "macos_capture.rs"]
@@ -274,17 +263,6 @@ impl NativeVideoFrame {
 #[cfg(target_os = "windows")]
 pub(crate) type NativeVideoFrame = Arc<dxgi_readback::MappedFrame>;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-#[derive(Clone)]
-pub(crate) struct NativeVideoFrame;
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-impl NativeVideoFrame {
-    fn to_bgra_frame(&self) -> Result<Frame> {
-        bail!("native capture frames are unavailable on this platform")
-    }
-}
-
 #[cfg(test)]
 fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     let chunk = crate::udp_transport::UDP_VIDEO_CHUNK;
@@ -343,24 +321,6 @@ pub struct PipelineStats {
     pub software_av1: AtomicBool,
     send_window: Mutex<SendRateWindow>,
     pub send_kbps: AtomicU32,
-    #[cfg(target_os = "linux")]
-    pub capture_parked: AtomicBool,
-    #[cfg(target_os = "linux")]
-    pub damage_enabled: AtomicBool,
-    #[cfg(target_os = "linux")]
-    pub damage_resumes: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub first_change_samples: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub first_change_last_ns: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub first_change_max_ns: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub first_change_capture_ready_ns: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub first_change_encode_ns: AtomicU64,
-    #[cfg(target_os = "linux")]
-    damage_started: Mutex<Option<Instant>>,
     pub frames_captured: AtomicU64,
     pub frames_encoded: AtomicU64,
     pub changed_encodes: AtomicU64,
@@ -412,8 +372,6 @@ pub struct PipelineStats {
     pub udp_backpressure_events: AtomicU64,
     pub last_idr_wire_bytes: AtomicU32,
     pub queue_ns: AtomicU64,
-    #[cfg(target_os = "linux")]
-    pub producer_tid: AtomicU32,
 }
 
 impl PipelineStats {
@@ -1385,8 +1343,6 @@ pub struct CaptureEncoder {
 }
 
 enum CaptureRecorder {
-    #[cfg(target_os = "linux")]
-    Xcap(xcap::VideoRecorder),
     #[cfg(target_os = "macos")]
     ScreenCaptureKit(macos_capture::ScreenRecorder),
 }
@@ -1394,10 +1350,6 @@ enum CaptureRecorder {
 impl CaptureRecorder {
     fn stop(self) {
         match self {
-            #[cfg(target_os = "linux")]
-            Self::Xcap(recorder) => {
-                let _ = recorder.stop();
-            }
             #[cfg(target_os = "macos")]
             Self::ScreenCaptureKit(recorder) => drop(recorder),
         }
@@ -1538,10 +1490,6 @@ pub(crate) trait FrameEncoder {
     fn device_lost(&mut self) {
         self.force_keyframe();
     }
-    /// (tier, switches) for encoders with content-driven parameter negotiation.
-    fn adapt_state(&self) -> Option<(u8, u32)> {
-        None
-    }
     /// Number of input/output frames currently buffered inside the encoder.
     fn buffered_frames(&self) -> usize {
         0
@@ -1619,15 +1567,6 @@ macro_rules! hardware_backend {
 }
 
 const HARDWARE_BACKENDS: &[HardwareBackend] = &[
-    #[cfg(target_os = "linux")]
-    hardware_backend!("vaapi", "VA-API", crate::linux_encoder::LinuxEncoder),
-    #[cfg(target_os = "linux")]
-    hardware_backend!(
-        "nvenc",
-        "NVENC",
-        crate::nvenc_encoder::NvencEncoder,
-        codecs: [H264, Hevc, Av1]
-    ),
     #[cfg(target_os = "macos")]
     hardware_backend!(
         "videotoolbox",
@@ -2610,10 +2549,6 @@ impl CaptureEncoder {
         &self.display_id
     }
 
-    fn adapt_state(&self) -> Option<(u8, u32)> {
-        self.encoder.adapt_state()
-    }
-
     pub fn enable_psnr_probe(&mut self) -> Result<()> {
         self.psnr = Some(PsnrProbe::new()?);
         Ok(())
@@ -2757,8 +2692,6 @@ impl CaptureEncoder {
             captured_at,
             ..
         } = captured.as_ref();
-        #[cfg(target_os = "linux")]
-        let trace_started = trace::now();
         let preprocess_started = Instant::now();
         self.latest_frame.stats.queue_ns.fetch_add(
             preprocess_started
@@ -3036,8 +2969,6 @@ impl CaptureEncoder {
         }
         #[cfg(target_os = "windows")]
         self.update_gpu_capture_policy();
-        #[cfg(target_os = "linux")]
-        trace::encoded(frame, &encoded.bytes, trace_started, trace::now());
         self.latest_frame.stats.backend_ns.fetch_add(
             encoded_at.duration_since(encode_started).as_nanos() as u64,
             Ordering::Relaxed,
@@ -3070,12 +3001,6 @@ impl CaptureEncoder {
 }
 
 impl EncoderBackend {
-    fn adapt_state(&self) -> Option<(u8, u32)> {
-        self.active
-            .as_ref()
-            .and_then(|active| active.encoder.adapt_state())
-    }
-
     fn color_convert_ns(&self) -> u64 {
         self.active
             .as_ref()
@@ -3208,11 +3133,7 @@ impl EncoderBackend {
         if let Some(error) = last_error {
             tracing::debug!(%error, "no usable hardware encoder; using software encoding");
         }
-        let mut encoder = Self::software_encoder(
-            force_openh264(std::env::var("NANOCTL_SOFTWARE_ENCODER").ok().as_deref())?,
-            self.settings,
-            self.dimensions,
-        )?;
+        let mut encoder = Self::software_encoder(self.settings)?;
         encoder.set_network_constrained(self.network_constrained);
         self.active = Some(ActiveEncoder {
             hardware: None,
@@ -3270,29 +3191,7 @@ impl EncoderBackend {
         }
     }
 
-    fn software_encoder(
-        force_openh264: bool,
-        settings: EncoderSettings,
-        dimensions: (u32, u32),
-    ) -> Result<Box<dyn FrameEncoder>> {
-        #[cfg(feature = "x264")]
-        if !force_openh264 {
-            match x264_encoder::X264Encoder::new(
-                settings.bitrate_kbps,
-                settings.max_fps,
-                settings.latency_mode,
-                dimensions,
-            ) {
-                Ok(encoder) => {
-                    return Ok(Box::new(x264_encoder::ResilientX264::Native(Box::new(
-                        encoder,
-                    ))));
-                }
-                Err(error) => tracing::warn!(%error, "x264 unavailable; using OpenH264"),
-            }
-        }
-        #[cfg(not(feature = "x264"))]
-        let _ = (force_openh264, dimensions);
+    fn software_encoder(settings: EncoderSettings) -> Result<Box<dyn FrameEncoder>> {
         Ok(Box::new(SoftwareEncoder::new(
             settings.bitrate_kbps,
             settings.max_fps,
@@ -3303,7 +3202,6 @@ impl EncoderBackend {
 
     #[cfg(test)]
     fn software_selected(
-        force_openh264: bool,
         bitrate_kbps: u32,
         max_fps: u16,
         latency_mode: LatencyMode,
@@ -3321,7 +3219,7 @@ impl EncoderBackend {
         Ok(Self {
             active: Some(ActiveEncoder {
                 hardware: None,
-                encoder: Self::software_encoder(force_openh264, settings, dimensions)?,
+                encoder: Self::software_encoder(settings)?,
                 needs_initial_idr: true,
             }),
             remaining_hardware: &[],
@@ -3625,68 +3523,6 @@ impl EncoderBackend {
     }
 }
 
-fn force_openh264(value: Option<&str>) -> Result<bool> {
-    match value {
-        None | Some("auto") => Ok(false),
-        Some("openh264") => Ok(true),
-        Some(_) => bail!("NANOCTL_SOFTWARE_ENCODER must be auto or openh264"),
-    }
-}
-
-#[cfg(test)]
-mod software_selection_tests {
-    use super::*;
-
-    #[test]
-    fn runtime_override_accepts_auto_or_openh264_and_rejects_empty_or_unknown() {
-        assert!(!force_openh264(None).unwrap());
-        assert!(!force_openh264(Some("auto")).unwrap());
-        assert!(force_openh264(Some("openh264")).unwrap());
-        for value in ["", "x264", "OpenH264", "other"] {
-            assert!(force_openh264(Some(value)).is_err());
-        }
-    }
-
-    #[test]
-    fn explicit_openh264_override_always_selects_openh264() {
-        let backend =
-            EncoderBackend::software_selected(true, 4_000, 60, LatencyMode::Balanced, (64, 64))
-                .unwrap();
-        assert_eq!(backend.name(), "OpenH264");
-    }
-
-    #[test]
-    fn preferred_software_matches_the_feature_and_init_failure_falls_back() {
-        let backend =
-            EncoderBackend::software_selected(false, 4_000, 60, LatencyMode::Balanced, (64, 64))
-                .unwrap();
-        assert_eq!(
-            backend.name(),
-            if cfg!(feature = "x264") {
-                "x264"
-            } else {
-                "OpenH264"
-            }
-        );
-        let mut backend =
-            EncoderBackend::software_selected(false, 4_000, 60, LatencyMode::Balanced, (0, 0))
-                .unwrap();
-        assert_eq!(backend.name(), "OpenH264");
-        let image = crate::display::RgbaImage::from_pixel(
-            64,
-            64,
-            crate::display::Rgba([64, 128, 192, 255]),
-        );
-        assert!(
-            !backend
-                .encode_format(&image, PixelFormat::Rgba)
-                .unwrap()
-                .bytes
-                .is_empty()
-        );
-    }
-}
-
 impl SoftwareEncoder {
     fn new(
         bitrate_kbps: u32,
@@ -3921,16 +3757,6 @@ fn start_capture(
         }
         start_windows_gdi_capture(monitor, stats)
     }
-    #[cfg(target_os = "linux")]
-    match linux_damage::start(monitor, stats.clone()) {
-        Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
-        Err(error) => tracing::debug!(%error, "XDamage unavailable; retaining continuous capture"),
-    }
-    #[cfg(target_os = "linux")]
-    {
-        stats.damage_enabled.store(false, Ordering::Relaxed);
-        stats.capture_parked.store(false, Ordering::Relaxed);
-    }
     #[cfg(target_os = "macos")]
     {
         if !macos_capture::ScreenRecorder::supported() {
@@ -3952,51 +3778,6 @@ fn start_capture(
             Some(CaptureRecorder::ScreenCaptureKit(recorder)),
             latest_frame,
             None,
-        ))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let (recorder, native_frames) = monitor
-            .video_recorder()
-            .context("continuous display capture is unavailable")?;
-        let latest_frame = Arc::new(LatestFrame {
-            stats,
-            ..Default::default()
-        });
-        let forwarding_slot = Arc::downgrade(&latest_frame);
-        let forwarder = std::thread::Builder::new()
-            .name("nanoctl-capture".to_owned())
-            .spawn(move || {
-                while let Some(latest_frame) = forwarding_slot.upgrade() {
-                    if latest_frame.stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let frame = match native_frames.recv_timeout(Duration::from_millis(100)) {
-                        Ok(frame) => frame,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    // Replacement, rather than append, makes this queue exactly one frame deep.
-                    if !latest_frame.replace(frame.into()) {
-                        break;
-                    }
-                }
-                if let Some(latest_frame) = forwarding_slot.upgrade() {
-                    latest_frame.finished.store(true, Ordering::Release);
-                    latest_frame.ready.notify_one();
-                }
-            })
-            .context("capture forwarding thread could not start")?;
-        if let Err(error) = recorder.start() {
-            latest_frame.stopped.store(true, Ordering::Release);
-            let _ = recorder.stop();
-            let _ = forwarder.join();
-            return Err(error).context("continuous display capture could not start");
-        }
-        Ok((
-            Some(CaptureRecorder::Xcap(recorder)),
-            latest_frame,
-            Some(forwarder),
         ))
     }
 }
@@ -5123,8 +4904,6 @@ pub struct SmokeSecond {
     pub bytes: u64,
     pub encode_sum_milliseconds: f64,
     pub encode_max_milliseconds: f64,
-    /// Adaptive x264 tier at the end of this second (None for other backends).
-    pub x264_tier: Option<u8>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -5200,9 +4979,6 @@ pub struct MediaSmokeReport {
     pub native_cpu_fallbacks: u64,
     /// CPU frames passed by reference to the native encoder worker.
     pub shared_cpu_submissions: u64,
-    /// Final adaptive-negotiation tier and cumulative tier switches (x264 only).
-    pub x264_adapt_tier: Option<u8>,
-    pub x264_adapt_switches: u32,
 }
 
 impl MediaSmokeReport {
@@ -5336,7 +5112,6 @@ pub fn run_smoke(
                 bytes: sec_bytes,
                 encode_sum_milliseconds: sec_encode_micros as f64 / 1_000.0,
                 encode_max_milliseconds: sec_encode_max_micros as f64 / 1_000.0,
-                x264_tier: encoder.adapt_state().map(|(tier, _)| tier),
             });
             sec_index = second;
             sec_frames = 0;
@@ -5373,7 +5148,6 @@ pub fn run_smoke(
             bytes: sec_bytes,
             encode_sum_milliseconds: sec_encode_micros as f64 / 1_000.0,
             encode_max_milliseconds: sec_encode_max_micros as f64 / 1_000.0,
-            x264_tier: encoder.adapt_state().map(|(tier, _)| tier),
         });
     }
     let elapsed = started.elapsed();
@@ -5389,7 +5163,6 @@ pub fn run_smoke(
     // Auto mode may switch from a native encoder to OpenH264 after the first real frame. Report
     // the backend that completed the smoke test, not merely the one that initialized.
     let backend = encoder.encoder.name();
-    let adapt_state = encoder.adapt_state();
     let psnr = encoder
         .psnr_report()
         .map(|(decoded, samples)| (decoded, samples.to_vec()));
@@ -5506,8 +5279,6 @@ pub fn run_smoke(
             .stats
             .native_cpu_fallbacks
             .load(Ordering::Relaxed),
-        x264_adapt_tier: adapt_state.map(|(tier, _)| tier),
-        x264_adapt_switches: adapt_state.map_or(0, |(_, switches)| switches),
     })
 }
 
@@ -5832,29 +5603,12 @@ impl VideoPipeline {
     }
 }
 
-pub(crate) async fn release_session_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if let Err(error) = tokio::task::spawn_blocking(|| {
-        let started = Instant::now();
-        // glibc releases only free pages; live allocations in other sessions remain valid.
-        let trimmed = unsafe { libc::malloc_trim(0) };
-        tracing::debug!(
-            trim_us = started.elapsed().as_micros(),
-            trimmed,
-            "session allocator trimmed"
-        );
-    })
-    .await
-    {
-        tracing::warn!(%error, "session allocator cleanup failed");
-    }
-}
+pub(crate) async fn release_session_memory() {}
 
 /// Captures a single frame and encodes it as an IDR into the replay window so
 /// a viewer's very first attach is served a stream tail immediately instead
 /// of waiting for the new pipeline's first keyframe (~100ms cold). Runs on a
 /// blocking thread; a no-op once any stream has warmed the window.
-#[cfg(feature = "media")]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video(
     video_stream: Arc<crate::udp_transport::VideoStream>,
@@ -5930,14 +5684,6 @@ fn spawn_video_inner(
             #[cfg(windows)]
             let _wlan = WlanStreamingGuard::acquire();
             let producer_slot = producer_slot;
-            #[cfg(target_os = "linux")]
-            producer_stats.producer_tid.store(
-                std::fs::read_link("/proc/thread-self")
-                    .ok()
-                    .and_then(|path| path.file_name()?.to_str()?.parse().ok())
-                    .unwrap_or_default(),
-                Ordering::Relaxed,
-            );
             (|| -> Result<()> {
                 let mut keyframe_requests = keyframe_requests;
                 let mut seen_roam_keyframes = producer_stream
@@ -6028,7 +5774,7 @@ fn spawn_video_inner(
                 // newest one. Collect it now instead of with the next change.
                 let mut finish_buffered = false;
                 // Damage for captures the pacer dropped still has to reach the
-                // next encoded frame; x264's constant-macroblock hints must be
+                // next encoded frame; the encoder's unchanged-block hints must be
                 // relative to the last frame the decoder actually saw.
                 let mut damage_since_encode: Option<Vec<DirtyRect>> = None;
                 let mut forced_keyframe = false;
@@ -6629,30 +6375,6 @@ fn spawn_video_inner(
                         pending_drain_frames = pending_drain_frames.saturating_sub(1);
                     }
                     if changed_output {
-                        #[cfg(target_os = "linux")]
-                        if let Some(started) = producer_stats.damage_started.lock().unwrap().take()
-                        {
-                            let elapsed = started.elapsed().as_nanos() as u64;
-                            producer_stats.first_change_capture_ready_ns.store(
-                                captured
-                                    .captured_at
-                                    .saturating_duration_since(started)
-                                    .as_nanos() as u64,
-                                Ordering::Relaxed,
-                            );
-                            producer_stats
-                                .first_change_encode_ns
-                                .store(timing.encode.as_nanos() as u64, Ordering::Relaxed);
-                            producer_stats
-                                .first_change_samples
-                                .fetch_add(1, Ordering::Relaxed);
-                            producer_stats
-                                .first_change_last_ns
-                                .store(elapsed, Ordering::Relaxed);
-                            producer_stats
-                                .first_change_max_ns
-                                .fetch_max(elapsed, Ordering::Relaxed);
-                        }
                         producer_stats
                             .changed_encodes
                             .fetch_add(1, Ordering::Relaxed);
@@ -6855,11 +6577,11 @@ fn spawn_video_inner(
     }
 }
 
-/// Converts clipped source-space dirty rectangles into x264's row-major
+/// Converts clipped source-space dirty rectangles into row-major
 /// 16x16 macroblock hints for the resized encode dimensions. The four-pixel
 /// source margin covers scaler/chroma phase bleed; overlap outside a reported
 /// dirty region stays marked constant. 1 means provably constant, 0 means
-/// x264 must run normal analysis.
+/// the block must be converted again.
 fn constant_mb_map_into(
     scratch: &mut Vec<u8>,
     dirty_rects: Option<&[DirtyRect]>,
@@ -7107,7 +6829,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(probed.0, preferred_software_id());
+        assert_eq!(probed.0, "software-openh264");
         assert!(cache.entries().probes.is_empty());
         // A direct software probe does not enter admission, even while the old
         // worker still owns the native backend.
@@ -9070,7 +8792,7 @@ mod tests {
         };
         assert_eq!(
             open(EncoderPreference::Auto).unwrap().id(),
-            preferred_software_id()
+            "software-openh264"
         );
         assert!(open(EncoderPreference::Hardware).is_err());
         const NEVER_OPEN: &[HardwareBackend] = &[HardwareBackend {
@@ -9086,7 +8808,7 @@ mod tests {
             NEVER_OPEN,
         )
         .unwrap();
-        assert_eq!(software.id(), preferred_software_id());
+        assert_eq!(software.id(), "software-openh264");
     }
 
     #[test]
@@ -9102,9 +8824,9 @@ mod tests {
         encoder.encode(&image).unwrap();
         assert_eq!(encoder.id(), "first");
         assert_decodable_idr(&encoder.encode(&image).unwrap());
-        assert_eq!(encoder.id(), preferred_software_id());
+        assert_eq!(encoder.id(), "software-openh264");
         encoder.encode(&image).unwrap();
-        assert_eq!(encoder.id(), preferred_software_id());
+        assert_eq!(encoder.id(), "software-openh264");
     }
 
     #[test]
@@ -9190,7 +8912,7 @@ mod tests {
             );
             assert_decodable_idr(&encoded);
             assert_eq!((encoded.width, encoded.height), (64, 64));
-            assert_eq!(capture.encoder.id(), preferred_software_id());
+            assert_eq!(capture.encoder.id(), "software-openh264");
             assert!(capture.encoder.network_constrained);
             release.send(()).unwrap();
         }
@@ -9243,7 +8965,7 @@ mod tests {
         };
         assert!(encoder.apply_bitrate_estimate(2_000, 4_000).unwrap());
         assert_eq!(encoder.settings.bitrate_kbps, 2_000);
-        assert_eq!(encoder.id(), preferred_software_id());
+        assert_eq!(encoder.id(), "software-openh264");
         assert_decodable_idr(&encoder.encode(&image).unwrap());
         release.send(()).unwrap();
     }
@@ -9289,12 +9011,12 @@ mod tests {
         };
         let mut no_headers = open(NO_HEADERS);
         assert_decodable_idr(&no_headers.encode(&image).unwrap());
-        assert_eq!(no_headers.id(), preferred_software_id());
+        assert_eq!(no_headers.id(), "software-openh264");
         let mut retune_failed = open(&[FAILING_HARDWARE]);
         retune_failed.encode(&image).unwrap();
         assert!(retune_failed.apply_bitrate_estimate(2_000, 4_000).unwrap());
         assert_eq!(retune_failed.settings.bitrate_kbps, 2_000);
-        assert_eq!(retune_failed.id(), preferred_software_id());
+        assert_eq!(retune_failed.id(), "software-openh264");
         assert_decodable_idr(&retune_failed.encode(&image).unwrap());
     }
 
@@ -9319,14 +9041,6 @@ mod tests {
         }
     }
 
-    fn preferred_software_id() -> &'static str {
-        if cfg!(feature = "x264") {
-            "software-x264"
-        } else {
-            "software-openh264"
-        }
-    }
-
     #[test]
     #[ignore = "opt-in encode-only performance measurement"]
     fn benchmark_encoder() {
@@ -9335,7 +9049,6 @@ mod tests {
         let dimensions = (1_920, 1_080);
         let mut encoder = if requested == "software-openh264" {
             EncoderBackend::software_selected(
-                true,
                 TEST_SETTINGS.bitrate_kbps,
                 TEST_SETTINGS.max_fps,
                 TEST_SETTINGS.latency_mode,

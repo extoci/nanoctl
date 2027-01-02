@@ -1611,12 +1611,7 @@ pub(crate) fn dispatch_locked(
     bytes: &[u8],
     lane: crate::input::InputLane,
 ) -> anyhow::Result<Option<String>> {
-    #[cfg(target_os = "linux")]
-    crate::media::trace::input(1, bytes);
-    let result = input.dispatch(bytes, lane);
-    #[cfg(target_os = "linux")]
-    crate::media::trace::input(2, bytes);
-    result
+    input.dispatch(bytes, lane)
 }
 
 #[cfg(feature = "media")]
