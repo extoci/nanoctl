@@ -30,6 +30,9 @@ const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
 /// A link that fills up again below this multiple of the last rate has a real
 /// limit. One that carried more only had a bad moment.
 const SAME_LINK_RATE: f64 = 1.25;
+/// The send rate is an average, so two overflows of one link can read this far
+/// apart while the bitrate climbs.
+const SAME_OVERFLOW_RATE: f64 = 1.6;
 /// Frames lost when video overfills a router with a small buffer. Random Wi-Fi
 /// loss is much lower.
 const OVERFLOW_LOSS: f64 = 0.2;
@@ -1104,8 +1107,8 @@ impl RateController {
         previous.is_some_and(|(before, last)| {
             at.duration_since(before) < OVERFLOW_MEMORY
                 && kbps.is_finite()
-                && kbps <= last * SAME_LINK_RATE
-                && last <= kbps * SAME_LINK_RATE
+                && kbps <= last * SAME_OVERFLOW_RATE
+                && last <= kbps * SAME_OVERFLOW_RATE
         })
     }
 
@@ -1130,7 +1133,7 @@ impl RateController {
                 self.peak_utilization = self.peak_utilization.max((sent / link.target).min(1.0));
             } else if sent >= target * 0.5 {
                 self.peak_utilization = self.peak_utilization.max((sent / target).min(1.0));
-                let measured = sent.min(target);
+                let measured = sent.min(target).max(f64::from(MIN_BITRATE_KBPS));
                 self.link = Some(LinkEstimate {
                     kbps: measured,
                     measured,
@@ -1159,7 +1162,10 @@ impl RateController {
             }
         }
         link.updated = at;
-        if link.kbps * LINK_SHARE >= f64::from(self.ceiling) {
+        // The link carries twice its limit without a queue, so it got faster.
+        // Someone walked back into Wi-Fi range.
+        let outdated = clean_for >= Duration::from_secs(3) && sent >= link.measured * 2.0;
+        if outdated || link.kbps * LINK_SHARE >= f64::from(self.ceiling) {
             self.link = None;
             self.peak_utilization = 0.0;
         }
@@ -2812,6 +2818,8 @@ mod tests {
         SlowHomeUplinkBusyHost,
         /// A nearby 35 Mbps link whose router drops video before the RTT grows.
         SmallRouterBuffer,
+        /// A laptop that leaves Wi-Fi range for a minute and comes back.
+        OutOfWifiRange,
         /// Taken from a real session: a fast link that stops for 50 to 200 ms
         /// every few seconds, then carries on. Nothing gets lost.
         WifiStalls,
@@ -2875,6 +2883,8 @@ mod tests {
                     }
                 }
                 Self::SmallRouterBuffer => 35_000.0,
+                Self::OutOfWifiRange if (20_000..80_000).contains(&ms) => 1_000.0,
+                Self::OutOfWifiRange => 300_000.0,
                 Self::WifiDips => {
                     if [22_000, 54_000, 97_000]
                         .iter()
@@ -2894,6 +2904,7 @@ mod tests {
                 Self::CleanGigabitLan => 1,
                 Self::WifiStalls | Self::WifiDips => 5,
                 Self::SmallRouterBuffer => 8,
+                Self::OutOfWifiRange => 5,
                 Self::CellularContention | Self::CellularFluctuating => 60,
                 Self::Bufferbloat => 80,
                 Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 51,
@@ -2910,7 +2921,8 @@ mod tests {
                 | Self::SlowHomeUplinkBusyHost
                 | Self::WifiStalls
                 | Self::WifiDips
-                | Self::SmallRouterBuffer => 100_000,
+                | Self::SmallRouterBuffer
+                | Self::OutOfWifiRange => 100_000,
                 _ => 20_000,
             }
         }
@@ -2922,7 +2934,8 @@ mod tests {
                 | Self::SlowHomeUplinkBusyHost
                 | Self::WifiStalls
                 | Self::WifiDips
-                | Self::SmallRouterBuffer => None,
+                | Self::SmallRouterBuffer
+                | Self::OutOfWifiRange => None,
                 Self::WifiTransientLoss => Some(24_000),
                 Self::CellularFluctuating => Some(4_000),
                 Self::Bufferbloat => Some(2_000),
@@ -2940,9 +2953,10 @@ mod tests {
 
         fn duration_ms(self) -> u64 {
             match self {
-                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost | Self::SmallRouterBuffer => {
-                    300_000
-                }
+                Self::SlowHomeUplink
+                | Self::SlowHomeUplinkBusyHost
+                | Self::SmallRouterBuffer
+                | Self::OutOfWifiRange => 300_000,
                 Self::WifiStalls | Self::WifiDips => 120_000,
                 _ => 60_000,
             }
@@ -3149,6 +3163,26 @@ mod tests {
         // Before overflows were remembered: 990 lost, mean 27,100 kbps.
         assert!(lost < 300, "lost {lost}");
         assert!(mean > 29_000.0, "wasted bandwidth: {mean}");
+    }
+
+    #[test]
+    fn the_bitrate_returns_soon_after_coming_back_into_wifi_range() {
+        for first_frame in [0, 111, 257, 433] {
+            let metrics =
+                closed_loop_video_from(LinkScenario::OutOfWifiRange, Workload::Gaming, first_frame);
+            let full = metrics
+                .timeline
+                .iter()
+                .find(|sample| sample.0 >= 80_000 && sample.1 >= 99_000)
+                .map(|sample| (sample.0 - 80_000) / 1_000)
+                .expect("never returned to the full bitrate");
+            println!(
+                "back in Wi-Fi range: full bitrate after {full}s, lost {}",
+                metrics.total_lost
+            );
+            // It took 78 to 89 s while the old limit was kept.
+            assert!(full < 50, "full bitrate after {full}s");
+        }
     }
 
     #[test]
