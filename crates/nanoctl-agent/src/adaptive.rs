@@ -24,6 +24,18 @@ const LINK_PROBE_GAIN: f64 = 1.01;
 const LINK_EVENT: Duration = Duration::from_secs(3);
 const LINK_ESTIMATE_HOLD: Duration = Duration::from_secs(10);
 const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
+/// A link that fills up again below this multiple of the last rate has a real
+/// limit. One that carried more only had a bad moment.
+const SAME_LINK_RATE: f64 = 1.25;
+/// With round trips this short, a queue is seen before it grows large, so a
+/// link that filled up once can be tried again right away.
+const SHORT_RTT: Duration = Duration::from_millis(25);
+/// This many slow Pongs that the video can't have caused, within
+/// `NOISE_WINDOW`, mean a busy computer. Single Pongs then prove nothing.
+const NOISE_PONGS: usize = 4;
+const NOISE_WINDOW: Duration = Duration::from_secs(10);
+/// How long the RTT has to stay high to count while Pongs are noisy.
+const NOISY_RTT_WINDOW: Duration = Duration::from_millis(750);
 /// How often viewers send a Ping.
 const PING_INTERVAL: Duration = Duration::from_millis(250);
 /// How long after a cut a fast drain can still prove it wrong.
@@ -160,6 +172,10 @@ struct CongestionCut {
 #[derive(Clone, Copy)]
 struct LinkEstimate {
     kbps: f64,
+    /// `kbps` without the growth since.
+    measured: f64,
+    /// The link filled up at about this rate more than once.
+    confirmed: bool,
     target: f64,
     at: Instant,
     updated: Instant,
@@ -193,6 +209,8 @@ pub struct RateController {
     last_ping: Option<(Instant, Duration)>,
     /// A rate that the link must be able to carry, see `note_drain`.
     proven_kbps: Option<(Instant, f64)>,
+    /// Slow Pongs that the video can't have caused, see `note_noise`.
+    noise: VecDeque<Instant>,
     /// What to go back to if the last delay cut turns out to be wrong.
     before_cut: Option<BeforeCut>,
     last_congestion_cut: Option<CongestionCut>,
@@ -203,6 +221,8 @@ pub struct RateController {
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
     send_kbps: Option<f64>,
+    /// The fastest half second within the time `send_kbps` covers.
+    peak_kbps: Option<f64>,
     app_limited: bool,
     active_since: Option<Instant>,
     last_loss_report: Option<Instant>,
@@ -234,6 +254,7 @@ impl RateController {
             last_delay: None,
             last_ping: None,
             proven_kbps: None,
+            noise: VecDeque::new(),
             before_cut: None,
             last_congestion_cut: None,
             hold_delay_cut_until: None,
@@ -243,6 +264,7 @@ impl RateController {
             low_fps_since: None,
             last_local_backpressure_cut: None,
             send_kbps: None,
+            peak_kbps: None,
             app_limited: false,
             active_since: None,
             last_loss_report: None,
@@ -305,6 +327,10 @@ impl RateController {
             self.active_since.get_or_insert(at);
         }
         self.app_limited = app_limited;
+    }
+
+    pub fn update_send_peak(&mut self, kbps: f64) {
+        self.peak_kbps = Some(kbps);
     }
 
     /// Minimum controller rate required before sender-shortfall gating may hold
@@ -466,6 +492,49 @@ impl RateController {
         }
     }
 
+    /// Counts slow Pongs that arrive although video never went faster than what
+    /// the link carried before. Video can't have queued then, so a computer was
+    /// too busy to answer. Scrolling sends in bursts, so the average is not
+    /// enough.
+    fn note_noise(&mut self, sample: LinkSample, delay: &DelaySignal) {
+        while self
+            .noise
+            .front()
+            .is_some_and(|at| sample.at.duration_since(*at) >= NOISE_WINDOW)
+        {
+            self.noise.pop_front();
+        }
+        let (Some(link), Some(rtt), Some(baseline), Some(peak)) =
+            (self.link, sample.rtt, delay.baseline, self.peak_kbps)
+        else {
+            return;
+        };
+        // Reports repeat the latest RTT until the next Pong arrives.
+        let new_pong = self
+            .rtts
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|(_, previous)| *previous != rtt);
+        if new_pong
+            && peak < link.kbps
+            && rtt.saturating_sub(baseline) > Duration::from_millis(30)
+            && delay.excess < Duration::from_millis(10)
+        {
+            self.noise.push_back(sample.at);
+        }
+    }
+
+    /// The lowest RTT within `window`.
+    fn lowest_rtt(&self, at: Instant, window: Duration) -> Option<Duration> {
+        self.rtts
+            .iter()
+            .rev()
+            .take_while(|(sampled, _)| at.duration_since(*sampled) <= window)
+            .map(|(_, rtt)| *rtt)
+            .min()
+    }
+
     fn delay_signal(&mut self, sample: LinkSample) -> DelaySignal {
         let previous = self
             .last_delay
@@ -489,14 +558,7 @@ impl RateController {
         });
         self.rtts.push_back((sample.at, rtt));
         self.note_drain(sample.at, rtt);
-        let filtered = self
-            .rtts
-            .iter()
-            .rev()
-            .take_while(|(at, _)| sample.at.duration_since(*at) <= RTT_FILTER_WINDOW)
-            .map(|(_, rtt)| *rtt)
-            .min()
-            .unwrap_or(rtt);
+        let filtered = self.lowest_rtt(sample.at, RTT_FILTER_WINDOW).unwrap_or(rtt);
         let baseline = self.rtts.iter().map(|(_, rtt)| *rtt).min().unwrap_or(rtt);
         let trend = previous.and_then(|(at, signal)| {
             let seconds = sample.at.duration_since(at).as_secs_f64();
@@ -518,11 +580,18 @@ impl RateController {
             && self.send_kbps.is_none_or(|sent| sent >= target * 0.85);
         let congested = if sending_at_target {
             // One slow Pong cuts at once, unless the link has just proven that
-            // it carries this rate. Then the RTT has to stay high.
+            // it carries this rate or a computer is busy. Then the RTT has to
+            // stay high.
             let proven = self.proven_kbps.is_some_and(|(at, kbps)| {
                 target <= kbps && sample.at.saturating_duration_since(at) <= PROVEN_RATE_HOLD
             });
-            let rtt = if proven { filtered } else { rtt };
+            let rtt = if proven {
+                filtered
+            } else if self.noise.len() >= NOISE_PONGS {
+                self.lowest_rtt(sample.at, NOISY_RTT_WINDOW).unwrap_or(rtt)
+            } else {
+                rtt
+            };
             rtt.saturating_sub(baseline) > queue_limit
         } else {
             let (min, max) = self
@@ -583,11 +652,14 @@ impl RateController {
                     "draining": delay.draining,
                     "app_limited": self.app_limited,
                     "send_kbps": self.send_kbps,
+                    "send_peak_kbps": self.peak_kbps,
                     "rate_kbps": self.rate,
                     "ceiling_kbps": self.ceiling,
                     "fps": self.fps,
                     "link_kbps": self.link.map(|link| link.kbps),
                     "link_limit_kbps": self.link_limit(),
+                    "link_confirmed": self.link.map(|link| link.confirmed),
+                    "noisy_pongs": self.noise.len(),
                     "peak_utilization": self.peak_utilization,
                     "changed": decision.is_some(),
                 }),
@@ -655,6 +727,11 @@ impl RateController {
             clean_since: self.clean_since,
         };
         let delay = self.delay_signal(sample);
+        if loss_cut {
+            self.noise.clear();
+        } else {
+            self.note_noise(sample, &delay);
+        }
         let undone = self.undo_wrong_cut(sample, loss_cut, delay.congested);
         let delay_congested = delay.congested;
         let response_time = sample
@@ -699,7 +776,7 @@ impl RateController {
         // Loss without a queue can be random Wi-Fi loss, which says nothing
         // about how much the link can carry.
         let queued = delay_cut || (loss_cut && delay.excess > PROBE_QUEUE_LIMIT);
-        self.update_link(sample.at, queued, clean_for);
+        self.update_link(sample.at, queued, clean_for, delay.baseline);
         let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
         let delay_factor = delay_cut.then(|| {
             if delay.excess >= Duration::from_secs(1) {
@@ -959,8 +1036,15 @@ impl RateController {
     }
 
     /// Remembers what the link carried when it became congested. The estimate
-    /// holds for a while, then grows so a faster link is found again.
-    fn update_link(&mut self, at: Instant, congested: bool, clean_for: Duration) {
+    /// holds for a while, then grows so a faster link is found again. The first
+    /// one grows at once, because most links only had a bad moment.
+    fn update_link(
+        &mut self,
+        at: Instant,
+        congested: bool,
+        clean_for: Duration,
+        baseline: Option<Duration>,
+    ) {
         let Some(sent) = self.send_kbps else { return };
         let target = self.rate;
         if congested {
@@ -972,8 +1056,13 @@ impl RateController {
                 self.peak_utilization = self.peak_utilization.max((sent / link.target).min(1.0));
             } else if sent >= target * 0.5 {
                 self.peak_utilization = self.peak_utilization.max((sent / target).min(1.0));
+                let measured = sent.min(target);
                 self.link = Some(LinkEstimate {
-                    kbps: sent.min(target),
+                    kbps: measured,
+                    measured,
+                    confirmed: self.link.is_some_and(|link| {
+                        link.confirmed || measured <= link.measured * SAME_LINK_RATE
+                    }),
                     target,
                     at,
                     updated: at,
@@ -985,7 +1074,11 @@ impl RateController {
         if clean_for >= Duration::from_secs(3) {
             let age = at.duration_since(link.at);
             let seconds = at.duration_since(link.updated).as_secs_f64().min(2.0);
-            if age >= LINK_ESTIMATE_FAST {
+            // A calm scene says nothing about what the link can carry.
+            let try_again = !link.confirmed
+                && sent >= target * 0.85
+                && baseline.is_some_and(|rtt| rtt <= SHORT_RTT);
+            if age >= LINK_ESTIMATE_FAST || try_again {
                 link.kbps *= SLOW_PROBE_GAIN.powf(seconds);
             } else if age >= LINK_ESTIMATE_HOLD {
                 link.kbps *= LINK_PROBE_GAIN.powf(seconds);
@@ -1901,29 +1994,37 @@ mod tests {
         }
     }
 
+    /// RTTs in ms, 250 ms apart, from a Mac that streamed a game over an idle
+    /// link. No video was lost.
+    const BUSY_HOST_RTTS: [u64; 48] = [
+        31, 12, 29, 10, 20, 38, 19, 32, 8, 32, 6, 9, 5, 10, 35, 36, 41, 7, 10, 20, 73, 41, 36, 8,
+        31, 27, 46, 43, 7, 10, 22, 26, 19, 8, 27, 44, 54, 15, 26, 23, 13, 10, 6, 37, 27, 5, 19, 44,
+    ];
+
     #[test]
     fn slow_pongs_from_a_busy_host_do_not_hold_the_bitrate_down() {
-        // RTTs in ms, 250 ms apart, from a Mac that streamed a game over an
-        // idle link. No video was lost.
-        const RTTS: [u64; 48] = [
-            31, 12, 29, 10, 20, 38, 19, 32, 8, 32, 6, 9, 5, 10, 35, 36, 41, 7, 10, 20, 73, 41, 36,
-            8, 31, 27, 46, 43, 7, 10, 22, 26, 19, 8, 27, 44, 54, 15, 26, 23, 13, 10, 6, 37, 27, 5,
-            19, 44,
-        ];
-        let now = Instant::now();
-        let mut controller = RateController::new(100_000, 60);
-        let mut cuts = 0;
-        for tick in 0..240 {
-            let at = now + PING_INTERVAL * tick as u32;
-            let before = controller.decision().bitrate_kbps;
-            controller.update_sender(f64::from(before), false, at);
-            let mut input = sample(at, 0.0);
-            input.rtt = Some(Duration::from_millis(RTTS[tick % RTTS.len()]));
-            controller.observe(input);
-            cuts += u32::from(controller.decision().bitrate_kbps < before);
+        // Where the recording starts decides which Pongs hit which bitrate.
+        let mut total = 0.0;
+        for offset in 0..BUSY_HOST_RTTS.len() {
+            let now = Instant::now();
+            let mut controller = RateController::new(100_000, 60);
+            for tick in 0..240 {
+                let at = now + PING_INTERVAL * tick as u32;
+                let rate = f64::from(controller.decision().bitrate_kbps);
+                controller.update_sender(rate, false, at);
+                // Game frames vary in size.
+                controller.update_send_peak(rate * 1.1);
+                let mut input = sample(at, 0.0);
+                let rtt = BUSY_HOST_RTTS[(tick + offset) % BUSY_HOST_RTTS.len()];
+                input.rtt = Some(Duration::from_millis(rtt));
+                controller.observe(input);
+                total += rate;
+            }
         }
-        assert!(cuts <= 2, "{cuts} cuts");
-        assert!(controller.decision().bitrate_kbps > 10_000);
+        let mean = total / (240 * BUSY_HOST_RTTS.len()) as f64;
+        println!("busy host: mean={mean:.0}kbps");
+        // Before noisy Pongs were recognized: 3,700 kbps.
+        assert!(mean > 30_000.0, "wasted bandwidth: {mean}");
     }
 
     #[test]
@@ -2633,9 +2734,14 @@ mod tests {
         /// Taken from a real session: 11 Mbps, 51ms RTT and about 200ms of
         /// router buffer, with the default 100 Mbps ceiling.
         SlowHomeUplink,
+        /// The same link with a computer that is too busy to answer in time.
+        SlowHomeUplinkBusyHost,
         /// Taken from a real session: a fast link that stops for 50 to 200 ms
         /// every few seconds, then carries on. Nothing gets lost.
         WifiStalls,
+        /// Taken from a real session: a fast link that drops to 30 Mbps for a
+        /// second, loses frames, then is as fast as before.
+        WifiDips,
     }
 
     impl LinkScenario {
@@ -2670,7 +2776,7 @@ mod tests {
                     }
                 }
                 Self::Bufferbloat => 2_000.0,
-                Self::SlowHomeUplink => 11_000.0,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 11_000.0,
                 Self::WifiStalls => {
                     const STALLS: [(u64, u64); 9] = [
                         (21_000, 110),
@@ -2692,6 +2798,16 @@ mod tests {
                         300_000.0
                     }
                 }
+                Self::WifiDips => {
+                    if [22_000, 54_000, 97_000]
+                        .iter()
+                        .any(|from| (*from..from + 1_000).contains(&ms))
+                    {
+                        30_000.0
+                    } else {
+                        300_000.0
+                    }
+                }
                 _ => 40_000.0,
             }
         }
@@ -2699,10 +2815,10 @@ mod tests {
         fn base_rtt_ms(self) -> u64 {
             match self {
                 Self::CleanGigabitLan => 1,
-                Self::WifiStalls => 5,
+                Self::WifiStalls | Self::WifiDips => 5,
                 Self::CellularContention | Self::CellularFluctuating => 60,
                 Self::Bufferbloat => 80,
-                Self::SlowHomeUplink => 51,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 51,
                 _ => 25,
             }
         }
@@ -2712,14 +2828,21 @@ mod tests {
                 Self::CleanGigabitLan => 50_000,
                 Self::WifiTransientLoss | Self::CellularFluctuating => 30_000,
                 Self::Bufferbloat => 8_000,
-                Self::SlowHomeUplink | Self::WifiStalls => 100_000,
+                Self::SlowHomeUplink
+                | Self::SlowHomeUplinkBusyHost
+                | Self::WifiStalls
+                | Self::WifiDips => 100_000,
                 _ => 20_000,
             }
         }
 
         fn initial_rate_kbps(self) -> Option<u32> {
             match self {
-                Self::CleanGigabitLan | Self::SlowHomeUplink | Self::WifiStalls => None,
+                Self::CleanGigabitLan
+                | Self::SlowHomeUplink
+                | Self::SlowHomeUplinkBusyHost
+                | Self::WifiStalls
+                | Self::WifiDips => None,
                 Self::WifiTransientLoss => Some(24_000),
                 Self::CellularFluctuating => Some(4_000),
                 Self::Bufferbloat => Some(2_000),
@@ -2737,15 +2860,15 @@ mod tests {
 
         fn duration_ms(self) -> u64 {
             match self {
-                Self::SlowHomeUplink => 300_000,
-                Self::WifiStalls => 120_000,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 300_000,
+                Self::WifiStalls | Self::WifiDips => 120_000,
                 _ => 60_000,
             }
         }
 
         fn buffer_kbits(self) -> f64 {
             match self {
-                Self::SlowHomeUplink => 2_200.0,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 2_200.0,
                 Self::WifiStalls => 40_000.0,
                 _ => 3_200.0,
             }
@@ -2903,6 +3026,37 @@ mod tests {
         assert!(mean > 97_000.0, "wasted bandwidth: {mean}");
         assert!(full > 0.75, "at full bitrate only {full}");
         assert_eq!(metrics.total_lost, 0);
+    }
+
+    #[test]
+    fn a_short_wifi_dip_does_not_hold_the_bitrate_down() {
+        let metrics = closed_loop_video(LinkScenario::WifiDips, Workload::Gaming);
+        let after_start: Vec<u32> = metrics
+            .timeline
+            .iter()
+            .filter(|sample| sample.0 >= 15_000)
+            .map(|sample| sample.1)
+            .collect();
+        let mean =
+            after_start.iter().map(|kbps| f64::from(*kbps)).sum::<f64>() / after_start.len() as f64;
+        let full = after_start.iter().filter(|kbps| **kbps >= 99_000).count() as f64
+            / after_start.len() as f64;
+        // Before retrying at once: mean 86,500 kbps, at full bitrate 44% of the time.
+        assert!(mean > 89_000.0, "wasted bandwidth: {mean}");
+        assert!(full > 0.7, "at full bitrate only {full}");
+    }
+
+    #[test]
+    fn a_busy_host_on_a_slow_link_keeps_the_queue_short() {
+        let metrics = closed_loop_video(LinkScenario::SlowHomeUplinkBusyHost, Workload::GameScenes);
+        let mut queues: Vec<f64> = metrics.timeline.iter().map(|sample| sample.3).collect();
+        queues.sort_by(f64::total_cmp);
+        let p95 = queues[queues.len() * 95 / 100];
+        let mean = metrics.timeline.iter().map(|s| f64::from(s.1)).sum::<f64>()
+            / metrics.timeline.len() as f64;
+        println!("busy host on slow uplink: queue p95={p95:.0}ms mean target={mean:.0}kbps");
+        assert!(p95 < 75.0, "standing queue adds input delay: {p95}ms");
+        assert!(mean > 8_000.0, "wasted bandwidth: {mean}");
     }
 
     #[test]
@@ -3103,6 +3257,13 @@ mod tests {
                     send_window.pop_front();
                 }
                 controller.update_sender(send_window.iter().sum::<f64>() / 2.0, false, at);
+                let half_seconds = send_window.make_contiguous().windows(5);
+                controller.update_send_peak(
+                    half_seconds
+                        .map(|kbits| kbits.iter().sum::<f64>())
+                        .fold(0.0, f64::max)
+                        * 2.0,
+                );
                 sent_kbits = 0.0;
             }
             let mut budget = scenario.capacity_kbps(ms) / 1_000.0;
@@ -3129,7 +3290,10 @@ mod tests {
                 total_lost += dropped;
             }
             while pongs.front().is_some_and(|(due, _)| *due <= ms) {
-                let (_, rtt_ms) = pongs.pop_front().unwrap();
+                let (_, mut rtt_ms) = pongs.pop_front().unwrap();
+                if scenario == LinkScenario::SlowHomeUplinkBusyHost {
+                    rtt_ms += BUSY_HOST_RTTS[(ms / 250) as usize % BUSY_HOST_RTTS.len()] - 5;
+                }
                 latest_rtt = Some(Duration::from_millis(rtt_ms));
                 peak_rtt_ms = peak_rtt_ms.max(rtt_ms);
             }
