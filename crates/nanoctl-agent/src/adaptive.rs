@@ -27,6 +27,13 @@ const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
 /// A link that fills up again below this multiple of the last rate has a real
 /// limit. One that carried more only had a bad moment.
 const SAME_LINK_RATE: f64 = 1.25;
+/// Frames lost when video overfills a router with a small buffer. Random Wi-Fi
+/// loss is much lower.
+const OVERFLOW_LOSS: f64 = 0.2;
+/// A link that carried the full bitrate this long can't be slower than that.
+const FULL_RATE_PROOF: Duration = Duration::from_secs(3);
+/// Overflows further apart than this don't confirm each other.
+const OVERFLOW_MEMORY: Duration = Duration::from_secs(60);
 /// With round trips this short, a queue is seen before it grows large, so a
 /// link that filled up once can be tried again right away.
 const SHORT_RTT: Duration = Duration::from_millis(25);
@@ -209,6 +216,11 @@ pub struct RateController {
     last_ping: Option<(Instant, Duration)>,
     /// A rate that the link must be able to carry, see `note_drain`.
     proven_kbps: Option<(Instant, f64)>,
+    /// When and at what rate video last overfilled the link without a delay
+    /// that showed it coming.
+    overflow: Option<(Instant, f64)>,
+    /// How long the link has carried the full bitrate without loss.
+    full_rate_for: Duration,
     /// Slow Pongs that the video can't have caused, see `note_noise`.
     noise: VecDeque<Instant>,
     /// What to go back to if the last delay cut turns out to be wrong.
@@ -254,6 +266,8 @@ impl RateController {
             last_delay: None,
             last_ping: None,
             proven_kbps: None,
+            overflow: None,
+            full_rate_for: Duration::ZERO,
             noise: VecDeque::new(),
             before_cut: None,
             last_congestion_cut: None,
@@ -660,6 +674,7 @@ impl RateController {
                     "link_limit_kbps": self.link_limit(),
                     "link_confirmed": self.link.map(|link| link.confirmed),
                     "noisy_pongs": self.noise.len(),
+                    "overflow_kbps": self.overflow.map(|(_, kbps)| kbps),
                     "peak_utilization": self.peak_utilization,
                     "changed": decision.is_some(),
                 }),
@@ -774,9 +789,21 @@ impl RateController {
             self.congestion_rate = None;
         }
         // Loss without a queue can be random Wi-Fi loss, which says nothing
-        // about how much the link can carry.
-        let queued = delay_cut || (loss_cut && delay.excess > PROBE_QUEUE_LIMIT);
+        // about how much the link can carry. Heavy loss at the same rate twice
+        // is a limit: a small router buffer overflows before the RTT shows it.
+        if !empty_video_window
+            && loss == 0.0
+            && self.rate >= f64::from(self.ceiling)
+            && self.send_kbps.is_some_and(|sent| sent >= self.rate * 0.85)
+        {
+            self.full_rate_for += Duration::from_secs_f64(frame_elapsed.min(2.0));
+        }
+        let overflowed = loss_cut && loss >= OVERFLOW_LOSS && self.note_overflow(sample.at);
+        let queued = delay_cut || overflowed || (loss_cut && delay.excess > PROBE_QUEUE_LIMIT);
         self.update_link(sample.at, queued, clean_for, delay.baseline);
+        if overflowed && let Some(link) = &mut self.link {
+            link.confirmed = true;
+        }
         let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
         let delay_factor = delay_cut.then(|| {
             if delay.excess >= Duration::from_secs(1) {
@@ -1033,6 +1060,35 @@ impl RateController {
         self.last_congestion_cut = None;
         self.hold_delay_cut_until = None;
         true
+    }
+
+    /// Whether video overfilled the link at about the same rate before.
+    fn note_overflow(&mut self, at: Instant) -> bool {
+        let Some(sent) = self.send_kbps else {
+            return false;
+        };
+        // A delay cut often comes just before the loss report.
+        let rate = self
+            .last_congestion_cut
+            .filter(|cut| at.duration_since(cut.at) < LINK_EVENT)
+            .map_or(self.rate, |cut| cut.rate_before);
+        let kbps = if std::mem::take(&mut self.full_rate_for) >= FULL_RATE_PROOF {
+            f64::INFINITY
+        } else {
+            sent.min(rate)
+        };
+        let previous = self.overflow;
+        // Reports about the same overflow don't confirm it.
+        if previous.is_some_and(|(before, _)| at.duration_since(before) < LINK_EVENT) {
+            return false;
+        }
+        self.overflow = Some((at, kbps));
+        previous.is_some_and(|(before, last)| {
+            at.duration_since(before) < OVERFLOW_MEMORY
+                && kbps.is_finite()
+                && kbps <= last * SAME_LINK_RATE
+                && last <= kbps * SAME_LINK_RATE
+        })
     }
 
     /// Remembers what the link carried when it became congested. The estimate
@@ -2736,6 +2792,8 @@ mod tests {
         SlowHomeUplink,
         /// The same link with a computer that is too busy to answer in time.
         SlowHomeUplinkBusyHost,
+        /// A nearby 35 Mbps link whose router drops video before the RTT grows.
+        SmallRouterBuffer,
         /// Taken from a real session: a fast link that stops for 50 to 200 ms
         /// every few seconds, then carries on. Nothing gets lost.
         WifiStalls,
@@ -2798,6 +2856,7 @@ mod tests {
                         300_000.0
                     }
                 }
+                Self::SmallRouterBuffer => 35_000.0,
                 Self::WifiDips => {
                     if [22_000, 54_000, 97_000]
                         .iter()
@@ -2816,6 +2875,7 @@ mod tests {
             match self {
                 Self::CleanGigabitLan => 1,
                 Self::WifiStalls | Self::WifiDips => 5,
+                Self::SmallRouterBuffer => 8,
                 Self::CellularContention | Self::CellularFluctuating => 60,
                 Self::Bufferbloat => 80,
                 Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 51,
@@ -2831,7 +2891,8 @@ mod tests {
                 Self::SlowHomeUplink
                 | Self::SlowHomeUplinkBusyHost
                 | Self::WifiStalls
-                | Self::WifiDips => 100_000,
+                | Self::WifiDips
+                | Self::SmallRouterBuffer => 100_000,
                 _ => 20_000,
             }
         }
@@ -2842,7 +2903,8 @@ mod tests {
                 | Self::SlowHomeUplink
                 | Self::SlowHomeUplinkBusyHost
                 | Self::WifiStalls
-                | Self::WifiDips => None,
+                | Self::WifiDips
+                | Self::SmallRouterBuffer => None,
                 Self::WifiTransientLoss => Some(24_000),
                 Self::CellularFluctuating => Some(4_000),
                 Self::Bufferbloat => Some(2_000),
@@ -2860,7 +2922,9 @@ mod tests {
 
         fn duration_ms(self) -> u64 {
             match self {
-                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 300_000,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost | Self::SmallRouterBuffer => {
+                    300_000
+                }
                 Self::WifiStalls | Self::WifiDips => 120_000,
                 _ => 60_000,
             }
@@ -2868,7 +2932,9 @@ mod tests {
 
         fn buffer_kbits(self) -> f64 {
             match self {
-                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost => 2_200.0,
+                Self::SlowHomeUplink | Self::SlowHomeUplinkBusyHost | Self::SmallRouterBuffer => {
+                    2_200.0
+                }
                 Self::WifiStalls => 40_000.0,
                 _ => 3_200.0,
             }
@@ -3047,6 +3113,27 @@ mod tests {
     }
 
     #[test]
+    fn a_small_router_buffer_does_not_overflow_again_and_again() {
+        // Key frames hit the link at other moments in each run.
+        let (mut lost, mut mean) = (0, 0.0);
+        for first_frame in [0, 111, 257, 433] {
+            let metrics = closed_loop_video_from(
+                LinkScenario::SmallRouterBuffer,
+                Workload::Gaming,
+                first_frame,
+            );
+            lost += metrics.total_lost / 4;
+            mean += metrics.timeline.iter().map(|s| f64::from(s.1)).sum::<f64>()
+                / metrics.timeline.len() as f64
+                / 4.0;
+        }
+        println!("small router buffer: lost={lost} mean target={mean:.0}kbps");
+        // Before overflows were remembered: 990 lost, mean 27,100 kbps.
+        assert!(lost < 300, "lost {lost}");
+        assert!(mean > 29_000.0, "wasted bandwidth: {mean}");
+    }
+
+    #[test]
     fn a_busy_host_on_a_slow_link_keeps_the_queue_short() {
         let metrics = closed_loop_video(LinkScenario::SlowHomeUplinkBusyHost, Workload::GameScenes);
         let mut queues: Vec<f64> = metrics.timeline.iter().map(|sample| sample.3).collect();
@@ -3152,6 +3239,14 @@ mod tests {
     }
 
     fn closed_loop_video(scenario: LinkScenario, workload: Workload) -> LinkMetrics {
+        closed_loop_video_from(scenario, workload, 0)
+    }
+
+    fn closed_loop_video_from(
+        scenario: LinkScenario,
+        workload: Workload,
+        first_frame: u64,
+    ) -> LinkMetrics {
         // 1ms FIFO service, a fixed 400KB tail-drop buffer, and 60fps video
         // bursts packetized at 1200 bytes. Model the UDP pacer's 1.5x target
         // rate, four-packet burst, and 3ms timer credit. A packet that cannot
@@ -3185,7 +3280,7 @@ mod tests {
         let mut pongs = VecDeque::new();
         let mut reports = VecDeque::new();
         let mut next_frame_ms = 0.0;
-        let mut frame_index = 0;
+        let mut frame_index = first_frame;
         let mut received = 0_u64;
         let mut lost = 0_u64;
         let mut total_lost = 0_u64;
