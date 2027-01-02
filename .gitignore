@@ -29,6 +29,4 @@ Thumbs.db
 .nanoctl/
 *.log
 
-.perfbench-cache/
-artifacts/perfbench/
 __pycache__/
