@@ -35,7 +35,6 @@ and reliable detach through the real host input path with its debug device backe
 `nanoctl media-smoke --seconds 30 --json` exercises real capture and encoding.
 Use `--require-hardware` when software fallback would invalidate the result,
 and `--psnr` when measuring decoded image quality rather than throughput.
-Browser and loopback-WebRTC benchmark jobs have been removed.
 
 ### First video frame
 

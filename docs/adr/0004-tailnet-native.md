@@ -2,22 +2,20 @@
 
 ## Status
 
-Accepted. Supersedes ADR 0002 (Convex control plane + TURN fallback).
+Accepted. Amended by [ADR 0005](0005-direct-connection.md).
 
 ## Decision
 
-nanoctl no longer has a hosted control plane. Every host agent serves its own controller directly
-to the owner's Tailscale network (tailnet). There is no Convex, Shoo, Vercel, TURN, enrollment code,
-or device credential. Installing the agent on a machine that is on your tailnet is the whole setup;
-you open `https://<machine>.<tailnet>.ts.net:7337` from any of
-your tailnet devices.
+nanoctl has no hosted control plane. Every host answers its viewers directly on the owner's
+Tailscale network (tailnet). There is no account, enrollment code, device credential
+or relay of ours. Installing the host on a machine that is on your tailnet is the whole setup.
 
 ```text
-Browser on tailnet device ── HTTP + WebSocket signaling ──> nanoctl agent (tailnet IP :7337)
-          │                                                       │
-          └──────── WebRTC (DTLS-SRTP / SCTP) over WireGuard ─────┘
-                                                                  │
-                                               tailscaled LocalAPI / CLI (whois, status)
+Viewer on tailnet device ── HTTPS + WebSocket ──> nanoctl host (tailnet IP :7337)
+          │                                                  │
+          └───────────── UDP session over WireGuard ─────────┘
+                                                             │
+                                          tailscaled LocalAPI / CLI (whois, status)
 ```
 
 ## Identity and authorization
@@ -66,18 +64,16 @@ not need loopback or trusted identity headers: tailnet connections still authent
 
 ## Signaling
 
-One WebSocket (`/v1/connect`) is one controller session. The server sends `hello` (session id, host
-info, displays, capabilities, viewer identity). Both sides exchange the existing v2 signal
-envelopes wrapped as `{"type":"signal","envelope":...}`, and `{"type":"end","reason":...}`.
+One WebSocket (`/v1/connect`) is one viewer session. The server sends `hello` (session id, host
+info, displays, capabilities), then the address and token of a UDP session. Either side ends it
+with `{"type":"end","reason":...}`. [PROTOCOL.md](../PROTOCOL.md) has every message.
 Closing the socket ends the session. One active session per host; a newer authorized connection
 replaces the older one, which receives `end` with reason `replaced`.
 
 ## Media path
 
-WebRTC is kept for its congestion control, browser hardware decode, and lossy pointer lane. ICE
-uses host candidates on tailnet addresses only: no STUN, no TURN. WireGuard already provides
-NAT traversal (direct or DERP). Browser mDNS candidates are not resolved; the agent learns the
-browser through peer-reflexive candidates on the connectivity check.
+Video, sound and frequent input use nanoctl's own UDP session on tailnet addresses. WireGuard
+provides encryption and NAT traversal, directly or through DERP.
 
 ## Consequences
 
