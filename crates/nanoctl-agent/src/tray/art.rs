@@ -1,4 +1,4 @@
-//! Logical pixels and timings follow docs/design/connected-toast-mockup.html.
+//! The notice shown when someone connects. Sizes are logical pixels.
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
