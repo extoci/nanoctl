@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -98,7 +98,6 @@ pub enum Event {
 
 #[derive(Clone)]
 struct SessionEvents {
-    session_id: u64,
     sender: Sender<Event>,
 }
 
@@ -398,10 +397,7 @@ pub async fn run(
     events: Sender<Event>,
     settings: HostSettings,
 ) -> SessionHandle {
-    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let events = SessionEvents {
-        session_id,
         sender: events,
     };
     let (tx, rx) = async_channel::bounded(1024);
@@ -679,62 +675,14 @@ fn offered_codecs(preference: Option<&str>, failed: &FailedCodecs) -> Vec<&'stat
     requested_codec_order(&available, Codec::negotiate(&available, preference))
 }
 
-struct ConnectTrace {
-    enabled: bool,
-    session_id: u64,
-    started: Instant,
-}
-
-// A stalled stderr reader must never hold up video, input or link feedback.
-// Share a single bounded queue across reconnects and drop excess diagnostics.
-fn stream_stats_log() -> Option<&'static std::sync::mpsc::SyncSender<String>> {
-    use std::io::Write;
-    use std::sync::mpsc::{SyncSender, sync_channel};
-
-    static LOG: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
-    LOG.get_or_init(|| {
-        if std::env::var("NANOCTL_STREAM_STATS").as_deref() != Ok("1") {
-            return None;
-        }
-        let (tx, rx) = sync_channel::<String>(16);
-        std::thread::Builder::new()
-            .name("stream-stats".into())
-            .spawn(move || {
-                for line in rx {
-                    if writeln!(std::io::stderr(), "{line}").is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok()?;
-        Some(tx)
-    })
-    .as_ref()
-}
+/// Writes to the recording how long each step of connecting took.
+struct ConnectTrace(Instant);
 
 impl ConnectTrace {
-    fn new(session_id: u64) -> Self {
-        Self {
-            enabled: std::env::var("NANOCTL_CONNECT_TRACE")
-                .ok()
-                .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes")),
-            session_id,
-            started: Instant::now(),
-        }
-    }
-
     fn mark(&self, stage: &'static str) {
-        if self.enabled {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "type": "connect-stage",
-                    "sessionId": self.session_id,
-                    "stage": stage,
-                    "elapsedMs": self.started.elapsed().as_secs_f64() * 1000.0,
-                })
-            );
-        }
+        crate::recorder::note("session.connect", || {
+            serde_json::json!({"stage": stage, "elapsed_us": self.0.elapsed().as_micros() as u64})
+        });
     }
 }
 
@@ -1374,7 +1322,7 @@ async fn connect_once_with_direct_udp(
     signaling_timeout: Duration,
     udp_handshake_timeout: Duration,
 ) -> Result<String> {
-    let trace = Arc::new(ConnectTrace::new(events.session_id));
+    let trace = Arc::new(ConnectTrace(Instant::now()));
     trace.mark("connect_start");
     let _ = events.send(Event::Progress("Signaling")).await;
     let offered = offered_codecs(settings.codec.as_deref(), failed_codecs);
@@ -2000,7 +1948,6 @@ async fn connect_once_with_direct_udp(
     // Keep retry waves separate after a stalled media loop.
     maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
-    let stats_log = stream_stats_log();
 
     // Fresh sessions can use the negotiated connected keyframe. A resumed
     // viewer has a fresh decoder and must request an IDR immediately.
@@ -2460,20 +2407,6 @@ async fn connect_once_with_direct_udp(
                     packet_loss_percent,
                     codec: codec_id(codec),
                 };
-                if let Some(log) = stats_log {
-                    let decoded = decoder_output.lock().unwrap().frames;
-                    let _ = log.try_send(serde_json::json!({
-                        "type": "stream-stats",
-                        "sessionId": events.session_id,
-                        "codec": stats.codec,
-                        "fps": stats.fps,
-                        "bitrate_kbps": stats.bitrate_kbps,
-                        "rtt_ms": stats.rtt_ms,
-                        "packet_loss_percent": stats.packet_loss_percent,
-                        "fed_total": video.fed,
-                        "decoded_total": decoded,
-                    }).to_string());
-                }
                 let _ = events.send(Event::Stats(stats)).await;
                 last_fed = video.fed;
                 last_stats = now;
@@ -4772,7 +4705,6 @@ mod tests {
         let output = std::sync::Mutex::new(DecoderOutput::default());
         let (sender, receiver) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 1,
             sender,
         };
         let message = "VideoToolbox rejected a frame (-12909)";
@@ -4930,7 +4862,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
         let (event_tx, event_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 77,
             sender: event_tx,
         };
         let (command_tx, command_rx) = async_channel::bounded(8);
@@ -5090,7 +5021,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
         let (event_tx, event_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 78,
             sender: event_tx,
         };
         let (command_tx, command_rx) = async_channel::bounded(8);
@@ -5464,7 +5394,6 @@ mod tests {
         for attempt in 0..2 {
             let (event_tx, event_rx) = async_channel::unbounded();
             let events = SessionEvents {
-                session_id: 79,
                 sender: event_tx,
             };
             let (command_tx, command_rx) = async_channel::bounded(8);
@@ -5601,7 +5530,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
         let (event_tx, event_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 80,
             sender: event_tx,
         };
         let (_command_tx, command_rx) = async_channel::bounded(8);
@@ -5680,7 +5608,6 @@ mod tests {
         let error = connect_once(
             &endpoint,
             &SessionEvents {
-                session_id: 79,
                 sender,
             },
             &HostSettings::default(),
@@ -5826,7 +5753,6 @@ mod tests {
         let mut connection = tokio::spawn(connect_loop(
             endpoint,
             SessionEvents {
-                session_id: 1,
                 sender,
             },
             HostSettings::default(),
@@ -6081,7 +6007,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let (events_tx, _events_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 1,
             sender: events_tx,
         };
         let settings = HostSettings {
@@ -6149,7 +6074,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let (events_tx, _events_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 1,
             sender: events_tx,
         };
         let settings = HostSettings {
@@ -6233,7 +6157,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let (events_tx, _events_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 1,
             sender: events_tx,
         };
         let settings = HostSettings {
@@ -6318,7 +6241,6 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
         let (events_tx, events_rx) = async_channel::unbounded();
         let events = SessionEvents {
-            session_id: 1,
             sender: events_tx,
         };
         let (commands, commands_rx) = async_channel::bounded(16);

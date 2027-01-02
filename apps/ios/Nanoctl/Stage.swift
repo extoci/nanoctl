@@ -489,7 +489,7 @@ final class Stage: UIView {
             gestures.onZoom?(Zoom())
         }
         video.isHidden = external || !hasVideo
-        video.show(pixels: hasVideo && !external && session.transport == .udp ? session.pixelMailbox : nil)
+        video.show(pixels: hasVideo && !external ? session.pixelMailbox : nil)
         placeCursor()
         publishViewportSize()
     }

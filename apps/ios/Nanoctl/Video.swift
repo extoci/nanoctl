@@ -85,10 +85,6 @@ final class VideoView: UIView {
         // Failed draws leave lastPixel unchanged, so track their frame number separately.
         var retryPixel = -1
         var pendingDrawableRetry: DispatchWorkItem?
-        #if DEBUG && targetEnvironment(simulator)
-        var refresh: (target: CFTimeInterval, interval: CFTimeInterval)?
-        weak var networkProbe: NetworkProbe?
-        #endif
     }
 
     override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -110,15 +106,6 @@ final class VideoView: UIView {
     private var loggedRefreshHz = 0
     var lastPixel: Int { renderState.withLock { $0.lastPixel } }
     var renderPath: VideoRenderPath { renderState.withLock { $0.renderPath } }
-    #if DEBUG && targetEnvironment(simulator)
-    weak var probe: LatencyProbe?
-    private let latencyEnabled = LatencyProbe.enabled
-    private let renderOnVsync = LatencyProbe.enabled && ProcessInfo.processInfo.environment["NANOCTL_RENDER_ON_VSYNC"] == "1"
-    var networkProbe: NetworkProbe? {
-        get { renderState.withLock { $0.networkProbe } }
-        set { renderState.withLock { $0.networkProbe = newValue } }
-    }
-    #endif
 
     init(nextDrawable: @escaping @Sendable (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
         let device = MTLCreateSystemDefaultDevice()
@@ -262,27 +249,19 @@ final class VideoView: UIView {
     /// Requests the panel's peak ProMotion refresh rate (e.g. 120 Hz) while
     /// streaming so iOS Core Animation does not downclock to 60 Hz (+8.3 ms
     /// scanout latency) on raw `CAMetalLayer` presentation.
-    static func preferredFrameRateRange(maxFramesPerSecond: Int, requiresLink: Bool = false) -> CAFrameRateRange? {
-        guard maxFramesPerSecond > 60 || requiresLink else { return nil }
-        let maxRate = Float(max(60, maxFramesPerSecond))
-        let minRate: Float = maxFramesPerSecond > 60 ? maxRate : min(60, maxRate)
-        return CAFrameRateRange(minimum: minRate, maximum: maxRate, preferred: maxRate)
+    static func preferredFrameRateRange(maxFramesPerSecond: Int) -> CAFrameRateRange? {
+        guard maxFramesPerSecond > 60 else { return nil }
+        let rate = Float(maxFramesPerSecond)
+        return CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
     }
 
     private func updateLink() {
         displayLink?.invalidate()
         displayLink = nil
-        #if DEBUG && targetEnvironment(simulator)
-        renderState.withLock { $0.refresh = nil }
-        let needsProbeLink = probe != nil
-        #else
-        let needsProbeLink = false
-        #endif
         let hasPixels = renderState.withLock { $0.pixels != nil }
         guard !inBackground, hasPixels, let screen = window?.windowScene?.screen,
               let range = Self.preferredFrameRateRange(
-                  maxFramesPerSecond: screen.maximumFramesPerSecond,
-                  requiresLink: needsProbeLink
+                  maxFramesPerSecond: screen.maximumFramesPerSecond
               ) else { return }
         let link = screen.displayLink(withTarget: DisplayLinkProxy(owner: self), selector: #selector(DisplayLinkProxy.tick(_:)))
         link?.preferredFrameRateRange = range
@@ -307,39 +286,10 @@ final class VideoView: UIView {
 
     fileprivate func refreshTick(_ link: CADisplayLink) {
         recordRefreshRate(link)
-        #if DEBUG && targetEnvironment(simulator)
-        renderState.withLock { $0.refresh = (link.targetTimestamp, max(link.duration, 0.001)) }
-        if probe?.vsyncBaseline == true {
-            let activeLayer = metal
-            renderQueue.async { [weak self] in
-                self?.drawFrameOnRenderQueue(layer: activeLayer, fromRefresh: true)
-            }
-        }
-        #endif
     }
 
-    #if DEBUG && targetEnvironment(simulator)
-    private nonisolated func recordNetworkFrame(_ command: MTLCommandBuffer, width: Int, height: Int,
-                                                transport: VideoTransport, probe: NetworkProbe?) {
-        guard let probe else { return }
-        command.addCompletedHandler { [weak probe] command in
-            guard command.status == .completed else { return }
-            let at = CACurrentMediaTime()
-            DispatchQueue.main.async {
-                probe?.recordRender(at: at, width: width, height: height, transport: transport)
-            }
-        }
-    }
-    #endif
-
-    private nonisolated func drawFrameOnRenderQueue(layer activeLayer: CAMetalLayer, fromRefresh: Bool = false) {
+    private nonisolated func drawFrameOnRenderQueue(layer activeLayer: CAMetalLayer) {
         dispatchPrecondition(condition: .onQueue(renderQueue))
-        #if DEBUG && targetEnvironment(simulator)
-        if renderOnVsync && !fromRefresh {
-            return
-        }
-        let startedAt = CACurrentMediaTime()
-        #endif
         guard let context else { return }
         let frame: (PixelMailbox.Entry, UInt64)? = renderState.withLock { state in
             guard state.canRender, !state.busy, let pixels = state.pixels else { return nil }
@@ -381,9 +331,6 @@ final class VideoView: UIView {
         var directRendered = false
         let nextRenderPath: VideoRenderPath
         let nextImageSize: CGSize?
-        #if DEBUG && targetEnvironment(simulator)
-        var pixelSample: (FrameMarker, Int, Int)?
-        #endif
         if let buffer = entry.buffer {
             let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
             nextImageSize = size
@@ -400,13 +347,6 @@ final class VideoView: UIView {
                     .composited(over: black)
                 context.render(output, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
             }
-            #if DEBUG && targetEnvironment(simulator)
-            recordNetworkFrame(command, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
-                               transport: .udp, probe: renderState.withLock { $0.networkProbe })
-            if latencyEnabled, let marker = FrameMarker.read(buffer) {
-                pixelSample = (marker, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
-            }
-            #endif
         } else {
             nextRenderPath = .none
             nextImageSize = nil
@@ -442,23 +382,6 @@ final class VideoView: UIView {
                 "pixel_format": VTDecoderOutput.name(entry.buffer.map(CVPixelBufferGetPixelFormatType) ?? 0),
             ])
         }
-        #if DEBUG && targetEnvironment(simulator)
-        if let (marker, width, height) = pixelSample, let refresh = renderState.withLock({ $0.refresh }) {
-            let submittedAt = CACurrentMediaTime()
-            let receivedAt = entry.receivedAt
-            command.addCompletedHandler { [weak self] command in
-                guard command.status == .completed else { return }
-                let completedAt = CACurrentMediaTime()
-                let ticks = ceil((completedAt - refresh.target) / refresh.interval)
-                let at = refresh.target + ticks * refresh.interval
-                let stages = LatencyProbe.Stages(rtp: 0, decoder: nil, mailbox: receivedAt,
-                                                 renderStart: startedAt, submit: submittedAt, gpuEnd: completedAt)
-                DispatchQueue.main.async {
-                    self?.probe?.record(marker, at: at, width: width, height: height, stages: stages)
-                }
-            }
-        }
-        #endif
         let entryReceivedAt = entry.receivedAt
         let entryNumber = entry.number
         command.addCompletedHandler { [weak self] _ in
