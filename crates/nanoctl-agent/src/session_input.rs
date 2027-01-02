@@ -942,8 +942,7 @@ fn spawn_gamepad_lane(
     let thread = std::thread::Builder::new()
         .name("nanoctl-gamepad".into())
         .spawn(move || {
-            #[cfg(feature = "udp")]
-            crate::input_thread::elevate_input_thread_priority();
+            elevate_input_thread_priority();
             let _runtime = runtime.enter();
             let mut timings = GamepadTimings::default();
             let (lock, condvar) = &*worker_shared;
@@ -1469,53 +1468,6 @@ impl UdpInputSender {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct TestUdpQueues {
-    pub(crate) sender: UdpInputSender,
-    reliable: InputReceiver,
-    motion: InputReceiver,
-}
-
-#[cfg(test)]
-impl TestUdpQueues {
-    pub(crate) fn new() -> Self {
-        let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
-        let (motion, motion_receiver) = motion_channel();
-        Self {
-            sender: UdpInputSender {
-                reliable: InputSender::Reliable(ReliableInputSender::new(reliable)),
-                motion: InputSender::Motion(Box::new(motion)),
-                #[cfg(feature = "media")]
-                gamepad: None,
-                sequenced_next: Arc::new(AtomicU32::new(0)),
-                revoked: Arc::new(AtomicBool::new(false)),
-            },
-            reliable: InputReceiver::Reliable(receiver),
-            motion: InputReceiver::Motion(Box::new(motion_receiver)),
-        }
-    }
-
-    pub(crate) async fn reliable(&mut self) -> Bytes {
-        tokio::time::timeout(std::time::Duration::from_secs(2), self.reliable.recv())
-            .await
-            .expect("reliable input was lost")
-            .expect("reliable lane closed")
-            .into_bytes()
-    }
-
-    pub(crate) async fn motion(&mut self) -> Bytes {
-        tokio::time::timeout(std::time::Duration::from_secs(2), self.motion.recv())
-            .await
-            .expect("motion input was lost")
-            .expect("motion lane closed")
-            .into_bytes()
-    }
-
-    pub(crate) fn revoke(&self) {
-        self.sender.revoked.store(true, Ordering::Release);
-    }
-}
-
 #[cfg(any(feature = "media", test))]
 fn is_fast_reliable_input(bytes: &[u8]) -> bool {
     let critical = if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
@@ -1902,9 +1854,60 @@ fn spawn_input_worker(
     })
 }
 
+/// Keeps bursts of capture and encoding work from delaying controller input, and keeps its thread off
+/// Apple Silicon's efficiency cores.
+fn elevate_input_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn elevate_input_thread_priority_sets_user_interactive_qos() {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_self() -> *mut std::ffi::c_void;
+            fn pthread_get_qos_class_np(
+                pthread: *mut std::ffi::c_void,
+                qos_class: *mut u32,
+                relative_priority: *mut i32,
+            ) -> i32;
+        }
+        let qos = std::thread::spawn(|| {
+            elevate_input_thread_priority();
+            let mut class = 0u32;
+            let mut rel = 0i32;
+            let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut class, &mut rel) };
+            assert_eq!(rc, 0);
+            class
+        })
+        .join()
+        .unwrap();
+        assert_eq!(qos, QOS_CLASS_USER_INTERACTIVE);
+    }
 
     #[cfg(feature = "media")]
     #[tokio::test]
@@ -3225,18 +3228,24 @@ mod tests {
     fn idle_session(
         input: Arc<std::sync::Mutex<crate::input::InputController>>,
     ) -> (SessionInput, InputReceiver, InputReceiver) {
-        let queues = TestUdpQueues::new();
+        let (reliable, reliable_receiver) =
+            tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion, motion_receiver) = motion_channel();
         let controller = input.lock().unwrap();
         let session = SessionInput {
-            reliable: queues.sender.reliable,
-            motion: queues.sender.motion,
+            reliable: InputSender::Reliable(ReliableInputSender::new(reliable)),
+            motion: InputSender::Motion(Box::new(motion)),
             gamepad: None,
             stateless_input_injection: controller.stateless_input_injection(),
             sequenced_next: controller.sequenced_next_shared(),
             input: input.clone(),
-            revoked: queues.sender.revoked,
+            revoked: Arc::new(AtomicBool::new(false)),
         };
-        (session, queues.reliable, queues.motion)
+        (
+            session,
+            InputReceiver::Reliable(reliable_receiver),
+            InputReceiver::Motion(Box::new(motion_receiver)),
+        )
     }
 
     #[cfg(feature = "media")]

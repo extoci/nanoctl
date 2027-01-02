@@ -38,22 +38,6 @@ const DISPLAY_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(50);
 // a smaller pool with all retained frames and VideoToolbox references.
 const CAPTURE_QUEUE_DEPTH: isize = 8;
 
-fn capture_queue_depth() -> isize {
-    #[cfg(test)]
-    if let Some(depth) = std::env::var("NANOCTL_MACOS_CAPTURE_QUEUE_DEPTH")
-        .ok()
-        .and_then(|value| parse_capture_queue_depth(&value))
-    {
-        return depth;
-    }
-    CAPTURE_QUEUE_DEPTH
-}
-
-#[cfg(test)]
-fn parse_capture_queue_depth(value: &str) -> Option<isize> {
-    value.parse().ok().filter(|depth| (3..=8).contains(depth))
-}
-
 struct ScreenOutputState {
     latest: Weak<LatestFrame>,
     content_dimensions: (u32, u32),
@@ -313,7 +297,7 @@ fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfigurati
         // Deliver at the display's refresh rate (ProMotion and high-refresh external
         // displays); the encode pacer applies quality.max_fps.
         config.setMinimumFrameInterval(CMTime::new(1, 240));
-        config.setQueueDepth(capture_queue_depth());
+        config.setQueueDepth(CAPTURE_QUEUE_DEPTH);
         config.setShowsCursor(true);
         config.setShowMouseClicks(true);
         config
@@ -610,31 +594,6 @@ mod tests {
     use super::CGRect;
 
     #[test]
-    fn capture_queue_depth_accepts_only_documented_range() {
-        for depth in 3..=8 {
-            assert_eq!(
-                super::parse_capture_queue_depth(&depth.to_string()),
-                Some(depth)
-            );
-        }
-        for value in [
-            "-1",
-            "0",
-            "1",
-            "2",
-            "9",
-            "16",
-            "",
-            "invalid",
-            "3.5",
-            "99999999999999999999",
-        ] {
-            assert_eq!(super::parse_capture_queue_depth(value), None, "{value}");
-        }
-        assert_eq!(super::CAPTURE_QUEUE_DEPTH, 8);
-    }
-
-    #[test]
     fn failed_resize_retries_without_changing_applied_dimensions() {
         let mut dimensions = super::OutputDimensions {
             applied: (1920, 1080),
@@ -859,7 +818,7 @@ mod tests {
             produced_at: std::time::Instant,
         }
 
-        let callback_queue_capacity = super::capture_queue_depth() as usize;
+        let callback_queue_capacity = super::CAPTURE_QUEUE_DEPTH as usize;
         let (injected_tx, injected_rx) = std::sync::mpsc::sync_channel(callback_queue_capacity);
         let (callback_tx, callback_rx) = std::sync::mpsc::channel();
         let callback_queue_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1132,29 +1091,6 @@ mod tests {
             eprintln!("ffmpeg PSNR failed or produced no summary: {stderr}");
         }
         (average, minimum)
-    }
-
-    #[cfg(feature = "svt-av1")]
-    #[test]
-    fn direct_i420_copy_preserves_padded_rows_and_chroma_order() {
-        use super::super::I420Frame;
-        let (width, height) = (318, 178);
-        let surface = create_nv12_surface(width, height);
-        let pixels = width * height;
-        let input: Vec<u8> = (0..pixels * 3 / 2).map(|i| (i % 251) as u8).collect();
-        fill_nv12_surface(&surface, width, height, &input);
-        let frame = native_from_nv12_surface(&surface);
-        let mut wrong = I420Frame::new(width + 2, height).unwrap();
-        assert!(frame.copy_nv12_into(&mut wrong).is_err());
-        let mut output = I420Frame::new(width, height).unwrap();
-        frame.copy_nv12_into(&mut output).unwrap();
-        let (luma, chroma) = output.bytes.split_at(pixels);
-        assert_eq!(luma, &input[..pixels]);
-        let (u, v) = chroma.split_at(pixels / 4);
-        for (i, pair) in input[pixels..].chunks_exact(2).enumerate() {
-            assert_eq!([u[i], v[i]], pair);
-        }
-        assert!(frame.to_bgra_frame().is_ok());
     }
 
     fn build_nv12_frame_pool(

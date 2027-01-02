@@ -3034,8 +3034,6 @@ pub struct UdpHostSession {
     peer_addr: Arc<RwLock<Option<SocketAddr>>>,
     direct: Option<crate::direct::DirectPath>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    #[cfg(feature = "media")]
-    input_thread: Option<crate::input_thread::InputReceiverThread>,
 }
 
 #[cfg(feature = "udp")]
@@ -3194,11 +3192,6 @@ impl UdpHostSession {
         };
         let audio_available =
             cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
-
-        #[cfg(feature = "media")]
-        let input_thread = controls.input.as_ref().and_then(|input| {
-            crate::input_thread::spawn(bind_ip, token, input.clone(), shutdown_rx.clone())
-        });
 
         #[cfg(feature = "media")]
         if let Some(output) = audio_output
@@ -3645,8 +3638,6 @@ impl UdpHostSession {
             peer_addr,
             direct: None,
             tasks,
-            #[cfg(feature = "media")]
-            input_thread,
         })
     }
 
@@ -3818,8 +3809,6 @@ impl UdpHostSession {
         let _ = self.shutdown.send(true);
         drop(self.direct.take());
         #[cfg(feature = "media")]
-        drop(self.input_thread.take());
-        #[cfg(feature = "media")]
         {
             self.connection_state.send_replace(ConnectionState::Closed);
             self.revoke_input();
@@ -3835,8 +3824,6 @@ impl UdpHostSession {
 impl Drop for UdpHostSession {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        #[cfg(feature = "media")]
-        drop(self.input_thread.take());
         #[cfg(feature = "media")]
         self.revoke_input();
         for task in &self.tasks {
@@ -3969,7 +3956,7 @@ mod tests {
 
     #[cfg(feature = "media")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn both_input_sockets_preserve_wheel_backfill_and_recovery_during_worker_contention() {
+    async fn input_socket_preserves_wheel_backfill_and_recovery_during_worker_contention() {
         let session = UdpHostSession::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             &["h264".into()],
@@ -3987,24 +3974,14 @@ mod tests {
             .expect("input controller unavailable")
             .clone();
         let next = input.lock().unwrap().sequenced_next_shared();
-        let dedicated_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let dedicated_address = dedicated_socket.local_addr().unwrap();
-        let dedicated = crate::input_thread::spawn_on_socket(
-            dedicated_socket,
-            session.token,
-            Duration::ZERO,
-            session.controls.input.as_ref().unwrap().clone(),
-            session.shutdown.subscribe(),
-        )
-        .unwrap();
-        let main_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // Confirm both receivers and the client's I/O registration before
+        // Confirm the receiver and the client's I/O registration before
         // forcing contention. These packets do not admit or dispatch input.
         let mut buf = [0; 2048];
-        for (address, kind, expected) in [
-            (main_address, PacketKind::Hello, PacketKind::HelloAck),
-            (dedicated_address, PacketKind::Ping, PacketKind::Pong),
+        for (kind, expected) in [
+            (PacketKind::Hello, PacketKind::HelloAck),
+            (PacketKind::Ping, PacketKind::Pong),
         ] {
             client
                 .send_to(&encode_packet(kind, 0, session.token, &[]), address)
@@ -4048,12 +4025,7 @@ mod tests {
             bytes.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0x40]);
             bytes
         };
-        for (address, sequence) in [
-            (main_address, 3),
-            (dedicated_address, 2),
-            (main_address, 3),
-            (dedicated_address, 1),
-        ] {
+        for sequence in [3, 2, 3, 1] {
             client
                 .send_to(
                     &encode_packet(PacketKind::Input, 0, session.token, &packet(sequence)),
@@ -4061,7 +4033,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // A Pong from the same socket proves its earlier admission returned
+            // A Pong proves the earlier admission returned
             // while the actual input worker still waits for the controller.
             client
                 .send_to(
@@ -4098,16 +4070,16 @@ mod tests {
         })
         .await
         .expect("sequenced UDP input was lost before reliable backfill");
-        // Every completed sequence must be filtered on both socket senders.
+        // Every completed sequence must be filtered on every sender.
         let sender = session.controls.input.as_ref().unwrap().udp_sender();
         assert!(!sender.send(&packet(1)).await);
         assert!(!sender.clone().send(&packet(2)).await);
         assert_eq!(next.load(Ordering::Acquire), 4);
         let mut recovery = vec![crate::session_input::BINARY_INPUT_RECOVERY];
         recovery.extend_from_slice(&6_u32.to_le_bytes());
-        // Both socket routes must keep recovery on the reliable transport.
+        // UDP must keep recovery on the reliable transport.
         // Sequence 4 is lost. Sequence 5 precedes recovery; 7 must wait for it.
-        for (address, sequence) in [(main_address, 5), (dedicated_address, 7)] {
+        for sequence in [5, 7] {
             for payload in [&packet(sequence)[..], &recovery] {
                 client
                     .send_to(
@@ -4144,40 +4116,34 @@ mod tests {
         })
         .await
         .expect("reliable recovery did not release buffered wheel input");
-        // Stale copies cannot re-open the skipped range on either socket.
-        for address in [main_address, dedicated_address] {
-            for sequence in [0, 4, 5, 6, 7] {
-                assert!(!sender.send(&packet(sequence)).await);
-                client
-                    .send_to(
-                        &encode_packet(PacketKind::Input, 0, session.token, &packet(sequence)),
-                        address,
-                    )
-                    .await
-                    .unwrap();
-            }
+        // Stale copies cannot re-open the skipped range.
+        for sequence in [0, 4, 5, 6, 7] {
+            assert!(!sender.send(&packet(sequence)).await);
             client
                 .send_to(
-                    &encode_packet(PacketKind::Ping, 0, session.token, b"late copies"),
+                    &encode_packet(PacketKind::Input, 0, session.token, &packet(sequence)),
                     address,
                 )
                 .await
                 .unwrap();
-            let (len, from) =
-                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let (header, payload) = decode_packet(&buf[..len]).unwrap();
-            assert_eq!(from, address);
-            assert_eq!(header.kind, PacketKind::Pong);
-            assert_eq!(payload, b"late copies");
         }
+        client
+            .send_to(
+                &encode_packet(PacketKind::Ping, 0, session.token, b"late copies"),
+                address,
+            )
+            .await
+            .unwrap();
+        let (len, from) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (header, payload) = decode_packet(&buf[..len]).unwrap();
+        assert_eq!(from, address);
+        assert_eq!(header.kind, PacketKind::Pong);
+        assert_eq!(payload, b"late copies");
         session.handle_reliable_control(&packet(5)).await;
         assert_eq!(next.load(Ordering::Acquire), 8);
-        drop(dedicated);
-        let _reused = std::net::UdpSocket::bind(dedicated_address)
-            .expect("dedicated receiver leaked its socket");
     }
 
     #[cfg(feature = "udp")]

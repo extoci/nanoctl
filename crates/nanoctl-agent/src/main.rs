@@ -106,8 +106,6 @@ mod gaming;
 mod helper;
 #[cfg(feature = "media")]
 mod input;
-#[cfg(any(feature = "media", all(test, feature = "udp")))]
-mod input_thread;
 mod labs;
 mod log_file;
 #[cfg(target_os = "macos")]

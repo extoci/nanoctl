@@ -52,15 +52,12 @@ mod dxgi_readback;
 mod media_dxgi;
 
 use crate::adaptive::{DamagePacer, IDLE_KEEPALIVE, PaceAction, RateController, frame_changed};
-use crate::codec::{VideoCodec, is_keyframe};
+use crate::codec::VideoCodec;
 use crate::config::QualityConfig;
 use crate::config::{EncoderPreference, LatencyMode};
 
 #[path = "media_resize.rs"]
 mod resize;
-
-#[path = "resolution_scaler.rs"]
-mod resolution_scaler;
 
 #[path = "native_encoder_owner.rs"]
 mod native_encoder_owner;
@@ -156,41 +153,6 @@ impl NativeVideoFrame {
             .map_err(|error| anyhow!("captured NV12 to BGRA conversion failed: {error}"))
         })?;
         Ok(Frame::new(self.width, self.height, raw))
-    }
-
-    #[cfg(feature = "svt-av1")]
-    fn copy_nv12_into(&self, yuv: &mut I420Frame) -> Result<()> {
-        let width = yuv.width;
-        let height = yuv.height;
-        if (width, height) != (self.width as usize, self.height as usize) {
-            bail!("I420 destination dimensions do not match the captured frame");
-        }
-        self.with_nv12(|image| {
-            let (luma, chroma) = yuv.bytes.split_at_mut(width * height);
-            let (u, v) = chroma.split_at_mut(width * height / 4);
-            for (src, dst) in image
-                .y_plane
-                .chunks_exact(image.y_stride as usize)
-                .zip(luma.chunks_exact_mut(width))
-            {
-                dst.copy_from_slice(&src[..width]);
-            }
-            for (row, src) in image
-                .uv_plane
-                .chunks_exact(image.uv_stride as usize)
-                .take(height / 2)
-                .enumerate()
-            {
-                let start = row * (width / 2);
-                let u_row = &mut u[start..start + width / 2];
-                let v_row = &mut v[start..start + width / 2];
-                for col in 0..width / 2 {
-                    u_row[col] = src[2 * col];
-                    v_row[col] = src[2 * col + 1];
-                }
-            }
-            Ok(())
-        })
     }
 
     fn with_nv12(
@@ -2895,31 +2857,6 @@ impl CaptureEncoder {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             bail!("captured display dimensions must be non-zero and even");
         }
-        #[cfg(target_os = "windows")]
-        {
-            static DUMP_PATH: OnceLock<Option<String>> = OnceLock::new();
-            static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let dump_path = DUMP_PATH.get_or_init(|| {
-                std::env::var("NANOCTL_DUMP_FRAME")
-                    .ok()
-                    .filter(|path| !path.is_empty())
-            });
-            if let Some(path) = dump_path.as_deref() {
-                let n = DUMPED.fetch_add(1, Ordering::Relaxed);
-                if n < 3 {
-                    let p = path.replace(".png", &format!("{n}.png"));
-                    if *format == PixelFormat::Bgra {
-                        let mut rgba = image.as_raw().to_vec();
-                        for pixel in rgba.chunks_exact_mut(4) {
-                            pixel.swap(0, 2);
-                        }
-                        let _ = write_rgba_png(&p, width, height, &rgba);
-                    } else {
-                        let _ = write_rgba_png(&p, width, height, image.as_raw());
-                    }
-                }
-            }
-        }
         let encode_started = Instant::now();
         self.latest_frame.stats.preprocess_ns.fetch_add(
             encode_started.duration_since(preprocess_started).as_nanos() as u64,
@@ -3868,91 +3805,12 @@ fn start_windows_gdi_capture(
     Ok((None, latest_frame, Some(thread)))
 }
 
-#[cfg(target_os = "windows")]
-fn write_rgba_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for &byte in data {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-            }
-        }
-        !crc
-    }
-
-    fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let crc = crc32(&out[start..]);
-        out.extend_from_slice(&crc.to_be_bytes());
-    }
-
-    let row_bytes = (width as usize) * 4;
-    if rgba.len() != row_bytes * (height as usize) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid RGBA buffer length",
-        ));
-    }
-
-    // Build uncompressed zlib stream (RFC 1950 + stored DEFLATE blocks) over PNG scanlines.
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for row in rgba.chunks_exact(row_bytes) {
-        raw_scanlines.push(0); // filter type 0 (None)
-        raw_scanlines.extend_from_slice(row);
-    }
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in &raw_scanlines {
-        s1 = (s1 + u32::from(b)) % 65_521;
-        s2 = (s2 + s1) % 65_521;
-    }
-    let adler32 = (s2 << 16) | s1;
-
-    let mut zlib =
-        Vec::with_capacity(raw_scanlines.len() + (raw_scanlines.len() / 65_535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0usize;
-    while offset < raw_scanlines.len() {
-        let len = (raw_scanlines.len() - offset).min(65_535);
-        let is_final = u8::from(offset + len == raw_scanlines.len());
-        zlib.push(is_final);
-        let len16 = len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw_scanlines[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32.to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
-    write_chunk(&mut png, b"IHDR", &ihdr);
-    write_chunk(&mut png, b"IDAT", &zlib);
-    write_chunk(&mut png, b"IEND", &[]);
-    std::fs::write(path, png)
-}
-
 // Slice-parallel OpenH264: encode latency dominates the software path, and
 // frame latency matters more than the last few percent of compression here.
 fn encode_threads() -> u16 {
-    std::env::var("NANOCTL_ENCODE_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .filter(|n| (1..=16).contains(n))
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(4) as u16)
-                .unwrap_or(2)
-        })
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(4) as u16)
+        .unwrap_or(2)
 }
 
 /// Picks a slice cap that still engages OpenH264's slice-parallel encoder but
@@ -4299,9 +4157,6 @@ pub(crate) fn probe_software_av1() -> Result<()> {
 /// H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     let mut codecs = Vec::new();
-    if std::env::var_os("NANOCTL_TEST_AV1_IVF").is_some() {
-        codecs.push(VideoCodec::Av1);
-    }
     if !matches!(preference, EncoderPreference::Software) {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             let settings = EncoderSettings {
@@ -4450,7 +4305,6 @@ const MAX_RECYCLED_ENCODED_CAPACITY: usize = 4 * 1024 * 1024;
 /// shape for remote desktop video: keeping an obsolete frame adds latency and can discard the
 /// IDR requested for recovery.
 struct EncodedFrameSlot {
-    codec: VideoCodec,
     frame: Mutex<Option<QueuedEncodedFrame>>,
     drained: Condvar,
     recycled: Mutex<Vec<Vec<u8>>>,
@@ -4461,14 +4315,8 @@ struct EncodedFrameSlot {
 }
 
 impl EncodedFrameSlot {
-    #[cfg(test)]
     fn new() -> Self {
-        Self::with_codec(VideoCodec::H264)
-    }
-
-    fn with_codec(codec: VideoCodec) -> Self {
         Self {
-            codec,
             frame: Mutex::new(None),
             drained: Condvar::new(),
             recycled: Mutex::new(Vec::with_capacity(MAX_RECYCLED_ENCODED_BUFFERS)),
@@ -4510,12 +4358,14 @@ impl EncodedFrameSlot {
         !result.timed_out()
     }
 
+    #[cfg(test)]
     fn replace(&self, frame: EncodedFrame) -> bool {
         self.replace_with_id(frame, None)
     }
 
+    #[cfg(test)]
     fn replace_with_id(&self, frame: EncodedFrame, frame_id: Option<u32>) -> bool {
-        let incoming_is_keyframe = is_keyframe(self.codec, &frame.bytes);
+        let incoming_is_keyframe = crate::codec::is_keyframe(VideoCodec::H264, &frame.bytes);
         self.replace_with_keyframe(frame, frame_id, incoming_is_keyframe)
     }
 
@@ -4662,117 +4512,6 @@ impl Drop for EncodedFrameProducer {
     }
 }
 
-struct Av1Fixture {
-    frames: Vec<EncodedFrame>,
-    frame_duration: Duration,
-}
-
-/// Loads a looping AV1 IVF stream for the loopback harness. macOS has no AV1
-/// encoder backend, while Apple clients need the same wire path validated
-/// end to end. The fixture is deliberately fed at the encoded-frame boundary
-/// so UDP packetization, loss repair, recovery logic and client decode are
-/// all still real.
-fn av1_fixture_from_env() -> Result<Option<Av1Fixture>> {
-    let Some(path) = std::env::var_os("NANOCTL_TEST_AV1_IVF") else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("read AV1 IVF fixture {}", path.to_string_lossy()))?;
-    if bytes.len() < 32 || &bytes[0..4] != b"DKIF" || &bytes[8..12] != b"AV01" {
-        bail!("AV1 fixture is not an AV01 IVF stream");
-    }
-    let width = u16::from_le_bytes(bytes[12..14].try_into()?) as u32;
-    let height = u16::from_le_bytes(bytes[14..16].try_into()?) as u32;
-    let denominator = u32::from_le_bytes(bytes[16..20].try_into()?);
-    let numerator = u32::from_le_bytes(bytes[20..24].try_into()?).max(1);
-    if denominator == 0 {
-        bail!("AV1 IVF fixture has a zero timebase denominator");
-    }
-    let frame_duration = Duration::from_secs_f64(f64::from(numerator) / f64::from(denominator));
-    let mut offset = 32_usize;
-    let mut frames = Vec::new();
-    while offset + 12 <= bytes.len() {
-        let size = u32::from_le_bytes(bytes[offset..offset + 4].try_into()?) as usize;
-        offset += 12;
-        let end = offset
-            .checked_add(size)
-            .context("AV1 IVF frame size overflow")?;
-        let payload = bytes
-            .get(offset..end)
-            .context("AV1 IVF frame is truncated")?;
-        if !payload.is_empty() {
-            frames.push(EncodedFrame {
-                bytes: payload.to_vec(),
-                width,
-                height,
-            });
-        }
-        offset = end;
-    }
-    if frames.len() < 2 {
-        bail!("AV1 IVF fixture contains fewer than two frames");
-    }
-    crate::codec::validate_initial_access_unit(VideoCodec::Av1, &frames[0].bytes)
-        .context("AV1 IVF fixture does not start with a decodable keyframe")?;
-    if !frames
-        .iter()
-        .skip(1)
-        .any(|frame| is_keyframe(VideoCodec::Av1, &frame.bytes))
-    {
-        bail!("AV1 IVF fixture must contain periodic keyframes for recovery");
-    }
-    Ok(Some(Av1Fixture {
-        frames,
-        frame_duration,
-    }))
-}
-
-fn produce_av1_fixture(
-    slot: &EncodedFrameSlot,
-    stopped: &AtomicBool,
-    stats: &PipelineStats,
-    fixture: Av1Fixture,
-) -> Result<()> {
-    tracing::warn!(
-        frames = fixture.frames.len(),
-        width = fixture.frames[0].width,
-        height = fixture.frames[0].height,
-        "test AV1 IVF fixture video source enabled"
-    );
-    let mut index = 0_usize;
-    let mut next_frame_at = std::time::Instant::now();
-    while !stopped.load(Ordering::Acquire) {
-        // The normal capacity-one slot intentionally replaces obsolete camera-like
-        // frames. Fixture deltas must not be replaced: every skipped delta breaks
-        // the reference chain. Wait for the writer instead and let the fixture's
-        // frequent keyframes provide recovery after genuine transport loss.
-        while slot.is_occupied() && !stopped.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        if stopped.load(Ordering::Acquire) {
-            break;
-        }
-        let source = &fixture.frames[index];
-        stats.encoded_width.store(source.width, Ordering::Relaxed);
-        stats.encoded_height.store(source.height, Ordering::Relaxed);
-        stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
-        if !slot.replace(EncodedFrame {
-            bytes: source.bytes.clone(),
-            width: source.width,
-            height: source.height,
-        }) {
-            break;
-        }
-        index = (index + 1) % fixture.frames.len();
-        next_frame_at += fixture.frame_duration;
-        let delay = next_frame_at.saturating_duration_since(std::time::Instant::now());
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct ReferenceRecovery {
     #[cfg(test)]
@@ -4788,7 +4527,11 @@ impl ReferenceRecovery {
         dropped: u16,
         requests: &tokio::sync::watch::Sender<u64>,
     ) -> bool {
-        self.admit_known(is_keyframe(self.codec, bytes), dropped, requests)
+        self.admit_known(
+            crate::codec::is_keyframe(self.codec, bytes),
+            dropped,
+            requests,
+        )
     }
 
     fn admit_known(
@@ -5059,8 +4802,8 @@ pub fn run_smoke(
         quality.latency_mode,
         quality.encoder,
         VideoCodec::H264,
-        std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
-        std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
+        false,
+        false,
         false,
         Arc::default(),
     )?;
@@ -5663,7 +5406,7 @@ fn spawn_video_inner(
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let worker_stopped = stopped.clone();
     let task = tokio::spawn(async move {
-        let encoded_slot = Arc::new(EncodedFrameSlot::with_codec(quality.codec));
+        let encoded_slot = Arc::new(EncodedFrameSlot::new());
         let (delivery_recovery, mut delivery_recovery_requests) =
             tokio::sync::watch::channel(0_u64);
         let producer_slot = EncodedFrameProducer(encoded_slot.clone());
@@ -5705,16 +5448,6 @@ fn spawn_video_inner(
                     startup_limits.resolve(quality.max_bitrate_kbps, quality.max_fps);
                 let mut controller = controller;
                 let startup = controller.set_limits(startup_ceiling, startup_fps_limit);
-                if quality.codec == VideoCodec::Av1
-                    && let Some(fixture) = av1_fixture_from_env()?
-                {
-                    return produce_av1_fixture(
-                        &producer_slot.0,
-                        &producer_stopped,
-                        &producer_stats,
-                        fixture,
-                    );
-                }
                 let mut encoder = match injected_source {
                     Some((source_width, source_height, latest_frame)) => {
                         CaptureEncoder::from_injected(
@@ -5763,10 +5496,6 @@ fn spawn_video_inner(
                 #[cfg(windows)]
                 let mut pacer = DamagePacer::new(fps).steady(display_sync);
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
-                // Keep fixed-size benchmarks and normal sessions independent of CPU load.
-                let mut compute_scale = (std::env::var("NANOCTL_ADAPTIVE_RESOLUTION").as_deref()
-                    == Ok("1"))
-                .then(|| resolution_scaler::ResolutionScaler::new(fps));
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
                 let mut pending_drain_frames: usize = 0;
@@ -6030,9 +5759,6 @@ fn spawn_video_inner(
                                 {
                                     pacer = pacer.steady(display_sync);
                                 }
-                                if let Some(scaler) = &mut compute_scale {
-                                    *scaler = resolution_scaler::ResolutionScaler::new(fps);
-                                }
                                 forced_keyframe = true;
                                 waiting_since = Instant::now();
                                 switched = true;
@@ -6240,11 +5966,6 @@ fn spawn_video_inner(
                         scale.limits(quality.max_width, quality.max_height);
                     let max_width = scale_width.min(viewer_dimensions.0);
                     let max_height = scale_height.min(viewer_dimensions.1);
-                    let (content_width, content_height) = captured.content_dimensions();
-                    let caps = (max_width, max_height);
-                    let (max_width, max_height) = compute_scale.as_ref().map_or(caps, |scaler| {
-                        scaler.limits((content_width, content_height), caps)
-                    });
                     let frame_id = next_frame_id;
                     next_frame_id = next_frame_id.wrapping_add(1);
                     let recording = crate::flight_recorder::enabled();
@@ -6310,10 +6031,6 @@ fn spawn_video_inner(
                     }
                     if frame_is_idr {
                         last_idr_at = Instant::now();
-                    } else if changed && let Some(scaler) = &mut compute_scale {
-                        scaler.set_fps(fps);
-                        // Measure preprocessing and encoding, excluding time spent waiting in the queue.
-                        scaler.observe(timing.capture_to_encode.saturating_sub(timing.queue));
                     }
                     #[cfg(windows)]
                     producer_stream.udp_sink.gaming.encode(
@@ -9464,7 +9181,7 @@ mod tests {
         fn encoded_slot_never_lets_a_delta_evict_an_unsent_recovery_keyframe(
             operations in proptest::collection::vec(any::<bool>(), 0..64),
         ) {
-            let slot = EncodedFrameSlot::with_codec(VideoCodec::H264);
+            let slot = EncodedFrameSlot::new();
             for (index, keyframe) in operations.iter().enumerate() {
                 prop_assert!(slot.replace(encoded_test_frame(*keyframe, index as u8)));
             }

@@ -15,8 +15,6 @@ unsafe extern "C" {
         fps: c_int,
         preset: c_int,
         realtime: c_int,
-        bt709: c_int,
-        library: *const c_void,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
     fn nano_svt_av1_set_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
@@ -40,151 +38,28 @@ unsafe extern "C" fn write_packet(user: *mut c_void, bytes: *const u8, len: usiz
     }
 }
 
-fn full_hd_or_larger(dimensions: (u32, u32)) -> bool {
+/// Full HD and larger use the encoder's realtime mode, which also changes bitrate without a keyframe.
+fn realtime(dimensions: (u32, u32)) -> bool {
     u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080
 }
 
-fn realtime(dimensions: (u32, u32)) -> bool {
-    match std::env::var("NANOCTL_SVT_AV1_RTC").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => full_hd_or_larger(dimensions),
-    }
-}
-
-fn resolution_preset(dimensions: (u32, u32), realtime: bool) -> c_int {
-    // Spend part of RTC's speedup on the next higher quality preset.
-    if !full_hd_or_larger(dimensions) {
-        8
-    } else if realtime {
-        9
-    } else {
-        10
-    }
-}
-
-/// Only delta frames contribute to the estimate. A preset switch costs a
-/// keyframe, so require substantially more evidence for a quality upgrade.
-struct AdaptivePreset {
-    current: c_int,
-    floor: c_int,
-    overloaded: u16,
-    budget_ns: f64,
-    ema_ns: f64,
-    over: u16,
-    under: u16,
-    enabled: bool,
-}
-
-impl AdaptivePreset {
-    fn configured(dimensions: (u32, u32), max_fps: u16) -> Self {
-        let pinned = std::env::var("NANOCTL_SVT_AV1_PRESET")
-            .ok()
-            .and_then(|value| value.parse::<c_int>().ok())
-            .filter(|preset| (0..=13).contains(preset));
-        let rtc = realtime(dimensions);
-        let initial = pinned.unwrap_or_else(|| resolution_preset(dimensions, rtc));
-        let enabled =
-            pinned.is_none() && std::env::var("NANOCTL_SVT_AV1_ADAPTIVE").as_deref() == Ok("1");
-        Self::new(initial, max_fps, enabled, rtc)
-    }
-
-    fn new(current: c_int, max_fps: u16, enabled: bool, rtc: bool) -> Self {
-        Self {
-            current,
-            // SVT 4 clamps RTC presets below 7 to 7. A redundant rebuild
-            // would send another keyframe with no gain in quality.
-            floor: if rtc { 7 } else { 6 },
-            overloaded: 0,
-            budget_ns: 700_000_000.0 / f64::from(max_fps.max(1)),
-            ema_ns: 0.0,
-            over: 0,
-            under: 0,
-            enabled,
-        }
-    }
-
-    fn switched(&mut self, preset: c_int) {
-        if preset > self.current {
-            self.overloaded |= 1 << self.current;
-        }
-        self.current = preset;
-        self.ema_ns = 0.0;
-    }
-
-    fn has_headroom(&self) -> bool {
-        if self.current <= self.floor {
-            return false;
-        }
-        let retry = self.overloaded & (1 << (self.current - 1)) != 0;
-        self.ema_ns < self.budget_ns * if retry { 0.25 } else { 0.5 }
-    }
-
-    fn observe(&mut self, encode_ns: u64) -> Option<c_int> {
-        if !self.enabled {
-            return None;
-        }
-        self.ema_ns = if self.ema_ns == 0.0 {
-            encode_ns as f64
-        } else {
-            self.ema_ns.mul_add(0.95, encode_ns as f64 * 0.05)
-        };
-        if self.current < 12 && self.ema_ns > self.budget_ns {
-            self.under = 0;
-            self.over += 1;
-            if self.over == 45 {
-                self.over = 0;
-                return Some(self.current + 1);
-            }
-        } else if self.has_headroom() {
-            self.over = 0;
-            self.under += 1;
-            if self.under == 300 {
-                self.under = 0;
-                return Some(self.current - 1);
-            }
-        } else {
-            self.over = 0;
-            self.under = 0;
-        }
-        None
-    }
+fn preset(dimensions: (u32, u32)) -> c_int {
+    if realtime(dimensions) { 9 } else { 8 }
 }
 
 struct Active {
     handle: NonNull<c_void>,
     dimensions: (u32, u32),
     bitrate_kbps: u32,
-    bt709: bool,
 }
 
 impl Active {
-    fn new(
-        dimensions: (u32, u32),
-        bitrate_kbps: u32,
-        max_fps: u16,
-        preset: c_int,
-        bt709: bool,
-    ) -> Result<Self> {
+    fn new(dimensions: (u32, u32), bitrate_kbps: u32, max_fps: u16) -> Result<Self> {
         let (width, height) = dimensions;
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("SVT-AV1 dimensions must be non-zero and even");
         }
-        let library = std::env::var_os("NANOCTL_SVT_AV1_LIBRARY").filter(|path| !path.is_empty());
-        #[cfg(windows)]
-        let library = library.map(|path| {
-            use std::os::windows::ffi::OsStrExt;
-            path.encode_wide().chain([0]).collect::<Vec<_>>()
-        });
-        #[cfg(unix)]
-        let library = library.map(|path| {
-            use std::os::unix::ffi::OsStringExt;
-            let mut bytes = path.into_vec();
-            bytes.push(0);
-            bytes
-        });
-        // SAFETY: The native, NUL-terminated path stays alive through open.
-        // A successful open transfers ownership of one opaque encoder to us.
+        // SAFETY: Open takes only numbers. A successful one transfers ownership of one opaque encoder to us.
         let handle = unsafe {
             nano_svt_av1_open(
                 width.try_into().context("SVT-AV1 width overflows")?,
@@ -193,23 +68,14 @@ impl Active {
                     .try_into()
                     .context("SVT-AV1 bitrate overflows")?,
                 max_fps.into(),
-                preset,
+                preset(dimensions),
                 realtime(dimensions).into(),
-                bt709.into(),
-                library
-                    .as_ref()
-                    .map_or(std::ptr::null(), |path| path.as_ptr().cast()),
             )
         };
         Ok(Self {
-            handle: NonNull::new(handle).context(if library.is_some() {
-                "cannot load or initialize SVT-AV1 with NANOCTL_SVT_AV1_LIBRARY"
-            } else {
-                "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize"
-            })?,
+            handle: NonNull::new(handle).context("SVT-AV1 could not initialize")?,
             dimensions,
             bitrate_kbps,
-            bt709,
         })
     }
 
@@ -259,13 +125,9 @@ impl Drop for Active {
     }
 }
 
-/// Software AV1 encoder backed by a runtime-loaded libSvtAv1Enc. The shim
-/// degrades gracefully when the library is absent, so binaries can compile
-/// this in without a hard dependency: hosts with AV1 hardware encoders still
-/// prefer those, and hosts without them withdraw AV1 exactly as before.
+/// Software AV1, for computers without a hardware AV1 encoder.
 pub struct SvtAv1Encoder {
     active: Active,
-    adaptive: AdaptivePreset,
     bitrate_kbps: u32,
     max_fps: u16,
     force_idr: bool,
@@ -273,16 +135,12 @@ pub struct SvtAv1Encoder {
     yuv: Option<I420Frame>,
     recycled: Vec<u8>,
     color_convert_ns: u64,
-    #[cfg(target_os = "macos")]
-    direct_nv12: bool,
 }
 
 impl SvtAv1Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u16, dimensions: (u32, u32)) -> Result<Self> {
-        let adaptive = AdaptivePreset::configured(dimensions, max_fps);
         Ok(Self {
-            active: Active::new(dimensions, bitrate_kbps, max_fps, adaptive.current, false)?,
-            adaptive,
+            active: Active::new(dimensions, bitrate_kbps, max_fps)?,
             bitrate_kbps,
             max_fps,
             force_idr: true,
@@ -290,75 +148,6 @@ impl SvtAv1Encoder {
             yuv: None,
             recycled: Vec::new(),
             color_convert_ns: 0,
-            #[cfg(target_os = "macos")]
-            direct_nv12: std::env::var("NANOCTL_SVT_AV1_DIRECT_NV12").as_deref() == Ok("1"),
-        })
-    }
-
-    fn encode_planes(
-        &mut self,
-        dimensions: (u32, u32),
-        bt709: bool,
-        fill: impl FnOnce(&mut I420Frame) -> Result<()>,
-    ) -> Result<EncodedFrame> {
-        // The sequence header describes the matrix. ScreenCaptureKit supplies
-        // BT.709 while the existing CPU conversion uses BT.601 coefficients.
-        // Rebuild once with the final geometry, matrix and bitrate. A rate-only
-        // change preserves the adaptive preset history and conversion buffer.
-        let shape_changed = self.active.dimensions != dimensions || self.active.bt709 != bt709;
-        if shape_changed || self.active.bitrate_kbps != self.bitrate_kbps {
-            let adaptive =
-                shape_changed.then(|| AdaptivePreset::configured(dimensions, self.max_fps));
-            self.active = Active::new(
-                dimensions,
-                self.bitrate_kbps,
-                self.max_fps,
-                adaptive.as_ref().unwrap_or(&self.adaptive).current,
-                bt709,
-            )?;
-            if let Some(adaptive) = adaptive {
-                self.adaptive = adaptive;
-                self.yuv = None;
-            }
-            self.force_idr = true;
-        }
-        let color_started = Instant::now();
-        if self.yuv.is_none() {
-            self.yuv = Some(I420Frame::new(
-                dimensions.0 as usize,
-                dimensions.1 as usize,
-            )?);
-        }
-        let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
-        fill(yuv)?;
-        self.color_convert_ns += color_started.elapsed().as_nanos() as u64;
-
-        let keyframe = std::mem::take(&mut self.force_idr);
-        let started = (self.adaptive.enabled && !keyframe).then(Instant::now);
-        let mut bytes = std::mem::take(&mut self.recycled);
-        self.active.encode(yuv, self.pts, keyframe, &mut bytes)?;
-        self.pts += 1;
-        if let Some(started) = started
-            && let Some(preset) = self.adaptive.observe(started.elapsed().as_nanos() as u64)
-        {
-            // Always deliver this frame, even if the optional switch fails.
-            match Active::new(dimensions, self.bitrate_kbps, self.max_fps, preset, bt709) {
-                Ok(next) => {
-                    self.active = next;
-                    self.adaptive.switched(preset);
-                    self.force_idr = true;
-                    tracing::debug!(preset, "SVT-AV1 adaptive preset switch");
-                }
-                Err(error) => {
-                    self.adaptive.enabled = false;
-                    tracing::warn!(%error, preset, "keeping current SVT-AV1 preset");
-                }
-            }
-        }
-        Ok(EncodedFrame {
-            bytes,
-            width: dimensions.0,
-            height: dimensions.1,
         })
     }
 }
@@ -398,22 +187,35 @@ impl FrameEncoder for SvtAv1Encoder {
         image: &RgbaFrame<'_>,
         format: PixelFormat,
     ) -> Result<EncodedFrame> {
-        self.encode_planes(image.dimensions(), false, |yuv| {
-            yuv.read_pixels(image.as_raw(), format)
-        })
-    }
-
-    #[cfg(target_os = "macos")]
-    fn encode_native_macos(
-        &mut self,
-        frame: &super::NativeVideoFrame,
-    ) -> Result<Option<EncodedFrame>> {
-        // Direct capture uses a different color matrix and can change rate allocation.
-        if !self.direct_nv12 {
-            return Ok(None);
+        let dimensions = image.dimensions();
+        if self.active.dimensions != dimensions {
+            self.yuv = None;
         }
-        self.encode_planes(frame.dimensions(), true, |yuv| frame.copy_nv12_into(yuv))
-            .map(Some)
+        // Rebuild once with the final size and bitrate.
+        if self.active.dimensions != dimensions || self.active.bitrate_kbps != self.bitrate_kbps {
+            self.active = Active::new(dimensions, self.bitrate_kbps, self.max_fps)?;
+            self.force_idr = true;
+        }
+        let color_started = Instant::now();
+        if self.yuv.is_none() {
+            self.yuv = Some(I420Frame::new(
+                dimensions.0 as usize,
+                dimensions.1 as usize,
+            )?);
+        }
+        let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
+        yuv.read_pixels(image.as_raw(), format)?;
+        self.color_convert_ns += color_started.elapsed().as_nanos() as u64;
+
+        let keyframe = std::mem::take(&mut self.force_idr);
+        let mut bytes = std::mem::take(&mut self.recycled);
+        self.active.encode(yuv, self.pts, keyframe, &mut bytes)?;
+        self.pts += 1;
+        Ok(EncodedFrame {
+            bytes,
+            width: dimensions.0,
+            height: dimensions.1,
+        })
     }
 
     fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame> {
@@ -432,13 +234,6 @@ mod tests {
     // SVT 4.2 can stall or crash when the test runner initializes multiple
     // native encoders with different configurations at once.
     static NATIVE_ENCODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn preset_scales_with_resolution() {
-        assert_eq!(resolution_preset((1280, 720), false), 8);
-        assert_eq!(resolution_preset((1920, 1080), false), 10);
-        assert_eq!(resolution_preset((1920, 1080), true), 9);
-    }
 
     fn moving_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
@@ -606,130 +401,5 @@ mod tests {
                 .unwrap()
                 .coded_keyframe
         );
-    }
-
-    #[test]
-    fn adaptive_preset_steps_up_fast_under_sustained_overload() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
-        // budget at 60fps: 16.67ms * 0.7 = 11.67ms. 13ms encode times are over.
-        let mut switched = None;
-        for _ in 0..45 {
-            if let Some(preset) = adaptive.observe(13_000_000) {
-                switched = Some(preset);
-            }
-        }
-        assert_eq!(
-            switched,
-            Some(11),
-            "must step up after 45 sustained over-budget frames"
-        );
-    }
-
-    #[test]
-    fn adaptive_preset_does_not_react_to_brief_spikes() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
-        // Mostly-fast frames with a periodic slow spike (scene cut, keyframe
-        // noise): the EMA stays under budget, so only a quality upgrade is possible.
-        for frame in 0..600u32 {
-            let encode_ns = if frame % 30 == 0 {
-                13_000_000
-            } else {
-                5_000_000
-            };
-            if let Some(preset) = adaptive.observe(encode_ns) {
-                assert!(
-                    preset <= 10,
-                    "brief spikes must never trigger a speed step: got {preset}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn adaptive_preset_steps_down_only_with_sustained_headroom() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
-        // budget 11.67ms; under-threshold is 50% = 5.83ms. 5ms qualifies.
-        for _ in 0..299 {
-            assert_eq!(
-                adaptive.observe(5_000_000),
-                None,
-                "must not step down early"
-            );
-        }
-        let switched = adaptive.observe(5_000_000);
-        assert_eq!(
-            switched,
-            Some(9),
-            "must step down after 300 sustained headroom frames"
-        );
-    }
-
-    #[test]
-    fn adaptive_preset_respects_bounds_and_disabled() {
-        let mut adaptive = AdaptivePreset::new(12, 60, true, true);
-        for _ in 0..200 {
-            assert_ne!(
-                adaptive.observe(20_000_000),
-                Some(13),
-                "never exceeds ceil 12"
-            );
-        }
-        let mut disabled = AdaptivePreset::new(10, 60, false, true);
-        for _ in 0..400 {
-            assert_eq!(
-                disabled.observe(20_000_000),
-                None,
-                "disabled never switches"
-            );
-        }
-        for (rtc, floor) in [(true, 7), (false, 6)] {
-            let mut controller = AdaptivePreset::new(8, 60, true, rtc);
-            for _ in 0..1000 {
-                if let Some(next) = controller.observe(1_000_000) {
-                    controller.switched(next);
-                }
-            }
-            assert_eq!(controller.current, floor);
-        }
-    }
-
-    #[test]
-    fn adaptive_preset_requires_extra_headroom_to_retry_an_overloaded_preset() {
-        let mut controller = AdaptivePreset::new(8, 60, true, true);
-        for (cost, frames, expected) in [
-            (5_000_000, 300, 7),
-            (13_000_000, 45, 8),
-            (5_000_000, 900, 8),
-            (2_000_000, 400, 7),
-        ] {
-            for _ in 0..frames {
-                if let Some(next) = controller.observe(cost) {
-                    controller.switched(next);
-                }
-            }
-            assert_eq!(controller.current, expected);
-        }
-    }
-
-    #[test]
-    fn bitrate_change_preserves_selected_preset_and_keyframes_skip_feedback() {
-        let _guard = NATIVE_ENCODER.lock().unwrap();
-        let Ok(mut encoder) = SvtAv1Encoder::new(500, 60, (64, 64)) else {
-            return;
-        };
-        encoder.adaptive = AdaptivePreset::new(10, 60, true, true);
-        encoder.set_bitrate(600).unwrap();
-        assert_eq!(encoder.adaptive.current, 10);
-        let rgba = moving_frame(64, 64, 1);
-        let image = RgbaFrame::from_raw(64, 64, &rgba).unwrap();
-        let encoded = encoder.encode(&image).unwrap();
-        assert!(
-            crate::codec::inspect_av1_access_unit(&encoded.bytes)
-                .unwrap()
-                .coded_keyframe
-        );
-        assert_eq!(encoder.adaptive.ema_ns, 0.0);
-        encoder.encode(&image).unwrap();
-        assert!(encoder.adaptive.ema_ns > 0.0);
     }
 }
