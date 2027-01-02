@@ -10,6 +10,9 @@ pub const PLATFORM: &str = "macos";
 pub const PLATFORM: &str = "linux";
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 compile_error!("nanoctl supports only Windows, macOS, and Linux");
+// Linux has no capture, encoding or input. It builds the rest, to run its tests.
+#[cfg(all(feature = "media", target_os = "linux"))]
+compile_error!("the media feature needs Windows or macOS");
 
 #[cfg(target_arch = "x86_64")]
 pub const ARCHITECTURE: &str = "x64";
@@ -459,7 +462,7 @@ fn encoder_check() -> DoctorCheck {
 #[cfg(target_os = "linux")]
 #[cfg(not(feature = "media"))]
 fn platform_capture_guidance() -> &'static str {
-    "backend requires PipeWire portal or X11 session probe"
+    "screen capture needs Windows or macOS"
 }
 #[cfg(target_os = "windows")]
 #[cfg(not(feature = "media"))]
@@ -472,11 +475,6 @@ fn platform_capture_guidance() -> &'static str {
     "grant Screen Recording permission, then rerun doctor"
 }
 
-#[cfg(target_os = "linux")]
-#[cfg(feature = "media")]
-fn platform_input_guidance() -> &'static str {
-    "backend requires RemoteDesktop portal or XTest probe"
-}
 #[cfg(target_os = "windows")]
 #[cfg(feature = "media")]
 fn platform_input_guidance() -> &'static str {

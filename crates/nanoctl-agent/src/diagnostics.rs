@@ -210,18 +210,12 @@ fn os_version() -> String {
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .filter(|text| !text.is_empty())
     }
-    #[cfg(target_os = "linux")]
-    let name = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("PRETTY_NAME="))
-                .map(|name| name.trim_matches('"').to_owned())
-        });
     #[cfg(target_os = "macos")]
     let name = output("sw_vers", &["-productVersion"]).map(|version| format!("macOS {version}"));
     #[cfg(windows)]
     let name = output("cmd", &["/C", "ver"]);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let name = None;
     #[cfg(unix)]
     let kernel = output("uname", &["-sr"]);
     #[cfg(not(unix))]
@@ -237,7 +231,6 @@ fn features() -> String {
     let features: Vec<&str> = [
         ("media", cfg!(feature = "media")),
         ("udp", cfg!(feature = "udp")),
-        ("x264", cfg!(feature = "x264")),
     ]
     .into_iter()
     .filter_map(|(name, enabled)| enabled.then_some(name))

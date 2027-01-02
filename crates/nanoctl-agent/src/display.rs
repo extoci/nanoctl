@@ -41,17 +41,6 @@ impl Frame {
     }
 }
 
-#[cfg(all(feature = "media", target_os = "linux"))]
-impl From<xcap::Frame> for Frame {
-    fn from(frame: xcap::Frame) -> Self {
-        Self {
-            width: frame.width,
-            height: frame.height,
-            raw: frame.raw,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ImageBuffer<C> {
     width: u32,
@@ -652,68 +641,6 @@ impl Drop for GdiCapture {
             let _ = DeleteDC(self.mem_dc);
             let _ = ReleaseDC(None, self.screen_dc);
         }
-    }
-}
-
-#[cfg(all(feature = "media", target_os = "linux"))]
-#[derive(Clone)]
-pub struct Monitor(xcap::Monitor);
-
-#[cfg(all(feature = "media", target_os = "linux"))]
-impl Monitor {
-    pub fn all() -> Result<Vec<Self>> {
-        Ok(xcap::Monitor::all()?.into_iter().map(Self).collect())
-    }
-
-    #[cfg(all(feature = "media", target_os = "linux"))]
-    pub fn inner(&self) -> &xcap::Monitor {
-        &self.0
-    }
-
-    pub fn id(&self) -> Result<u32> {
-        Ok(self.0.id()?)
-    }
-
-    pub fn name(&self) -> Result<String> {
-        Ok(self.0.name()?)
-    }
-
-    pub fn friendly_name(&self) -> Result<String> {
-        Ok(self.0.friendly_name()?)
-    }
-
-    pub fn x(&self) -> Result<i32> {
-        Ok(self.0.x()?)
-    }
-
-    pub fn y(&self) -> Result<i32> {
-        Ok(self.0.y()?)
-    }
-
-    pub fn width(&self) -> Result<u32> {
-        Ok(self.0.width()?)
-    }
-
-    pub fn height(&self) -> Result<u32> {
-        Ok(self.0.height()?)
-    }
-
-    pub fn scale_factor(&self) -> Result<f32> {
-        Ok(self.0.scale_factor()?)
-    }
-
-    pub fn frequency(&self) -> Result<f32> {
-        Ok(self.0.frequency()?)
-    }
-
-    pub fn is_primary(&self) -> Result<bool> {
-        Ok(self.0.is_primary()?)
-    }
-
-    pub fn video_recorder(
-        &self,
-    ) -> Result<(xcap::VideoRecorder, std::sync::mpsc::Receiver<xcap::Frame>)> {
-        Ok(self.0.video_recorder()?)
     }
 }
 

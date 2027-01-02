@@ -504,23 +504,11 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-audit
-      # xcb uses quick-xml only in its build script against crate-owned protocol XML. Neither
-      # vulnerable parser path nor quick-xml is present in the shipped agent runtime.
       # RUSTSEC-2026-0620 affects only curve25519-dalek's AVX-512 Edwards/Ristretto backend.
-      # nanoctl builds on stable without that backend or AVX-512 target features, and its x25519
-      # use is unaffected; update signatures use a pinned signer key rather than attacker-chosen keys.
+      # nanoctl builds on stable without that backend or AVX-512 target features.
       - name: Audit Rust dependencies
         working-directory: crates/nanoctl-agent
-        shell: bash
-        run: |
-          # Only Linux capture (xcap) uses D-Bus. Stop making this exception
-          # if zbus enters either shipped dependency tree.
-          targets="$(cargo tree --locked --all-features --prefix none --target x86_64-pc-windows-msvc --target aarch64-apple-darwin)"
-          exceptions=()
-          if ! grep -q '^zbus ' <<<"$targets"; then
-            exceptions+=(--ignore RUSTSEC-2026-0724)
-          fi
-          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0620 "${exceptions[@]}"
+        run: cargo audit --ignore RUSTSEC-2026-0620
       # Run the official CLI directly instead of the hosted Action. The Action's license/API
       # validation can fail on organization repositories because of third-party rate limits even
       # when the scanner itself reports no findings. Scope git log to HEAD so fetch-depth: 0

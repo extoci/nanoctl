@@ -26,21 +26,6 @@ impl InputInjector {
         }
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    pub(super) fn button(
-        &mut self,
-        button: Button,
-        direction: Direction,
-    ) -> enigo::InputResult<()> {
-        match self {
-            Self::Native(enigo) => enigo.button(button, direction),
-            Self::Mock(mock) => {
-                mock(Event::Button(button, direction));
-                Ok(())
-            }
-        }
-    }
-
     pub(super) fn key(&mut self, key: Key, direction: Direction) -> enigo::InputResult<()> {
         match self {
             Self::Native(enigo) => enigo.key(key, direction),
@@ -55,27 +40,6 @@ impl InputInjector {
         match self {
             Self::Native(enigo) => enigo.text(text),
             Self::Mock(_) => panic!("unexpected text injection"),
-        }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    pub(super) fn move_mouse(
-        &mut self,
-        x: i32,
-        y: i32,
-        coordinate: Coordinate,
-    ) -> enigo::InputResult<()> {
-        match self {
-            Self::Native(enigo) => enigo.move_mouse(x, y, coordinate),
-            Self::Mock(_) => panic!("mock motion must use the controller injection hook"),
-        }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    pub(super) fn scroll(&mut self, length: i32, axis: Axis) -> enigo::InputResult<()> {
-        match self {
-            Self::Native(enigo) => enigo.scroll(length, axis),
-            Self::Mock(_) => panic!("mock wheel must use the controller injection hook"),
         }
     }
 }

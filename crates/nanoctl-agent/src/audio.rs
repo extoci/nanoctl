@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 use anyhow::Context;
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
@@ -17,7 +17,6 @@ const MAX_AUDIO_KBPS: u32 = MAX_OPUS_BYTES as u32 * 8 / 20;
 // Keep only one 20 ms frame waiting at each handoff. Consumers normally wait
 // for producers, so these slots exist to absorb scheduling jitter; when the
 // pipeline cannot keep up, stale PCM is discarded instead of accumulating.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 pub(crate) const PCM_QUEUE_CAPACITY: usize = 1;
 const ENCODED_QUEUE_CAPACITY: usize = 1;
 
@@ -175,20 +174,6 @@ pub(crate) fn pcm_channel(capacity: usize) -> (PcmSender, PcmReceiver) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::{Command, Stdio};
-        let probe = |program: &str, argument: &str| {
-            Command::new(program)
-                .arg(argument)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        };
-        probe("parec", "--version") && probe("pactl", "info")
-    }
     #[cfg(target_os = "macos")]
     {
         crate::macos_audio::supported()
@@ -319,31 +304,6 @@ impl AdaptiveAudioBitrate {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[derive(Default)]
-struct PcmFramer {
-    bytes: Vec<u8>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl PcmFramer {
-    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<i16>> {
-        self.bytes.extend_from_slice(bytes);
-        let complete = self.bytes.len() / (SAMPLES * 2) * (SAMPLES * 2);
-        let frames = self.bytes[..complete]
-            .chunks_exact(SAMPLES * 2)
-            .map(|frame| {
-                frame
-                    .chunks_exact(2)
-                    .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
-                    .collect()
-            })
-            .collect();
-        self.bytes.drain(..complete);
-        frames
-    }
-}
-
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct FloatPcmFramer {
     pending: Vec<i16>,
@@ -404,65 +364,6 @@ impl FloatPcmFramer {
         }
         frames
     }
-}
-
-#[cfg(target_os = "linux")]
-fn capture_command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("parec");
-    command.args([
-        "--device=@DEFAULT_MONITOR@",
-        "--raw",
-        "--format=s16le",
-        "--rate=48000",
-        "--channels=2",
-        "--latency-msec=10",
-    ]);
-    command
-}
-
-#[cfg(target_os = "linux")]
-struct Capture {
-    child: tokio::process::Child,
-    reader: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.reader.abort();
-        let _ = self.child.start_kill();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn capture() -> Result<(Capture, PcmReceiver)> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let mut child = capture_command()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("starting parec")?;
-    let mut stdout = child.stdout.take().context("parec stdout")?;
-    let (sender, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
-    let reader = tokio::spawn(async move {
-        let mut bytes = [0; SAMPLES * 2];
-        let mut framer = PcmFramer::default();
-        while let Ok(count) = stdout.read(&mut bytes).await {
-            if count == 0 {
-                break;
-            }
-            for frame in framer.push(&bytes[..count]) {
-                if sender.is_closed() {
-                    return;
-                }
-                let _ = sender.send_drop_oldest(frame);
-            }
-        }
-    });
-    Ok((Capture { child, reader }, receiver))
 }
 
 #[cfg(target_os = "windows")]
@@ -1045,8 +946,6 @@ pub async fn run_udp(
         _ = shutdown.changed() => return,
         result = capture() => result,
     };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let captured = capture();
     #[cfg(not(target_os = "windows"))]
     match captured {
         Ok((_capture, pcm)) => {
@@ -1278,24 +1177,6 @@ mod tests {
         selection.refresh(vec![output("headphones", true)]);
         assert_eq!(selection.selected, None);
         assert_eq!(selection.effective().as_deref(), Some("headphones"));
-    }
-
-    #[test]
-    fn frames_arbitrary_pcm_chunks_without_losing_bytes() {
-        let samples: Vec<i16> = (0..SAMPLES * 3 + 5).map(|index| index as i16).collect();
-        let bytes: Vec<u8> = samples
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect();
-        let mut framer = PcmFramer::default();
-        assert!(framer.push(&[]).is_empty());
-        let frames: Vec<Vec<i16>> = bytes
-            .chunks(137)
-            .flat_map(|chunk| framer.push(chunk))
-            .collect();
-        assert_eq!(frames.len(), 3);
-        assert_eq!(frames.concat(), samples[..SAMPLES * 3]);
-        assert_eq!(framer.bytes.len(), 10);
     }
 
     #[test]

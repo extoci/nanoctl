@@ -6,16 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::display::Monitor;
 use anyhow::{Context, Result};
-#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+#[cfg(test)]
 use enigo::Axis;
 use enigo::{Button, Direction, Enigo, Key, Keyboard, Settings};
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-use enigo::{Coordinate, Mouse};
 use serde::Deserialize;
-
-#[cfg(target_os = "linux")]
-#[path = "x11_text.rs"]
-mod x11_text;
 
 #[cfg(target_os = "macos")]
 mod mac_send {
@@ -1441,7 +1435,6 @@ pub struct InputController {
     gamepads: crate::gamepad::SharedGamepads,
     // Always lock the controller before this mutex. Revocation uses that order
     // to wait for stateless motion already inside SendInput / CGEventPost.
-    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     stateless_input_injection: std::sync::Arc<std::sync::Mutex<()>>,
     #[cfg(target_os = "macos")]
     mac_pointer_state: mac_send::MacPointerState,
@@ -1951,7 +1944,6 @@ impl InputController {
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
-            #[cfg(any(target_os = "windows", target_os = "macos", test))]
             stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(target_os = "macos")]
             mac_pointer_state: mac_send::MacPointerState::default(),
@@ -2016,10 +2008,6 @@ impl InputController {
         Ok(None)
     }
 
-    #[cfg(any(
-        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
-        test
-    ))]
     pub(crate) fn stateless_input_injection(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
         self.stateless_input_injection.clone()
     }
@@ -2030,10 +2018,6 @@ impl InputController {
 
     /// Record liveness for input whose injection carries no controller state.
     /// The caller still performs the actual OS input after dropping the lock.
-    #[cfg(any(
-        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
-        test
-    ))]
     pub(crate) fn note_stateless_physical_input(&mut self) {
         let now = Instant::now();
         self.gamepads.note_liveness_at(now);
@@ -2049,7 +2033,7 @@ impl InputController {
         )
     }
 
-    #[cfg(all(target_os = "macos", feature = "media"))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn mac_pointer_state(&self) -> mac_send::MacPointerState {
         self.mac_pointer_state
     }
@@ -2157,13 +2141,6 @@ impl InputController {
                 Ok(None)
             }
             ControlMessage::Text { text } => {
-                #[cfg(target_os = "linux")]
-                if std::env::var_os("DISPLAY").is_some()
-                    && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
-                {
-                    x11_text::inject(&text)?;
-                    return Ok(None);
-                }
                 self.enigo.text(&text)?;
                 Ok(None)
             }
@@ -2228,9 +2205,7 @@ impl InputController {
     ) -> Result<()> {
         // A positioned operation and its edge must be atomic with respect to
         // admitted stateless motion. The caller already holds the controller.
-        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let stateless_input = self.stateless_input_injection.clone();
-        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let _stateless_input = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -2303,10 +2278,6 @@ impl InputController {
         {
             win_send::button(button, matches!(direction, Direction::Press))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            Ok(self.enigo.button(button, direction)?)
-        }
     }
 
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
@@ -2322,10 +2293,6 @@ impl InputController {
         #[cfg(target_os = "macos")]
         {
             mac_send::move_abs(x, y, self.mac_pointer_state)
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
         }
     }
 
@@ -2384,10 +2351,6 @@ impl InputController {
         {
             mac_send::move_abs_if_needed(x, y, self.mac_pointer_state)
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            self.move_to(x, y)
-        }
     }
 
     fn move_by(&mut self, dx: f64, dy: f64) -> Result<()> {
@@ -2408,10 +2371,6 @@ impl InputController {
         #[cfg(target_os = "macos")]
         {
             mac_send::move_rel(dx, dy, self.mac_pointer_state)
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            Ok(self.enigo.move_mouse(dx, dy, Coordinate::Rel)?)
         }
     }
 
@@ -2461,30 +2420,6 @@ impl InputController {
             }
             Ok(())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            self.wheel(delta_x, Axis::Horizontal)?;
-            self.wheel(delta_y, Axis::Vertical)
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    fn wheel(&mut self, pixels: f64, axis: Axis) -> Result<()> {
-        #[cfg(test)]
-        if let Some(mock) = self.enigo.mock() {
-            mock(test_injection::Event::Wheel(pixels, axis));
-            return Ok(());
-        }
-        let remainder = if matches!(axis, Axis::Horizontal) {
-            &mut self.scroll_remainder_x
-        } else {
-            &mut self.scroll_remainder_y
-        };
-        let notches = accrued_notches(remainder, pixels);
-        if notches != 0 {
-            self.enigo.scroll(notches, axis)?;
-        }
-        Ok(())
     }
 
     fn keyboard(
@@ -2593,9 +2528,7 @@ impl InputController {
     }
 
     pub fn release_all(&mut self) {
-        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let stateless_input = self.stateless_input_injection.clone();
-        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let _stateless_input = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -2635,10 +2568,6 @@ impl InputController {
             {
                 let _ = win_send::button(button, false);
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                let _ = self.enigo.button(button, Direction::Release);
-            }
         }
     }
 
@@ -2661,7 +2590,7 @@ impl InputController {
         self.release_keys_if_idle(timeout);
     }
 
-    #[cfg(all(feature = "media", test))]
+    #[cfg(test)]
     pub(crate) fn install_test_gamepad_sink(
         &mut self,
         slot: usize,
@@ -2772,17 +2701,17 @@ fn repeatable_key(key: Key) -> bool {
     )
 }
 
-#[cfg(all(target_os = "windows", feature = "media"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn inject_relative_motion(dx: i32, dy: i32) -> Result<()> {
     win_send::move_rel(dx, dy)
 }
 
-#[cfg(all(target_os = "windows", feature = "media"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn inject_absolute_motion(x: i32, y: i32) -> Result<()> {
     win_send::move_abs(x, y)
 }
 
-#[cfg(all(target_os = "macos", feature = "media"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn inject_macos_relative_motion(
     dx: i32,
     dy: i32,
@@ -2791,7 +2720,7 @@ pub(crate) fn inject_macos_relative_motion(
     mac_send::move_rel(dx, dy, state)
 }
 
-#[cfg(all(target_os = "macos", feature = "media"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn inject_macos_absolute_motion(
     x: i32,
     y: i32,
@@ -3470,8 +3399,6 @@ mod tests {
             Some(Key::PrintScr)
         ));
     }
-    #[cfg(target_os = "linux")]
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
 
     #[test]
     fn wheel_at_current_is_accepted_on_pointer_motion_lane() {

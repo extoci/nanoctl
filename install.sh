@@ -18,20 +18,11 @@ step() {
 command -v uname >/dev/null 2>&1 || fail "uname is required"
 
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64|Linux:amd64)
-    platform=linux
-    target=linux-x64
-    ;;
-  Linux:aarch64|Linux:arm64)
-    platform=linux
-    target=linux-arm64
-    ;;
   Darwin:arm64|Darwin:aarch64)
-    platform=macos
-    target=macos-arm64
+    asset=nanoctl-macos-arm64.zip
     ;;
   Darwin:x86_64) fail "nanoctl needs a Mac with Apple silicon" ;;
-  *) fail "unsupported platform: $(uname -s) $(uname -m)" ;;
+  *) fail "this installs nanoctl on a Mac. On Windows, use install.ps1" ;;
 esac
 
 if [ "$VERSION" = latest ]; then
@@ -81,9 +72,7 @@ elif [ -n "${NANOCTL_BINARY:-}" ]; then
   cp "$NANOCTL_BINARY" "$temporary/nanoctl"
 else
   command -v curl >/dev/null 2>&1 || fail "curl is required"
-  asset="nanoctl-$target"
-  [ "$platform" != macos ] || asset="$asset.zip"
-  printf 'Downloading nanoctl for %s...\n' "$target"
+  printf 'Downloading nanoctl...\n'
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset" -o "$temporary/nanoctl"
   curl -fL --proto '=https' --tlsv1.2 "$base_url/$asset.sha256" -o "$temporary/nanoctl.sha256"
 
@@ -102,12 +91,10 @@ else
     fail "sha256sum, shasum, or openssl is required"
   fi
   [ "$expected" = "$actual" ] || fail "release checksum did not match"
-  if [ "$platform" = macos ]; then
-    ditto -x -k "$temporary/nanoctl" "$temporary/release" || fail "release archive is damaged"
-    app="$temporary/release/nanoctl.app"
-    # Older releases spell it with a capital.
-    [ -d "$app" ] || app="$temporary/release/Nanoctl.app"
-  fi
+  ditto -x -k "$temporary/nanoctl" "$temporary/release" || fail "release archive is damaged"
+  app="$temporary/release/nanoctl.app"
+  # Older releases spell it with a capital.
+  [ -d "$app" ] || app="$temporary/release/Nanoctl.app"
 fi
 if [ -n "$app" ]; then
   for program in nanoctl nanoctl-app; do
@@ -176,45 +163,19 @@ launchd_pid() {
 
 service_was_running=0
 launchd_was_loaded=0
-if [ "$platform" = linux ]; then
-  command -v systemctl >/dev/null 2>&1 || fail "systemd is required on Linux"
-  systemctl --user show-environment >/dev/null || fail "cannot connect to the systemd user manager"
-  service_path="$HOME/.config/systemd/user/nanoctl.service"
-  case "$(systemctl --user is-active nanoctl.service || true)" in
-    active|activating|reloading) service_was_running=1 ;;
-  esac
-  cat >"$staging/service" <<EOF
-[Unit]
-Description=nanoctl remote desktop agent
-After=network-online.target graphical-session.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=$binary_path run
-Restart=on-failure
-RestartSec=5s
-NoNewPrivileges=true
-PrivateTmp=true
-UMask=0077
-
-[Install]
-WantedBy=default.target
-EOF
-else
-  service_domain="gui/$(id -u)"
-  service_target="$service_domain/dev.nanoctl.agent"
-  service_path="$HOME/Library/LaunchAgents/dev.nanoctl.agent.plist"
-  launchctl print "$service_domain" >/dev/null || fail "cannot connect to the launchd user domain"
-  if job="$(launchctl print "$service_target" 2>/dev/null)"; then
-    [ -f "$service_path" ] || fail "existing launchd service has no installer-managed plist"
-    launchd_was_loaded=1
-    if [ -n "$(printf '%s\n' "$job" | launchd_pid)" ]; then
-      service_was_running=1
-    fi
+service_domain="gui/$(id -u)"
+service_target="$service_domain/dev.nanoctl.agent"
+service_path="$HOME/Library/LaunchAgents/dev.nanoctl.agent.plist"
+launchctl print "$service_domain" >/dev/null || fail "cannot connect to the launchd user domain"
+if job="$(launchctl print "$service_target" 2>/dev/null)"; then
+  [ -f "$service_path" ] || fail "existing launchd service has no installer-managed plist"
+  launchd_was_loaded=1
+  if [ -n "$(printf '%s\n' "$job" | launchd_pid)" ]; then
+    service_was_running=1
   fi
-  escaped_binary="$(printf '%s' "$binary_path" | sed 's/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g')"
-  cat >"$staging/service" <<EOF
+fi
+escaped_binary="$(printf '%s' "$binary_path" | sed 's/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g')"
+cat >"$staging/service" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -229,8 +190,7 @@ else
 </dict>
 </plist>
 EOF
-  chmod 600 "$staging/service"
-fi
+chmod 600 "$staging/service"
 
 path_exists() {
   [ -e "$1" ] || [ -L "$1" ]
@@ -265,14 +225,9 @@ start_launchd() {
 restore_install() {
   result=0
   if [ "$start_attempted" -eq 1 ]; then
-    if [ "$platform" = linux ]; then
-      systemctl --user stop nanoctl.service || result=1
-    elif launchctl print "$service_target" >/dev/null 2>&1; then
+    if launchctl print "$service_target" >/dev/null 2>&1; then
       stop_launchd || result=1
     fi
-  fi
-  if [ "$enable_attempted" -eq 1 ]; then
-    systemctl --user disable nanoctl.service || result=1
   fi
   if [ "$files_changed" -eq 1 ]; then
     if [ -n "$app" ]; then
@@ -291,14 +246,9 @@ restore_install() {
     fi
     restore_path "$staging/previous-binary" "$binary_path" || result=1
     restore_path "$staging/previous-service" "$service_path" || result=1
-    if [ "$platform" = linux ]; then
-      systemctl --user daemon-reload || result=1
-    fi
   fi
   if [ "$result" -eq 0 ] && [ "$service_was_running" -eq 1 ]; then
-    if [ "$platform" = linux ]; then
-      systemctl --user start nanoctl.service || result=1
-    elif ! launchctl print "$service_target" >/dev/null 2>&1; then
+    if ! launchctl print "$service_target" >/dev/null 2>&1; then
       start_launchd || result=1
     fi
   fi
@@ -306,12 +256,8 @@ restore_install() {
 }
 
 service_pid() {
-  if [ "$platform" = linux ]; then
-    systemctl --user show --property=MainPID --value nanoctl.service
-  else
-    job="$(launchctl print "$service_target")" || return 1
-    printf '%s\n' "$job" | launchd_pid
-  fi
+  job="$(launchctl print "$service_target")" || return 1
+  printf '%s\n' "$job" | launchd_pid
 }
 
 wait_for_service() {
@@ -355,13 +301,8 @@ fi
 
 files_changed=0
 start_attempted=0
-enable_attempted=0
 rollback=1
-if [ "$platform" = linux ]; then
-  if [ "$service_was_running" -eq 1 ] || path_exists "$service_path"; then
-    systemctl --user stop nanoctl.service
-  fi
-elif [ "$launchd_was_loaded" -eq 1 ]; then
+if [ "$launchd_was_loaded" -eq 1 ]; then
   stop_launchd || fail "the running nanoctl did not stop"
 fi
 
@@ -386,20 +327,10 @@ if [ "$leave_stopped" -eq 1 ]; then
 fi
 step starting
 mv -f "$staging/service" "$service_path"
-if [ "$platform" = linux ]; then
-  systemctl --user daemon-reload
-  start_attempted=1
-  systemctl --user start nanoctl.service
-else
-  start_attempted=1
-  start_launchd
-  launchctl kickstart -k "$service_target"
-fi
+start_attempted=1
+start_launchd
+launchctl kickstart -k "$service_target"
 wait_for_service || fail "candidate service did not stay running"
-if [ "$platform" = linux ] && ! path_exists "$staging/previous-service"; then
-  enable_attempted=1
-  systemctl --user enable nanoctl.service
-fi
 rollback=0
 
 printf '\nnanoctl is installed and running.\n'
@@ -430,23 +361,13 @@ case ":$PATH:" in
     fi
     ;;
 esac
-if [ "$platform" = macos ]; then
-  printf 'macOS may ask you to allow Screen Recording and Accessibility for nanoctl.\n'
-  [ -z "$app" ] || printf 'Open nanoctl from %s to use it.\n' "$app_root"
-fi
+printf 'macOS may ask you to allow Screen Recording and Accessibility for nanoctl.\n'
+[ -z "$app" ] || printf 'Open nanoctl from %s to use it.\n' "$app_root"
 
 if [ -f "$config_path" ]; then
   legacy_device_id="$(awk -F '["\047]' '/^[[:space:]]*device_id[[:space:]]*=/ {print $2; exit}' "$config_path" 2>/dev/null || true)"
   if [ -n "$legacy_device_id" ]; then
-    if [ "$platform" = macos ]; then
-      security delete-generic-password -s dev.nanoctl.agent -a "$legacy_device_id" >/dev/null 2>&1 || true
-    elif command -v keyctl >/dev/null 2>&1; then
-      for ring in @s @u "$(keyctl get_persistent "$(id -u)" 2>/dev/null || true)"; do
-        [ -n "$ring" ] || continue
-        key="$(keyctl search "$ring" user "keyring-rs:$legacy_device_id@dev.nanoctl.agent" 2>/dev/null || true)"
-        [ -z "$key" ] || keyctl invalidate "$key" >/dev/null 2>&1 || true
-      done
-    fi
+    security delete-generic-password -s dev.nanoctl.agent -a "$legacy_device_id" >/dev/null 2>&1 || true
   fi
   # Run this after the credential cleanup, which needs the old device_id.
   "$binary_path" config --clean || printf 'Old settings were not removed.\n' >&2

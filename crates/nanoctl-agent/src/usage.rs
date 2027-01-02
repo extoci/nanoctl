@@ -2,7 +2,6 @@
 //! Shared by the host and the native desktop viewer.
 //! Times are totals. Two samples give the use between them.
 
-#[cfg_attr(not(any(windows, target_os = "macos")), derive(Default))]
 pub struct Usage {
     /// CPU time of every thread in this process.
     pub cpu_ms: Option<u64>,
@@ -89,9 +88,4 @@ pub fn sample() -> Usage {
         // What Activity Monitor shows.
         memory_mb: measured.then_some(memory.ri_phys_footprint >> 20),
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn sample() -> Usage {
-    Usage::default()
 }

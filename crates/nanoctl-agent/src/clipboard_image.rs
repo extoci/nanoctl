@@ -135,10 +135,6 @@ pub fn changes() -> u64 {
         };
         count as u64
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        0
-    }
 }
 
 fn client() -> Result<reqwest::Client> {

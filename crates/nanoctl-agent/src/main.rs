@@ -110,8 +110,6 @@ mod input;
 #[cfg(any(feature = "media", all(test, feature = "udp")))]
 mod input_thread;
 mod labs;
-#[cfg(all(feature = "media", target_os = "linux"))]
-mod linux_encoder;
 mod log_file;
 #[cfg(target_os = "macos")]
 mod macos_app;
@@ -121,13 +119,8 @@ mod macos_audio;
 mod macos_encoder;
 #[cfg(feature = "media")]
 mod media;
-#[cfg(all(
-    feature = "media",
-    any(target_os = "linux", target_os = "windows", test)
-))]
+#[cfg(all(feature = "media", any(target_os = "windows", test)))]
 mod nv12;
-#[cfg(all(feature = "media", target_os = "linux"))]
-mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
