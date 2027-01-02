@@ -611,7 +611,11 @@ impl ServerState {
     }
 }
 
+/// Who local connections count as, for testing without Tailscale. Releases ignore it.
 pub fn dev_user() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     std::env::var("NANOCTL_DEV_LOOPBACK_USER")
         .ok()
         .filter(|user| !user.is_empty())

@@ -599,6 +599,5 @@ The iPhone keeps 1 GB uncompressed, about two hours. When one is full, its oldes
 | Another viewer took over | Expected single-viewer behavior; reconnect explicitly when ready                                                   |
 | Very low FPS / kbps      | Move a window or scroll before sampling; idle desktop capture is intentionally sparse                              |
 
-Never set `NANOCTL_DEV_LOOPBACK_USER` in a deployed service. Keep
-`tailnet.serve_loopback = false` unless explicitly accepting the single-user
+Keep `tailnet.serve_loopback = false` unless explicitly accepting the single-user
 `tailscale serve` trust tradeoff.
