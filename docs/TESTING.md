@@ -36,6 +36,18 @@ and reliable detach through the real host input path with its debug device backe
 Use `--require-hardware` when software fallback would invalidate the result,
 and `--psnr` when measuring decoded image quality rather than throughput.
 
+### Input delay
+
+On a Windows computer nobody is using, this moves the real cursor and presses
+real keys while a game-sized video stream runs, and prints the delays:
+
+```sh
+cargo test --release --features media --manifest-path crates/nanoctl-agent/Cargo.toml \
+  input_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+To compare two versions, run it on both, several times, in alternating order.
+
 ### First video frame
 
 Use the release host to encode a single frame. Run the same command with
