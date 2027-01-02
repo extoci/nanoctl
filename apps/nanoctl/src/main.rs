@@ -3,12 +3,16 @@
 mod art;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod at_once;
+#[cfg(any(target_os = "macos", windows))]
+mod controller_hub;
 #[cfg(any(target_os = "macos", windows, test))]
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod direct;
 #[cfg(any(target_os = "macos", windows, test))]
 #[path = "../../../crates/nanoctl-agent/src/direct_wire.rs"]
 mod direct_wire;
+#[cfg(any(target_os = "macos", windows))]
+mod dualsense;
 mod finish;
 mod flow;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -59,11 +63,9 @@ native! {
     audio;
     audio_startup;
     control_writer;
-    controller_hub;
     #[cfg_attr(target_os = "macos", path = "decoder_macos.rs")]
     #[cfg_attr(windows, path = "decoder_windows.rs")]
     decoder;
-    dualsense;
     #[cfg(windows)]
     game_mouse;
     gamepad;
