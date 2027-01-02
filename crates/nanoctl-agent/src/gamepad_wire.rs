@@ -5,15 +5,20 @@ pub const GAMEPAD_BATTERY_KIND: u8 = 18;
 pub const GAMEPAD_FEEDBACK_KIND: u8 = 19;
 pub const GAMEPAD_FEEDBACK_MAX_PAYLOAD: usize = 64;
 
+#[cfg(test)]
 pub const CAPABILITY_RUMBLE: u16 = 0x0001;
+#[cfg(test)]
 pub const CAPABILITY_TRIGGER_RUMBLE: u16 = 0x0002;
 pub const CAPABILITY_TOUCHPAD: u16 = 0x0004;
 pub const CAPABILITY_GYRO: u16 = 0x0008;
 pub const CAPABILITY_ACCEL: u16 = 0x0010;
+#[cfg(test)]
 pub const CAPABILITY_RGB_LED: u16 = 0x0020;
 pub const CAPABILITY_BATTERY: u16 = 0x0040;
+#[cfg(test)]
 pub const CAPABILITY_ADAPTIVE_TRIGGERS: u16 = 0x0080;
 pub const CAPABILITY_HD_HAPTICS: u16 = 0x0100;
+#[cfg(test)]
 pub const CAPABILITY_SPEAKER: u16 = 0x0200;
 
 pub const GAMEPAD_HAPTICS_HEADER_LEN: usize = 8;
@@ -32,6 +37,7 @@ pub enum ControllerKind {
 }
 
 impl ControllerKind {
+    #[cfg(test)]
     fn encode(self) -> u8 {
         match self {
             Self::Generic => 0,
@@ -63,6 +69,7 @@ pub enum EmulationMode {
 }
 
 impl EmulationMode {
+    #[cfg(test)]
     fn encode(self) -> u8 {
         match self {
             Self::Auto => 0,
@@ -91,6 +98,7 @@ pub enum TouchEvent {
 }
 
 impl TouchEvent {
+    #[cfg(test)]
     fn encode(self) -> u8 {
         match self {
             Self::Down => 0,
@@ -142,6 +150,7 @@ pub enum BatteryState {
 }
 
 impl BatteryState {
+    #[cfg(test)]
     fn encode(self) -> u8 {
         match self {
             Self::Unknown => 0,
@@ -194,6 +203,8 @@ pub enum InputMessage {
     },
 }
 
+// A Mac host can't make a virtual PlayStation controller, which is what sends lights and triggers.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedbackMessage {
     Rumble {
@@ -222,6 +233,8 @@ pub enum FeedbackMessage {
         slot: u8,
         payload: Vec<u8>,
     },
+    /// What a newer host might send. Only the shared test messages have one.
+    #[cfg(test)]
     Unknown {
         tag: u8,
         slot: u8,
@@ -267,12 +280,14 @@ pub fn encode_haptics_frame_into(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn encode_haptics_frame(frame: &GamepadHapticsFrame) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     encode_haptics_frame_into(frame, &mut out)?;
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn parse_haptics_frame(data: &[u8]) -> Result<GamepadHapticsFrame, &'static str> {
     if data.len() <= GAMEPAD_HAPTICS_HEADER_LEN {
         return Err("truncated gamepad haptics frame");
@@ -321,6 +336,7 @@ fn valid_battery_percent(percent: u8) -> bool {
     percent <= 100 || percent == 255
 }
 
+#[cfg(test)]
 pub fn encode_input(message: &InputMessage) -> Result<Vec<u8>, &'static str> {
     match *message {
         InputMessage::Arrival {
@@ -491,6 +507,7 @@ pub fn encode_feedback_into(
             }
             (5, *slot, payload.len())
         }
+        #[cfg(test)]
         FeedbackMessage::Unknown { tag, slot, payload } => {
             if *tag < 6 {
                 return Err("invalid unknown feedback tag");
@@ -527,10 +544,9 @@ pub fn encode_feedback_into(
             out.push(sensor.encode());
             out.extend_from_slice(&rate_hz.to_le_bytes());
         }
-        FeedbackMessage::AdaptiveTriggers { payload, .. }
-        | FeedbackMessage::Unknown { payload, .. } => {
-            out.extend_from_slice(payload);
-        }
+        FeedbackMessage::AdaptiveTriggers { payload, .. } => out.extend_from_slice(payload),
+        #[cfg(test)]
+        FeedbackMessage::Unknown { payload, .. } => out.extend_from_slice(payload),
     }
     Ok(())
 }
@@ -541,6 +557,7 @@ pub fn encode_feedback(message: &FeedbackMessage) -> Result<Vec<u8>, &'static st
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn parse_feedback(data: &[u8]) -> Result<FeedbackMessage, &'static str> {
     if data.len() < 4 || data[0] != GAMEPAD_FEEDBACK_KIND {
         return Err("invalid gamepad feedback header");

@@ -1,3 +1,6 @@
+// Without `media` there is no host to run, only its tests. What they leave unused is not dead.
+#![cfg_attr(not(feature = "media"), allow(dead_code))]
+
 #[cfg(test)]
 pub(crate) mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -70,7 +73,6 @@ pub(crate) mod test_alloc {
 #[global_allocator]
 static TEST_ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
 
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod adaptive;
 mod address_events;
 #[cfg(feature = "media")]
@@ -92,15 +94,12 @@ mod direct;
 #[cfg(feature = "udp")]
 mod direct_wire;
 #[cfg(any(feature = "media", test))]
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod display;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod dxgi_recovery;
-#[allow(dead_code)]
 mod flight_recorder;
 #[cfg(feature = "media")]
 mod gamepad;
-#[allow(dead_code)]
 mod gamepad_wire;
 #[cfg(windows)]
 mod gaming;
@@ -145,13 +144,13 @@ mod sign_in;
 mod supervisor;
 mod tailnet;
 mod terminal;
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod timeline;
 mod tls;
 #[cfg(all(windows, feature = "media"))]
 mod tray;
 mod udp_transport;
-#[allow(dead_code)]
+// Shared with the app, which clears it on Windows.
+#[cfg_attr(windows, allow(dead_code))]
 mod update_progress;
 #[cfg(feature = "media")]
 mod usage;

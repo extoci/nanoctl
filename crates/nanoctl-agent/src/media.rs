@@ -4775,7 +4775,7 @@ fn produce_av1_fixture(
 
 #[derive(Default)]
 struct ReferenceRecovery {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     codec: VideoCodec,
     pending: bool,
 }
@@ -6424,10 +6424,7 @@ fn spawn_video_inner(
         let mut seq = 0_u32;
         let mut stop_rx = stop_rx;
         let mut connection_state = connection_state;
-        let mut reference_recovery = ReferenceRecovery {
-            codec: quality.codec,
-            pending: false,
-        };
+        let mut reference_recovery = ReferenceRecovery::default();
         let mut heartbeat = tokio::time::interval(IDLE_KEEPALIVE);
         let mut last_activity = Instant::now();
         let mut failed_since = None;

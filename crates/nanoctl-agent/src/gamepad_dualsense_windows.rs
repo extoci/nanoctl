@@ -390,7 +390,7 @@ fn owned(text: PWSTR) -> String {
 
 const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-#[allow(dead_code, non_snake_case)]
+#[allow(non_snake_case)]
 mod policy {
     use super::*;
     use windows::core::HRESULT;

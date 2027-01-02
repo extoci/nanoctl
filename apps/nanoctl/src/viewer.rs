@@ -552,7 +552,7 @@ impl Viewer {
                     return;
                 };
                 for bytes in self.input.release() {
-                    link.send_input_slice(&bytes);
+                    link.send_input(&bytes);
                 }
                 self.game.lock.lock(Some(&link), self.side_buttons);
                 if self.game.lock.is_active() {

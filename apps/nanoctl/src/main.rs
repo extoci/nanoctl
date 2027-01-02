@@ -1,12 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// On Linux only the interface runs, for working on it. Everything behind it is unused there.
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
 mod art;
+// Only the Mac can draw a picture at a chosen moment.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod at_once;
 #[cfg(any(target_os = "macos", windows))]
 mod controller_hub;
 #[cfg(any(target_os = "macos", windows, test))]
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod direct;
 #[cfg(any(target_os = "macos", windows, test))]
 #[path = "../../../crates/nanoctl-agent/src/direct_wire.rs"]
@@ -15,19 +17,18 @@ mod direct_wire;
 mod dualsense;
 mod finish;
 mod flow;
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod haptics;
 mod helper;
 mod home;
+// Shared with the host, which uses the rest of it.
+#[allow(dead_code)]
 #[path = "../../../crates/nanoctl-agent/src/log_file.rs"]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod log_file;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 mod low_delay;
 #[cfg(target_os = "macos")]
 mod move_macos;
 mod panel;
-#[allow(dead_code)]
 mod protocol;
 mod recorder;
 mod refresh;
@@ -37,16 +38,17 @@ mod setup;
 mod setup_protocol;
 mod store;
 mod stream;
+// Shared with the host, which uses the rest of it.
+#[allow(dead_code)]
 #[path = "../../../crates/nanoctl-agent/src/timeline.rs"]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod timeline;
 mod update;
-#[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
+// Shared with the host, which uses the rest of it.
 #[allow(dead_code)]
+#[path = "../../../crates/nanoctl-agent/src/update_progress.rs"]
 mod update_progress;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../../crates/nanoctl-agent/src/usage.rs"]
-#[allow(dead_code)]
 mod usage;
 mod viewer;
 
@@ -55,8 +57,7 @@ macro_rules! native {
     ($($(#[$on:meta])* $name:ident;)*) => {$(
         $(#[$on])*
         #[cfg(any(target_os = "macos", windows))]
-        #[allow(dead_code, unused_imports)]
-        mod $name;
+                mod $name;
     )*};
 }
 native! {
@@ -102,11 +103,8 @@ static WINDOW: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock
 
 /// Draws the window, without waiting for the next refresh when `at_once`. `shown` hears when that
 /// was on the screen, or `None` if it never was.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn draw(
-    at_once: bool,
-    shown: Option<impl FnOnce(Option<std::time::Instant>) + Send + 'static>,
-) {
+#[cfg(target_os = "macos")]
+fn draw(at_once: bool, shown: Option<impl FnOnce(Option<std::time::Instant>) + Send + 'static>) {
     let Some(window) = WINDOW.get() else {
         return;
     };

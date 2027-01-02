@@ -282,7 +282,7 @@ impl TryFrom<WireSnapshot> for Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateStatus {
     Applied,
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     Retry,
 }
 
@@ -1459,15 +1459,6 @@ struct MockPad {
     slot: usize,
     out: std::fs::File,
     feedback: Vec<FeedbackMessage>,
-}
-
-#[cfg(all(feature = "media", any(debug_assertions, test)))]
-impl MockPad {
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn queue_feedback(&mut self, feedback: FeedbackMessage) {
-        self.feedback.push(feedback);
-    }
 }
 
 #[cfg(all(feature = "media", any(debug_assertions, test)))]

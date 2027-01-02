@@ -833,7 +833,7 @@ fn start_setup(s: &mut State, _: &mut Tx) {
 
 fn labs_body(wide: f32, s: &State) -> El {
     let t = &s.settings;
-    let mut page = col().w(wide).gap(18.).child(
+    let page = col().w(wide).gap(18.).child(
         words(
             "Experiments for when someone connects to this computer. Each one says what it can cost you. An update turns them all off.",
             14.,

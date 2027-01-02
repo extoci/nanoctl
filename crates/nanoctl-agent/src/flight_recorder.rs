@@ -143,12 +143,6 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(_, _, path)| path).collect()
 }
 
-pub fn active_path() -> Option<PathBuf> {
-    GLOBAL
-        .get()
-        .map(|instance| instance.active_path().to_path_buf())
-}
-
 pub fn writer_error_count() -> u64 {
     GLOBAL.get().map_or(0, |instance| {
         instance.writer_diagnostics.errors.load(Ordering::Relaxed)
@@ -180,12 +174,6 @@ pub fn set_session_id(session_id: &str) -> Option<SessionGuard> {
     GLOBAL
         .get()
         .map(|instance| instance.set_session_id(session_id))
-}
-
-pub fn flush() {
-    if let Some(instance) = GLOBAL.get() {
-        instance.flush();
-    }
 }
 
 pub fn shutdown() {
@@ -309,13 +297,6 @@ pub struct GamepadFeedbackMeta {
     pub right_motor: u8,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct BenchTraceMeta {
-    pub stage: &'static str,
-    pub sequence: u32,
-    pub bench_mono_ms: f64,
-}
-
 // ---------------------------------------------------------------------------
 // Global recording entrypoints
 // ---------------------------------------------------------------------------
@@ -407,20 +388,6 @@ pub fn record_gamepad_feedback(meta: GamepadFeedbackMeta) {
     }
     if let Some(instance) = GLOBAL.get() {
         instance.record_gamepad_feedback(meta);
-    }
-}
-
-#[inline]
-pub fn record_bench_trace(stage: &'static str, sequence: u32, bench_mono_ms: f64) {
-    if !enabled() {
-        return;
-    }
-    if let Some(instance) = GLOBAL.get() {
-        instance.record_bench_trace(BenchTraceMeta {
-            stage,
-            sequence,
-            bench_mono_ms,
-        });
     }
 }
 
@@ -689,7 +656,6 @@ enum EventPayload {
     AudioPacket(AudioPacketMeta),
     InputEvent(InputEventMeta),
     GamepadFeedback(GamepadFeedbackMeta),
-    BenchTrace(BenchTraceMeta),
     Json(serde_json::Value),
 }
 
@@ -810,6 +776,7 @@ impl WriterDiagnostics {
 }
 
 pub struct FlightRecorderInstance {
+    #[cfg(test)]
     active_path: PathBuf,
     tx: SyncSender<WriterMessage>,
     anchor: Arc<ClockAnchor>,
@@ -870,6 +837,7 @@ impl FlightRecorderInstance {
             .map_err(std::io::Error::other)?;
 
         Ok(Self {
+            #[cfg(test)]
             active_path,
             tx,
             anchor,
@@ -882,6 +850,7 @@ impl FlightRecorderInstance {
         })
     }
 
+    #[cfg(test)]
     pub fn active_path(&self) -> &Path {
         &self.active_path
     }
@@ -1022,16 +991,6 @@ impl FlightRecorderInstance {
             "gamepad.feedback",
             None,
             EventPayload::GamepadFeedback(meta),
-        );
-    }
-
-    #[inline]
-    pub fn record_bench_trace(&self, meta: BenchTraceMeta) {
-        self.enqueue(
-            "bench",
-            "bench.trace",
-            Some(meta.sequence),
-            EventPayload::BenchTrace(meta),
         );
     }
 
@@ -1338,11 +1297,6 @@ fn serialize_record_json(
             map.serialize_entry("dropped_stale", &m.dropped_stale)?;
             map.serialize_entry("left_motor", &m.left_motor)?;
             map.serialize_entry("right_motor", &m.right_motor)?;
-        }
-        EventPayload::BenchTrace(m) => {
-            map.serialize_entry("stage", m.stage)?;
-            map.serialize_entry("sequence", &m.sequence)?;
-            map.serialize_entry("bench_mono_ms", &m.bench_mono_ms)?;
         }
         EventPayload::Json(value) => {
             if let serde_json::Value::Object(obj) = value {

@@ -62,14 +62,13 @@ fn parse_resume_token(query: Option<&str>) -> Option<String> {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "udp"), allow(dead_code))]
 struct UdpOffer {
-    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     cursor: bool,
     #[cfg_attr(not(feature = "svt-av1"), allow(dead_code))]
     software_av1: bool,
     /// The viewer can show 4:4:4 HEVC.
-    #[cfg_attr(not(all(windows, feature = "media")), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     full_color: bool,
     codecs: Vec<String>,
     audio: bool,
@@ -239,7 +238,6 @@ fn spawn_session_media(
 }
 
 struct ResumeRequest {
-    #[cfg_attr(not(feature = "udp"), allow(dead_code))]
     token: String,
     socket: WebSocket,
     reply: oneshot::Sender<std::result::Result<(), WebSocket>>,

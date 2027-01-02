@@ -95,26 +95,9 @@ impl PointerLock {
         }
     }
 
-    /// Clears events that never reached a handler, such as swallowed keys.
-    pub fn ui_frame(&self) {
-        #[cfg(target_os = "windows")]
-        if let Some(capture) = &self.capture {
-            capture.ui_frame();
-        }
-    }
-
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn shared_deltas(&self) -> Option<std::sync::Arc<DeltaAccumulator>> {
         self.capture.as_ref().map(|capture| capture.shared_deltas())
-    }
-
-    pub fn drain_deltas(&mut self) -> Vec<(i16, i16)> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if let Some(capture) = &self.capture {
-            let (dx, dy) = capture.drain();
-            return split_i16_deltas(dx, dy);
-        }
-        Vec::new()
     }
 }
 
@@ -161,7 +144,7 @@ impl DeltaAccumulator {
             .unwrap_or(false)
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(windows)]
     pub(crate) fn add_int(&self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -267,6 +250,7 @@ impl DeltaAccumulator {
         out
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn drain(&self) -> (i32, i32) {
         let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
         self.take(&mut delta)
@@ -307,7 +291,7 @@ impl DeltaAccumulator {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(windows, test))]
 pub fn split_i16_deltas(mut dx: i32, mut dy: i32) -> Vec<(i16, i16)> {
     let mut out = Vec::new();
     while dx != 0 || dy != 0 {
@@ -385,10 +369,6 @@ mod macos {
 
         pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
             self.deltas.clone()
-        }
-
-        pub fn drain(&self) -> (i32, i32) {
-            self.deltas.drain()
         }
     }
 
@@ -520,10 +500,6 @@ mod windows {
                 }
                 Some(capture)
             }
-        }
-
-        pub fn drain(&self) -> (i32, i32) {
-            self.deltas.drain()
         }
 
         pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
