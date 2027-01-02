@@ -2518,7 +2518,8 @@ const VIDEO_FEC_HEADER_LEN: usize = 10;
 const VIDEO_FEC_MAX_DATA_SHARDS: usize = 239;
 const VIDEO_FEC_MAX_PARITY_SHARDS: usize = 16;
 const VIDEO_FEC_MAX_SHARD_LEN: usize = 2 + VIDEO_FRAGMENT_STRIDE;
-const VIDEO_MAX_TRACKED_PARTS: usize = 1024;
+/// A frame of 4.75 MB. "Bypass limits" at 300 Mbps already averages 625 KB.
+const VIDEO_MAX_TRACKED_PARTS: usize = 4096;
 const VIDEO_PART_BITMAP_WORDS: usize = VIDEO_MAX_TRACKED_PARTS / 64;
 
 struct Gf256Tables {
@@ -6578,6 +6579,21 @@ mod tests {
             t0 + Duration::from_millis(25),
         );
         assert_eq!(delivered, decode_actions(1, b"AAABBBCCC".to_vec(), true));
+    }
+
+    #[test]
+    fn delivers_a_key_frame_larger_than_a_megabyte() {
+        let now = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let part = [7; VIDEO_FRAGMENT_STRIDE];
+        for index in 0..1_999 {
+            assert!(
+                rx.receive(&video_fragment(1, true, index, 2_000, &part), now)
+                    .is_empty()
+            );
+        }
+        let delivered = rx.receive(&video_fragment(1, true, 1_999, 2_000, &part), now);
+        assert_eq!(delivered, decode_actions(1, part.repeat(2_000), true));
     }
 
     #[test]
